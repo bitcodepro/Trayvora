@@ -282,7 +282,7 @@ internal sealed partial class DiscussionWindow(
 
         _rooms.Content = _roomRows;
         _newRoom.Click += (_, _) => NewRoom();
-        ToolTip.SetTip(_editor, "Enter sends · Shift+Enter starts a new line");
+        ToolTip.SetTip(_editor, "Enter sends or updates the selected agent’s active task · Ctrl+Enter queues a separate message · Shift+Enter starts a new line");
         TrayvoraTheme.StyleControls(_roomSearch, _export, _voiceMode);
         _roomSearch.TextChanged += async (_, _) => await SearchRoomsAsync();
         _export.Click += async (_, _) => await ExportAsync();
@@ -391,7 +391,7 @@ internal sealed partial class DiscussionWindow(
         {
             if (args.Key != Key.Enter || args.KeyModifiers.HasFlag(KeyModifiers.Shift)) return;
             args.Handled = true;
-            if (!_commandEnterDown) await PostAsync();
+            if (!_commandEnterDown) await PostAsync(queueSeparately: args.KeyModifiers.HasFlag(KeyModifiers.Control));
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         KeyDown += (_, args) =>
         {
@@ -481,6 +481,7 @@ internal sealed partial class DiscussionWindow(
     }
 
     internal Func<DiscussionRoom, DiscussionMember, string?>? CurrentAgentProfile { get; set; }
+    internal bool SupportsLiveInput { get; set; }
     public Action? StopSpeaking { get; set; }
     public bool BusyForUpdate => IsRunning || _dictationStop is not null || _attachments?.Copying == true || !_saves.IsCompleted;
     public bool IsRunning => _runs.Count > 0 || _commandCancel is not null;
@@ -1538,13 +1539,26 @@ internal sealed partial class DiscussionWindow(
         _relayCodex.IsVisible = target == DiscussionTarget.Codex;
         _relayClaude.IsVisible = target == DiscussionTarget.Claude;
         _noRelay.IsEnabled = !InCommandMode && _commandCancel is null && target != DiscussionTarget.Both;
-        var relay = target switch
+        UpdateEditorHint();
+    }
+
+    private void UpdateEditorHint()
+    {
+        var relay = _target switch
         {
             DiscussionTarget.Codex when _relayFromCodex => " — reply goes on to Claude",
             DiscussionTarget.Claude when _relayFromClaude => " — reply goes on to Codex",
             _ => "",
         };
-        _editor.PlaceholderText = target switch
+        var agent = _target == DiscussionTarget.Claude ? DiscussionMember.Claude : DiscussionMember.Codex;
+        if (_target != DiscussionTarget.Both && relay.Length == 0 && !_discussTogether && (_attachments?.Files.Count ?? 0) == 0 &&
+            CurrentRun is { QueueResume: null } active && active.Live.TryGetValue(agent, out var stream) &&
+            (SupportsLiveInput || stream.Steer is not null))
+        {
+            _editor.PlaceholderText = $"Message {agent} · Enter updates this task · Ctrl+Enter queues a new message";
+            return;
+        }
+        _editor.PlaceholderText = _target switch
         {
             DiscussionTarget.Claude => $"Message Claude{relay}…",
             DiscussionTarget.Both => "Message Codex and Claude…",
@@ -1554,6 +1568,7 @@ internal sealed partial class DiscussionWindow(
 
     private void UpdateComposer()
     {
+        UpdateEditorHint();
         var length = _editor.Text?.Length ?? 0;
         _counter.Text = length == 0 ? "" : length > MaxLength ? $"{length:N0} · sent as a .txt file" : $"{length:N0}";
         _counter.Foreground = length > MaxTypedLength ? TrayvoraTheme.Danger : TrayvoraTheme.Faint;
@@ -1737,7 +1752,7 @@ internal sealed partial class DiscussionWindow(
         }
     }
 
-    private async Task PostAsync()
+    private async Task PostAsync(bool queueSeparately = false)
     {
         if (InCommandMode || _commandCancel is not null) return;
         var attached = Attachments.Files.ToArray();
@@ -1780,6 +1795,14 @@ internal sealed partial class DiscussionWindow(
             else if (addressed is null && _discussTogether) discuss = new DiscussionPlan(targets[0], other, DiscussExchanges);
             else if (addressed is null && RelayFor(targets[0])) relayTo = other;
         }
+        if (!queueSeparately && targets.Count == 1 && relayTo is null && discuss is null &&
+            attached.Length == 0 && text.Length is > 0 and <= MaxLength &&
+            CurrentRun is { QueueResume: null } active && active.Live.TryGetValue(targets[0], out var live) &&
+            (SupportsLiveInput || live.Steer is not null))
+        {
+            await SendFollowUpAsync(room, targets[0], live, text);
+            return;
+        }
         if (!Ready(room, (relayTo ?? discuss?.Partner) is { } partnerAgent ? [.. targets, partnerAgent] : targets)) return;
 
         if (room.Title == DiscussionStore.DefaultTitle && room.Messages.All(m => m.Command is not null))
@@ -1803,6 +1826,47 @@ internal sealed partial class DiscussionWindow(
             RelayTo: relayTo, DiscussWith: discuss?.Partner, PendingFor: pending, PostId: Guid.NewGuid());
         var post = new UserPost(message, Append(room, message));
         await RunAsync(room, targets.Select(agent => new Delivery(agent, DiscussionMember.Boss, sent, null, relayTo is not null, discuss, attached, post)));
+    }
+
+    private async Task SendFollowUpAsync(DiscussionRoom room, DiscussionMember agent, ReplyStream stream, string text)
+    {
+        if (!_runs.TryGetValue(room.Id, out var run) || run.Live.GetValueOrDefault(agent) != stream ||
+            !run.ActiveStops.TryGetValue(agent, out var stop) || stop.IsCancellationRequested) return;
+        var token = stop.Token;
+        var previous = stream.LastInputIssued;
+        var issued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        stream.LastInputIssued = issued.Task;
+        _editor.Clear();
+        var message = new DiscussionMessage(DiscussionMember.Boss, agent, text, DateTimeOffset.Now,
+            TaskUpdate: true, PostId: Guid.NewGuid(), UnconfirmedFor: RecipientFlag(agent));
+        var saved = Append(room, message);
+        var post = new Delivery(agent, DiscussionMember.Boss, text, null, Post: new UserPost(message, saved));
+        var attempted = false;
+        try
+        {
+            await previous;
+            if (!await saved) throw new IOException("Could not save the task update.");
+            var sendUpdate = await stream.WaitForInputAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (sendUpdate is null || run.Live.GetValueOrDefault(agent) != stream ||
+                stream.AgentProfile != CurrentAgentProfile?.Invoke(room, agent) || room.IsDeleted)
+                throw new InvalidOperationException("The original task is no longer available.");
+            attempted = true;
+            var receipt = sendUpdate(text, token);
+            issued.TrySetResult();
+            await receipt;
+            if (!room.IsDeleted) await SetPostDelivery(room, post, DeliveryStage.Confirmed);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or
+            OperationCanceledException or TimeoutException or KeyNotFoundException or System.Text.Json.JsonException)
+        {
+            if (room.IsDeleted) return;
+            var unsent = !attempted || error is AgentNotSentException;
+            if (unsent) await SetPostDelivery(room, post, DeliveryStage.NotSent);
+            if (ReferenceEquals(room, _room))
+                _status.Text = (unsent ? "Task update was not sent. " : "Task update delivery unconfirmed. ") + ErrorLog.Redact(error.Message);
+        }
+        finally { issued.TrySetResult(); }
     }
 
     private async Task ForwardAsync(DiscussionMessage message, DiscussionMember target)
@@ -1907,7 +1971,11 @@ internal sealed partial class DiscussionWindow(
             var agent = delivery.To;
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
             using var emergency = new CancellationTokenSource();
-            var stream = new ReplyStream(emergency) { PostId = delivery.Post?.Message.PostId };
+            var stream = new ReplyStream(emergency)
+            {
+                PostId = delivery.Post?.Message.PostId,
+                AgentProfile = agent == DiscussionMember.Claude ? claudeProfile : codexProfile,
+            };
             var turnToken = stop.Token;
             run.ActiveStops[agent] = stop;
             run.Live[agent] = stream;
@@ -1997,6 +2065,7 @@ internal sealed partial class DiscussionWindow(
             }
             finally
             {
+                stream.CloseInput();
                 run.Live.Remove(agent);
                 run.ActiveStops.Remove(agent);
                 Changed(room);
@@ -2240,27 +2309,16 @@ internal sealed partial class DiscussionWindow(
         var column = new StackPanel { Spacing = 4, Children = { meta, log, waiting, view } };
         var row = TimelineRow(agent, column);
         Button? steer = null;
-        if (agent == DiscussionMember.Codex)
+        if (SupportsLiveInput || agent == DiscussionMember.Codex || stream.Steer is not null)
         {
             steer = new Button { Content = "Clarify current task", IsVisible = false };
             TrayvoraTheme.Ghost(steer);
-            ToolTip.SetTip(steer, "Send the text in the editor to this active Codex turn.");
+            ToolTip.SetTip(steer, $"Send the text in the editor to this active {agent} task. Enter does the same for the selected agent.");
             steer.Click += async (_, _) =>
             {
-                if (_room is not { } room || stream.Steer is not { } sendClarification || _editor.Text is not { } draft
-                    || string.IsNullOrWhiteSpace(draft) || draft.Length > MaxLength || Attachments.Files.Count > 0) return;
-                steer.IsEnabled = false;
-                try
-                {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-                    await sendClarification(draft, timeout.Token);
-                    _ = Append(room, new DiscussionMessage(DiscussionMember.Boss, DiscussionMember.Codex, draft, DateTimeOffset.Now,
-                        Note: "Clarification in the active turn."));
-                    if (ReferenceEquals(room, _room) && _editor.Text == draft) _editor.Clear();
-                }
-                catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or OperationCanceledException or TimeoutException)
-                { _status.Text = "Clarification could not be confirmed. " + ErrorLog.Redact(error.Message); }
-                finally { steer.IsEnabled = true; }
+                if (_room is { } room && _editor.Text?.Trim() is { Length: > 0 and <= MaxLength } draft &&
+                    !InCommandMode && !Attachments.Copying && Attachments.Files.Count == 0)
+                    await SendFollowUpAsync(room, agent, stream, draft);
             };
             meta.Children.Add(steer);
         }
@@ -2392,6 +2450,7 @@ internal sealed partial class DiscussionWindow(
                 Background = TrayvoraTheme.Elevated, CornerRadius = new CornerRadius(8), Padding = new Thickness(7, 1),
                 Child = new TextBlock { Text = "→ Codex, Claude", FontSize = 11, Foreground = TrayvoraTheme.Muted },
             });
+        if (message.TaskUpdate) meta.Children.Add(TrayvoraTheme.Hint("Task update"));
         if (message.PendingFor != DeliveryRecipients.None)
             meta.Children.Add(TrayvoraTheme.Hint($"{UiLanguage.T("Queued for")} {message.PendingFor}"));
         if (message.NotSentTo != DeliveryRecipients.None)

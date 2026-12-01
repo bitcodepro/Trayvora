@@ -131,6 +131,31 @@ public sealed class CodexSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task FollowUpUsesTheRunningTurnWithoutStartingAnother()
+    {
+        var server = new FakeConnection(_folder.FullName);
+        Func<string, CancellationToken, Task>? send = null;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var run = CodexSession.RunTurnAsync(server, _folder.FullName, Path.Combine(_folder.FullName, "thread.txt"),
+            "First", new CollectedOutput(), limit.Token, steer: callback =>
+            {
+                send = callback;
+                if (callback is not null) ready.TrySetResult();
+            });
+        await ready.Task.WaitAsync(limit.Token);
+        Assert.NotNull(send);
+        await send("Уточнение", limit.Token);
+        Assert.Equal("thread-1", server.Update.GetProperty("threadId").GetString());
+        Assert.Equal("turn-1", server.Update.GetProperty("expectedTurnId").GetString());
+        Assert.Equal("Уточнение", server.Update.GetProperty("input")[0].GetProperty("text").GetString());
+        Assert.Single(server.Methods, method => method == "turn/start");
+        server.Finish("completed");
+        Assert.Equal(CodexTurnStatus.Completed, await run);
+        Assert.Null(send);
+    }
+
+    [Fact]
     public async Task CancellationSendsInterruptForTheActiveTurnAndWaitsForTerminalStatus()
     {
         using var cancel = new CancellationTokenSource();
@@ -217,6 +242,7 @@ public sealed class CodexSessionTests : IDisposable
     {
         private readonly Channel<JsonElement> _events = Channel.CreateUnbounded<JsonElement>();
         public List<string> Methods { get; } = [];
+        public JsonElement Update { get; private set; }
         public bool MissingThread { get; init; }
         public bool LoggedIn { get; init; } = true;
         public bool UnsafeConfig { get; init; }
@@ -243,6 +269,7 @@ public sealed class CodexSessionTests : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             Methods.Add(method);
+            if (method == "turn/steer") Update = JsonSerializer.SerializeToElement(parameters);
             if (method == "thread/resume") ResumedId = JsonSerializer.SerializeToElement(parameters).GetProperty("threadId").GetString();
             object result = method switch
             {
@@ -270,6 +297,7 @@ public sealed class CodexSessionTests : IDisposable
                 },
                 "mcpServerStatus/list" => new { data = new[] { new { name = "revqora", tools = new { list_repositories = new { } } } } },
                 "turn/start" => Start(),
+                "turn/steer" => new { turnId = "turn-1" },
                 "turn/interrupt" => Interrupt(parameters),
                 _ => throw new InvalidOperationException(method),
             };

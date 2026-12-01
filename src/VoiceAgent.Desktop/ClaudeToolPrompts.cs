@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace VoiceAgent.Desktop;
 
@@ -6,9 +7,13 @@ namespace VoiceAgent.Desktop;
 internal static class ClaudeToolPrompts
 {
     internal delegate Task<bool> Confirm(string name, JsonElement input, CancellationToken ct);
+    private sealed record FollowUp(Guid Id, string Text, CancellationToken Token)
+    {
+        public TaskCompletionSource Receipt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     public static async Task<bool> RunAsync(TextWriter stdin, TextReader stdout, string prompt, ClaudeStreamParser parser,
-        Confirm confirm, CancellationToken ct, CancellationToken softStop = default)
+        Confirm confirm, CancellationToken ct, CancellationToken softStop = default, ReplyStream? stream = null)
     {
         async Task WriteAsync(object value)
         {
@@ -30,10 +35,31 @@ internal static class ClaudeToolPrompts
         var noDecision = Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token);
         string? interruptId = null;
         var interruptAccepted = false;
+        var inbox = Channel.CreateUnbounded<FollowUp>(new UnboundedChannelOptions { SingleReader = true });
+        var awaitingResult = new Dictionary<Guid, FollowUp>();
+        var previousResults = new List<string>();
+        Task? pickupDeadline = null;
+        async Task SendFollowUp(string text, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var update = new FollowUp(Guid.NewGuid(), text, token);
+            if (!inbox.Writer.TryWrite(update)) throw new AgentNotSentException("Claude has finished this task.");
+            await update.Receipt.Task.WaitAsync(token).ConfigureAwait(false);
+        }
+        bool Acknowledge(JsonElement id, bool answered)
+        {
+            if (id.ValueKind != JsonValueKind.String || !Guid.TryParse(id.GetString(), out var uuid) ||
+                !awaitingResult.TryGetValue(uuid, out var update)) return false;
+            update.Receipt.TrySetResult();
+            if (answered) awaitingResult.Remove(uuid);
+            return true;
+        }
         try
         {
-            await WriteAsync(new { type = "user", message = new { role = "user", content = prompt }, parent_tool_use_id = (string?)null, session_id = "" }).ConfigureAwait(false);
+            await WriteAsync(new { type = "user", uuid = Guid.NewGuid(), message = new { role = "user", content = prompt }, parent_tool_use_id = (string?)null, session_id = "" }).ConfigureAwait(false);
+            if (stream is not null) stream.Steer = SendFollowUp;
             var next = stdout.ReadLineAsync(ct).AsTask();
+            var available = inbox.Reader.WaitToReadAsync(lifetime.Token).AsTask();
             while (true)
             {
                 if (decision is null && waiting.Count > 0)
@@ -47,8 +73,16 @@ internal static class ClaudeToolPrompts
                     dialog = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                     decision = confirm(first.Tool, first.Input, dialog.Token);
                 }
-                if (interruptId is null && !next.IsCompleted &&
-                    await Task.WhenAny(stopSignal, next, decision ?? noDecision).ConfigureAwait(false) == stopSignal)
+                ct.ThrowIfCancellationRequested();
+                var signal = await Task.WhenAny(next, decision ?? noDecision,
+                    interruptId is null ? stopSignal : noDecision, interruptId is null ? available : noDecision,
+                    pickupDeadline ?? noDecision).ConfigureAwait(false);
+                if (signal == pickupDeadline)
+                {
+                    stream?.Note("Claude did not report a result for the remaining task updates.");
+                    break;
+                }
+                if (interruptId is null && softStop.IsCancellationRequested)
                 {
                     dialog?.Cancel();
                     dialog?.Dispose();
@@ -58,6 +92,15 @@ internal static class ClaudeToolPrompts
                     waiting.Clear();
                     interruptId = Guid.NewGuid().ToString();
                     await WriteAsync(new { type = "control_request", request_id = interruptId, request = new { subtype = "interrupt" } }).ConfigureAwait(false);
+                }
+                else if (signal == available && inbox.Reader.TryRead(out var update))
+                {
+                    available = inbox.Reader.WaitToReadAsync(lifetime.Token).AsTask();
+                    if (update.Token.IsCancellationRequested) continue;
+                    awaitingResult.Add(update.Id, update);
+                    await WriteAsync(new { type = "user", uuid = update.Id, priority = "next", client_composed = true,
+                        message = new { role = "user", content = update.Text }, parent_tool_use_id = (string?)null, session_id = "" }).ConfigureAwait(false);
+                    continue;
                 }
                 if (decision is not null && await Task.WhenAny(decision, next).ConfigureAwait(false) == decision)
                 {
@@ -78,6 +121,17 @@ internal static class ClaudeToolPrompts
                 try { data = JsonSerializer.Deserialize<JsonElement>(line); }
                 catch (JsonException) { parser.Accept(line); next = stdout.ReadLineAsync(ct).AsTask(); continue; }
                 var type = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("type", out var kind) ? kind.ToString() : "";
+                if (type == "user" && data.TryGetProperty("uuid", out var replay)) Acknowledge(replay, answered: false);
+                if (type is "result" or "assistant" or "stream_event")
+                {
+                    if (data.TryGetProperty("user_message_uuids", out var ids) && ids.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var id in ids.EnumerateArray())
+                            if (Acknowledge(id, answered: type == "result")) pickupDeadline = null;
+                    }
+                    else if (data.TryGetProperty("user_message_uuid", out var single) && Acknowledge(single, answered: type == "result"))
+                        pickupDeadline = null;
+                }
                 if (type == "control_response" && interruptId is not null && data.TryGetProperty("response", out var response)
                     && response.ValueKind == JsonValueKind.Object &&
                     response.TryGetProperty("request_id", out var responseId) && responseId.GetString() == interruptId)
@@ -117,17 +171,38 @@ internal static class ClaudeToolPrompts
                 {
                     if (data.ValueKind == JsonValueKind.Object) parser.Accept(data);
                     else parser.Accept(line);
-                    if (type == "result") return interruptAccepted;
+                    if (type == "result")
+                    {
+                        if (interruptId is not null || parser.Failed || awaitingResult.Count == 0) break;
+                        // Legacy versions only acknowledge stdin by replaying the user message.
+                        if (!data.TryGetProperty("user_message_uuids", out _) && !data.TryGetProperty("user_message_uuid", out _))
+                        {
+                            foreach (var id in awaitingResult.Where(pair => pair.Value.Receipt.Task.IsCompletedSuccessfully).Select(pair => pair.Key).ToArray())
+                                awaitingResult.Remove(id);
+                            if (awaitingResult.Count == 0) break;
+                        }
+                        if (!string.IsNullOrWhiteSpace(parser.Result)) previousResults.Add(parser.Result);
+                        pickupDeadline = Task.Delay(TimeSpan.FromSeconds(30), lifetime.Token);
+                    }
                 }
                 next = stdout.ReadLineAsync(ct).AsTask();
             }
         }
         finally
         {
+            if (stream is not null) stream.Steer = null;
+            inbox.Writer.TryComplete();
+            foreach (var update in awaitingResult.Values) update.Receipt.TrySetCanceled();
+            while (inbox.Reader.TryRead(out var update))
+            {
+                if (update.Token.IsCancellationRequested) update.Receipt.TrySetCanceled();
+                else update.Receipt.TrySetException(new AgentNotSentException("Claude finished before this update was written."));
+            }
             lifetime.Cancel();
             dialog?.Dispose();
             stdin.Close();
         }
-        return false;
+        parser.IncludePreviousResults(previousResults);
+        return interruptAccepted;
     }
 }

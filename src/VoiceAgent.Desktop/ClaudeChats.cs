@@ -276,6 +276,7 @@ internal static class ClaudeChats
         {
             start.ArgumentList.Add("--input-format");
             start.ArgumentList.Add("stream-json");
+            if (stream is not null) start.ArgumentList.Add("--replay-user-messages");
             start.ArgumentList.Add("--permission-prompt-tool");
             start.ArgumentList.Add("stdio");
         }
@@ -291,7 +292,7 @@ internal static class ClaudeChats
             {
                 using var hardStop = CancellationTokenSource.CreateLinkedTokenSource(stream.Emergency);
                 using var deadline = ct.Register(() => hardStop.CancelAfter(TimeSpan.FromSeconds(8)));
-                if (await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct))
+                if (await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream))
                 {
                     stream.StopConfirmed = true;
                     stream.StopOutcome = "Claude confirmed the stop.";
@@ -342,6 +343,12 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
 
     /// <summary>The final answer, once the result event has arrived.</summary>
     public string? Result { get; private set; }
+    internal void IncludePreviousResults(List<string> earlier)
+    {
+        if (earlier.Count == 0 || Result is null) return;
+        if (earlier[^1] != Result) earlier.Add(Result);
+        Result = string.Join("\n\n", earlier);
+    }
     public bool Failed { get; private set; }
 
     /// <summary>Output that was not a JSON event; shown when Claude Code exits without a result.</summary>

@@ -18,9 +18,34 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     public string? StopOutcome { get; set; }
     public bool StopConfirmed { get; set; }
     public Guid? PostId { get; init; }
+    public string? AgentProfile { get; init; }
+    // Accessed by the composer on the UI thread. Preserve typing order while the turn is starting.
+    public Task LastInputIssued { get; set; } = Task.CompletedTask;
     public Guid? DesktopDeliveryId { get; set; }
     public bool DesktopDeliveryFinished { get; set; }
-    public Func<string, CancellationToken, Task>? Steer { get; set; }
+    private Func<string, CancellationToken, Task>? _steer;
+    private readonly TaskCompletionSource _inputReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Func<string, CancellationToken, Task>? Steer
+    {
+        get => Volatile.Read(ref _steer);
+        set
+        {
+            Volatile.Write(ref _steer, value);
+            if (value is not null) _inputReady.TrySetResult();
+        }
+    }
+
+    public async Task<Func<string, CancellationToken, Task>?> WaitForInputAsync(CancellationToken ct)
+    {
+        await _inputReady.Task.WaitAsync(ct);
+        return Steer;
+    }
+
+    public void CloseInput()
+    {
+        Steer = null;
+        _inputReady.TrySetResult();
+    }
     public Func<Task>? BeforeDispatch { get; set; }
 
     public void ConfirmReceipt() => _received.TrySetResult();

@@ -67,6 +67,37 @@ public sealed class ClaudeChatsTests
         Assert.Equal("partial", parser.Result);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UpdatesReachTheSameClaudeProcessAndWaitForTheirOwnReceipt(bool originalFinishesFirst)
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var output = new CliOutput();
+        var packets = System.Threading.Channels.Channel.CreateUnbounded<System.Text.Json.JsonElement>();
+        var input = new CliInput(packet => packets.Writer.TryWrite(packet.Clone()));
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        var run = ClaudeToolPrompts.RunAsync(input, output, "first", parser, (_, _, _) => Task.FromResult(false), bound.Token, stream: stream);
+        var first = await packets.Reader.ReadAsync(bound.Token);
+        var update = stream.Steer!("Учти пустой ввод", bound.Token);
+        var second = await packets.Reader.ReadAsync(bound.Token);
+        var uuid = second.GetProperty("uuid").GetGuid();
+        Assert.NotEqual(first.GetProperty("uuid").GetGuid(), uuid);
+        Assert.Equal("next", second.GetProperty("priority").GetString());
+        Assert.Equal("Учти пустой ввод", second.GetProperty("message").GetProperty("content").GetString());
+        if (originalFinishesFirst)
+            output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "result", result = "original", user_message_uuids = new[] { first.GetProperty("uuid").GetGuid() } }));
+        Assert.False(update.IsCompleted);
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true }));
+        await update.WaitAsync(bound.Token);
+        Assert.False(run.IsCompleted);
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "result", result = "updated", user_message_uuids = new[] { uuid } }));
+        await run.WaitAsync(bound.Token);
+        Assert.Null(stream.Steer);
+        Assert.Equal(originalFinishesFirst ? "original\n\nupdated" : "updated", parser.Result);
+    }
+
     private sealed class CliInput(Action<System.Text.Json.JsonElement> send) : StringWriter
     {
         public override Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)

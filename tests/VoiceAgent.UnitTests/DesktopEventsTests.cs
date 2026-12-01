@@ -1226,8 +1226,24 @@ public sealed partial class DesktopEventsTests
             Assert.DoesNotContain(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "Delivery unconfirmed for Codex");
             Assert.False(opened[0].Reply.Task.IsCompleted);
 
-            Post("Codex second");
-            Post("Codex third");
+            void Enter(string text, KeyModifiers modifiers = KeyModifiers.None)
+            {
+                editor.Text = text;
+                editor.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, KeyModifiers = modifiers });
+            }
+            var updates = new List<(DiscussionMember Agent, string Text)>();
+            view.SupportsLiveInput = true;
+            Enter("Keep the public interface");
+            Enter("And keep the old file format");
+            Pump(view.PendingSaves);
+            Assert.Empty(updates);
+            opened[0].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Codex, text)); return Task.CompletedTask; };
+            PumpUntil(() => updates.Count == 2);
+            Assert.Equal([(DiscussionMember.Codex, "Keep the public interface"), (DiscussionMember.Codex, "And keep the old file format")], updates);
+            view.SupportsLiveInput = false;
+            Assert.Single(opened);
+            Enter("Codex second", KeyModifiers.Control);
+            Enter("Codex third", KeyModifiers.Control);
             var claude = view.GetLogicalDescendants().OfType<Button>().First(b => Equals(b.Content, "Claude"));
             Assert.True(claude.IsEnabled);
             claude.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -1240,6 +1256,13 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => Message("Claude independent").UnconfirmedFor == DeliveryRecipients.None);
             Assert.Equal(DeliveryRecipients.None, Message("Claude independent").UnconfirmedFor);
             Assert.False(opened[1].Reply.Task.IsCompleted);
+            opened[1].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Claude, text)); return Task.CompletedTask; };
+            Enter("Проверь ещё случай с пустым вводом");
+            PumpUntil(() => updates.Count == 3);
+            Pump(view.PendingSaves);
+            Assert.Equal((DiscussionMember.Claude, "Проверь ещё случай с пустым вводом"), updates[2]);
+            Assert.Equal(DeliveryRecipients.None, Message(updates[2].Text).UnconfirmedFor);
+            Assert.Equal(2, opened.Count);
             var queued = store.ReadRoom(room.Id).Messages.Where(m => m.PendingFor == DeliveryRecipients.Codex);
             Assert.Equal(["Codex second", "Codex third"], queued.Select(m => m.Text));
 

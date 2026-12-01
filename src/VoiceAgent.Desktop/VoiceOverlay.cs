@@ -738,6 +738,7 @@ internal sealed class VoiceOverlay : Window
             () => new DiscussionSettings(_settingsDirectory ?? Path.Combine(AppContext.BaseDirectory, "settings")).Rounds,
             OpenTerminal);
             _discussion.PreciseDeliveryStages = true;
+            _discussion.SupportsLiveInput = true;
             _discussion.CurrentAgentProfile = (room, agent) => agent == DiscussionMember.Claude
                 ? ClaudeProfile() : room.CodexDesktop ? _sharedChat?.Profile : null;
             _discussion.CurrentClaudeProfile = ClaudeProfile;

@@ -112,6 +112,7 @@ public sealed class DesktopChatClient(string scratchDirectory)
         string? submission = null;
         var submissionStarted = false;
         string? boundTurn = null;
+        string? steerableTurn = null;
         DesktopTurn? observed = null;
         try
         {
@@ -154,7 +155,12 @@ public sealed class DesktopChatClient(string scratchDirectory)
                     {
                         boundTurn = observed.Id;
                         if (onTurnStarted is not null) await onTurnStarted(boundTurn).ConfigureAwait(false);
-                        steer?.Invoke(observed.Status == "inProgress" ? Clarify(server, chat.ToString(), boundTurn, ct) : null);
+                    }
+                    var active = observed.Id.Length > 0 && observed.Status == "inProgress" ? observed.Id : null;
+                    if (steerableTurn != active)
+                    {
+                        steerableTurn = active;
+                        steer?.Invoke(active is null ? null : Clarify(server, chat.ToString(), active, ct));
                     }
                     foreach (var step in observed.Activity) activity?.Report(step);
                     if (finished.TryGetValue(observed.Id, out var completion))
