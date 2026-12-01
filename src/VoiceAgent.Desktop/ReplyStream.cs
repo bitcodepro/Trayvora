@@ -57,6 +57,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     public const int StepsShown = 8;
     private int _stepCount;
     private int _version;
+    private DateTimeOffset _lastPlainStep;
 
     /// <summary>Adds text the agent has just produced.</summary>
     public void Append(string? delta) => Append(delta, confirmReceipt: true);
@@ -156,6 +157,19 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         }
     }
 
+    internal (string Label, string? State, DateTimeOffset Started)? CurrentStep
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_entries.Count == 0) return _steps.Count > 0 ? (_steps[^1], null, _lastPlainStep) : null;
+                var running = _entries.Values.LastOrDefault(entry => entry.State == "running");
+                return running.Label is not null ? running : _entries.Values.Last();
+            }
+        }
+    }
+
     public string? WorkLog
     {
         get
@@ -188,6 +202,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     /// <summary>Adds a step to the visible list; a more detailed label of the same tool replaces the bare one.</summary>
     private void AddStep(string step)
     {
+        _lastPlainStep = DateTimeOffset.Now;
         if (_steps.Count > 0 && (_steps[^1] == step || step.StartsWith(_steps[^1] + " ·", StringComparison.Ordinal)))
             _steps[^1] = step;
         else

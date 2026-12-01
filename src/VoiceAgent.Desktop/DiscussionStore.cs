@@ -19,9 +19,13 @@ internal sealed record DiscussionMessage(DiscussionMember Sender, DiscussionMemb
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PostId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemoteTurnId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DeliveryPostId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TaskUpdate = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TaskUpdate = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ActivityAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DecisionRequest? Decision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ResolvesDecision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DiffComment? Diff = null);
 
-internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude, bool Discuss = false);
+internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude, bool Discuss = false, DiffComment? Diff = null);
 
 /// <summary>A "discuss with …" exchange: the lead works with the partner and reports the decision to Boss.</summary>
 internal sealed record DiscussionPlan(DiscussionMember Lead, DiscussionMember Partner, int ExchangesLeft);
@@ -54,6 +58,14 @@ internal sealed class DiscussionRoom
 
     public string? ClaudeEffort { get; set; }
     public string? ClaudeModel { get; set; }
+
+    public string? Brief { get; set; }
+    public int BriefVersion { get; set; }
+    public BriefReceipt? CodexBrief { get; set; }
+    public BriefReceipt? ClaudeBrief { get; set; }
+    public Guid? ParentRoom { get; set; }
+    public DiscussionMember? AsideAgent { get; set; }
+    public DateTimeOffset? LastViewed { get; set; }
 
     public List<DiscussionMessage> Messages { get; set; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

@@ -53,6 +53,7 @@ public sealed partial class DesktopEventsTests
                 VerifyLongSession();
                 VerifyDiscussWith();
                 VerifyStreamingSession();
+                VerifyCollaborationFlow();
                 VerifySessionQueues();
                 VerifyPausedRoomDoesNotBlockAnotherRoom();
                 VerifyDraftSurvivesVoiceModeChange();
@@ -79,7 +80,7 @@ public sealed partial class DesktopEventsTests
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        await result.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        await result.Task.WaitAsync(TimeSpan.FromSeconds(35));
     }
 
     private static void VerifyWorkbenchPreview()
@@ -993,8 +994,14 @@ public sealed partial class DesktopEventsTests
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Inlines?.Any(inline => inline is Avalonia.Controls.Documents.Span) == true);
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Codex says");
             var liveLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => log.IsVisible && Equals(log.Header, "Work log"));
-            Assert.True(liveLog.IsExpanded);
+            Assert.False(liveLog.IsExpanded);
+            liveLog.IsExpanded = true;
+            Assert.Contains(liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Read · Sample.cs");
             liveLog.IsExpanded = false;
+            var liveRow = liveLog.GetLogicalAncestors().OfType<Grid>().First(grid => grid.GetLogicalParent() is StackPanel { Name: "DiscussionTimeline" });
+            var askStep = liveRow.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Ask about this step"));
+            askStep.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains("Regarding this Claude step:\nRead · Sample.cs", editor.Text);
 
             // Codex finishes, Claude is paused: Codex's answer and Claude's partial text are both kept.
             replies[DiscussionMember.Codex].SetResult("Codex final answer");

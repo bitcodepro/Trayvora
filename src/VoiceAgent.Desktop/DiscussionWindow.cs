@@ -400,6 +400,7 @@ internal sealed partial class DiscussionWindow(
             else if (args.Key == Key.Escape) { BackRequested?.Invoke(); args.Handled = true; }
         };
 
+        TrackVisits();
         Content = BuildWorkbench();
 
         _draftTimer.Tick += (_, _) => FlushDraft();
@@ -423,7 +424,8 @@ internal sealed partial class DiscussionWindow(
     {
         var delivery = new DesktopDelivery(profile, room.CodexChatId, Guid.NewGuid());
         var saved = await Append(room, new DiscussionMessage(DiscussionMember.Codex, DiscussionMember.Boss,
-            $"Submitting to {room.CodexChatTitle ?? "Codex Desktop"}…", DateTimeOffset.Now, DeliveryId: delivery.Id, DeliveryProfile: delivery.Profile, DeliveryPostId: postId));
+            $"Submitting to {room.CodexChatTitle ?? "Codex Desktop"}…", DateTimeOffset.Now, DeliveryId: delivery.Id, DeliveryProfile: delivery.Profile, DeliveryPostId: postId,
+            Diff: postId.HasValue ? room.Messages.Find(m => m.PostId == postId)?.Diff : null));
         if (!saved)
         {
             room.Messages.RemoveAll(message => message.DeliveryId == delivery.Id);
@@ -520,6 +522,7 @@ internal sealed partial class DiscussionWindow(
             }
             finally { RunningChanged -= CheckIdle; }
         }
+        FlushDraft();
         await Task.WhenAny(_saves, Task.Delay(TimeSpan.FromSeconds(3)));
     }
 
@@ -589,7 +592,7 @@ internal sealed partial class DiscussionWindow(
     {
         // Discussions need the rules of the exchange; everything else goes as plain text to save tokens.
         if (discuss is { } plan)
-            return $"[Trayvora session \"{room.Title}\" · message from {from} · discussion]\n{text}\n\n{DiscussInstructions(to, from, plan)}";
+            return $"[Trayvora session \"{room.Title}\" · message from {from} · discussion]\n{text}\n\n{DiscussInstructions(to, from, plan)}\n{DecisionRequest.Instructions}";
         // Boss's own words go unchanged; Trayvora itself passes replies on, so the agent needs no routing rules.
         if (from == DiscussionMember.Boss && forwardedFrom is null) return text;
         return $"{forwardedFrom ?? from} wrote:\n{text}";
@@ -793,6 +796,7 @@ internal sealed partial class DiscussionWindow(
         var codex = _room is { OwnCodexThread: true } ? "Local chat" : _room?.CodexChatTitle;
         UpdateBindingChip(_codexBinding, "Codex", codex);
         UpdateBindingChip(_claudeBinding, "Claude", _room?.Claude?.Title);
+        if (_room is { } current && _contextPage == "brief") UpdateBriefReceipts(current);
         UpdateExplorerWorkspace();
     }
 
@@ -1123,7 +1127,9 @@ internal sealed partial class DiscussionWindow(
     private readonly DispatcherTimer _draftTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private bool _restoringDraft;
 
-    private DiscussionDraft ReadDraft() => new(_editor.Text ?? "", Attachments.Files.ToArray(), _target, _relayFromCodex, _relayFromClaude, _discussTogether);
+    private DiffComment? _draftDiff;
+    private DiffComment? MatchingDiff(string text) => _draftDiff is { } diff && text.Contains(diff.Label, StringComparison.Ordinal) ? diff : null;
+    private DiscussionDraft ReadDraft() => new(_editor.Text ?? "", Attachments.Files.ToArray(), _target, _relayFromCodex, _relayFromClaude, _discussTogether, MatchingDiff(_editor.Text ?? ""));
 
     private void DraftChanged()
     {
@@ -1147,12 +1153,14 @@ internal sealed partial class DiscussionWindow(
         CloseCommandMode();
         FlushDraft();
         _room = room;
+        StartVisit(room);
         foreach (var panel in new[] { _codexBindingEditor, _claudeBindingEditor, _sessionOptionsEditor })
             if (panel is not null) panel.IsVisible = false;
         _restoringDraft = true;
         try
         {
             var draft = room?.Draft;
+            _draftDiff = draft?.Diff;
             _editor.Text = draft?.Text ?? "";
             Attachments.Restore(draft?.Files ?? []);
             _relayFromCodex = draft?.RelayCodex ?? false;
@@ -1260,6 +1268,8 @@ internal sealed partial class DiscussionWindow(
             Id = room.Id, Title = room.Title, Created = room.Created, Updated = room.Updated,
             CodexChatId = room.CodexChatId, CodexDesktop = room.CodexDesktop, CodexChatTitle = room.CodexChatTitle,
             ClaudeEffort = room.ClaudeEffort, ClaudeModel = room.ClaudeModel,
+            Brief = room.Brief, BriefVersion = room.BriefVersion, ClaudeBrief = room.ClaudeBrief, CodexBrief = room.CodexBrief,
+            ParentRoom = room.ParentRoom, AsideAgent = room.AsideAgent, LastViewed = room.LastViewed,
             Claude = room.Claude, Draft = room.Draft, Messages = [.. room.Messages],
             ClaudePermissions = room.ClaudePermissions, NewCodexFolder = room.NewCodexFolder, CodexWorkspace = room.CodexWorkspace,
         };
@@ -1817,13 +1827,15 @@ internal sealed partial class DiscussionWindow(
             _status.Text = "Could not move the attachments into this session: " + error.Message;
             return;
         }
+        var diff = MatchingDiff(text);
+        _draftDiff = null;
         _editor.Clear();
         text = ComposerAttachments.WithFiles(text, attached);
         sent = ComposerAttachments.WithFiles(sent, attached);
         Attachments.Clear();
         var pending = targets.Count == 2 ? DeliveryRecipients.Codex | DeliveryRecipients.Claude : RecipientFlag(targets[0]);
         var message = new DiscussionMessage(DiscussionMember.Boss, targets.Count == 2 ? null : targets[0], text, DateTimeOffset.Now,
-            RelayTo: relayTo, DiscussWith: discuss?.Partner, PendingFor: pending, PostId: Guid.NewGuid());
+            RelayTo: relayTo, DiscussWith: discuss?.Partner, PendingFor: pending, PostId: Guid.NewGuid(), Diff: diff);
         var post = new UserPost(message, Append(room, message));
         await RunAsync(room, targets.Select(agent => new Delivery(agent, DiscussionMember.Boss, sent, null, relayTo is not null, discuss, attached, post)));
     }
@@ -1836,11 +1848,15 @@ internal sealed partial class DiscussionWindow(
         var previous = stream.LastInputIssued;
         var issued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         stream.LastInputIssued = issued.Task;
+        var diff = MatchingDiff(text);
+        _draftDiff = null;
         _editor.Clear();
         var message = new DiscussionMessage(DiscussionMember.Boss, agent, text, DateTimeOffset.Now,
-            TaskUpdate: true, PostId: Guid.NewGuid(), UnconfirmedFor: RecipientFlag(agent));
+            TaskUpdate: true, PostId: Guid.NewGuid(), UnconfirmedFor: RecipientFlag(agent), Diff: diff);
         var saved = Append(room, message);
         var post = new Delivery(agent, DiscussionMember.Boss, text, null, Post: new UserPost(message, saved));
+        var briefVersion = room.BriefVersion;
+        var withBrief = WithBrief(room, text);
         var attempted = false;
         try
         {
@@ -1852,10 +1868,14 @@ internal sealed partial class DiscussionWindow(
                 stream.AgentProfile != CurrentAgentProfile?.Invoke(room, agent) || room.IsDeleted)
                 throw new InvalidOperationException("The original task is no longer available.");
             attempted = true;
-            var receipt = sendUpdate(text, token);
+            var receipt = sendUpdate(withBrief, token);
             issued.TrySetResult();
             await receipt;
-            if (!room.IsDeleted) await SetPostDelivery(room, post, DeliveryStage.Confirmed);
+            if (!room.IsDeleted)
+            {
+                if (briefVersion > 0) RecordBriefReceipt(room, agent, briefVersion, stream.AgentProfile);
+                await SetPostDelivery(room, post, DeliveryStage.Confirmed);
+            }
         }
         catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or
             OperationCanceledException or TimeoutException or KeyNotFoundException or System.Text.Json.JsonException)
@@ -1908,7 +1928,7 @@ internal sealed partial class DiscussionWindow(
         // A discussion needs room for every exchange (lead → partner → lead) plus the final answer.
         var discussRoundsForRun = queue.Select(item => item.Discuss?.ExchangesLeft ?? 0).DefaultIfEmpty().Max();
         var limit = discussRoundsForRun > 0 ? 2 * discussRoundsForRun + 2 : MaxAgentReplies;
-        var partnerAsked = false;
+        var partnerAsked = queue.Any(item => item.Discuss is { } plan && item.To == plan.Partner);
         var stop = false;
         try
         {
@@ -1987,7 +2007,9 @@ internal sealed partial class DiscussionWindow(
                 turnToken.ThrowIfCancellationRequested();
                 if (delivery.Post is { } post && !await post.Saved)
                     throw new IOException("Could not save the queued message. The request was not sent.");
-                var (body, file) = await Task.Run(() => ForAgentWithFile(delivery.Text, AttachmentsFolder(room), $"{delivery.From}-to-{agent}"));
+                var briefVersion = room.BriefVersion;
+                var withBrief = WithBrief(room, delivery.Text);
+                var (body, file) = await Task.Run(() => ForAgentWithFile(withBrief, AttachmentsFolder(room), $"{delivery.From}-to-{agent}"));
                 // The agent gets the files themselves, not paths parsed back out of the text.
                 IReadOnlyList<string> files = file is null ? delivery.Files ?? [] : [file, .. delivery.Files ?? []];
                 var prompt = Envelope(room, agent, delivery.From, body, delivery.ForwardedFrom, delivery.Relay, delivery.Discuss);
@@ -2028,10 +2050,15 @@ internal sealed partial class DiscussionWindow(
                 {
                     await Task.WhenAny(turn, stream.Receipt);
                     if (stream.Receipt.IsCompletedSuccessfully)
+                    {
+                        if (briefVersion > 0) RecordBriefReceipt(room, agent, briefVersion, stream.AgentProfile);
                         confirmed = await SetPostDelivery(room, delivery, DeliveryStage.Confirmed);
+                    }
                 }
                 answer = await turn;
                 if (!confirmed) await SetPostDelivery(room, delivery, DeliveryStage.Confirmed);
+                if (!confirmed && briefVersion > 0 && (answer is not null || stream.Receipt.IsCompletedSuccessfully))
+                    RecordBriefReceipt(room, agent, briefVersion, stream.AgentProfile);
             }
             catch (Exception error)
             {
@@ -2098,6 +2125,14 @@ internal sealed partial class DiscussionWindow(
                     Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog), completedDesktop);
                 return;
             }
+            if (DecisionRequest.Parse(body) is { } decision)
+            {
+                stop = true;
+                outcome = "This discussion needs your decision.";
+                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, decision.Question, DateTimeOffset.Now,
+                    Note: note, WorkLog: workLog, Decision: decision), completedDesktop);
+                return;
+            }
             if (delivery.Discuss is { } plan)
             {
                 if (agent == plan.Partner)
@@ -2109,7 +2144,7 @@ internal sealed partial class DiscussionWindow(
                     if (plan.Partner == DiscussionMember.Claude && room.Claude is null)
                     {
                         outcome = "Codex wants to discuss with Claude, but this session has no Claude chat selected.";
-                        _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog), completedDesktop);
+                        _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
                         stop = true;
                         return;
                     }
@@ -2119,7 +2154,7 @@ internal sealed partial class DiscussionWindow(
                 else
                 {
                     // The lead's answer to Boss (or anything after the last exchange) ends the discussion.
-                    _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Final: true, Note: note, WorkLog: workLog), completedDesktop);
+                    _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Final: true, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
                     outcome = partnerAsked
                         ? $"{plan.Lead} and {plan.Partner} finished the discussion. {plan.Lead} sent you the final answer."
                         : $"{plan.Lead} answered without asking {plan.Partner}.";
@@ -2130,7 +2165,7 @@ internal sealed partial class DiscussionWindow(
             if (delivery.Relay) next = agent == DiscussionMember.Codex ? DiscussionMember.Claude : DiscussionMember.Codex;
             if (next is not { } handoff)
             {
-                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog), completedDesktop);
+                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
                 return;
             }
             if (handoff == DiscussionMember.Claude && room.Claude is null)
@@ -2145,7 +2180,7 @@ internal sealed partial class DiscussionWindow(
             void QueueHandoff(DiscussionMember target, DiscussionPlan? plan)
             {
                 var handoffMessage = new DiscussionMessage(agent, target, body, DateTimeOffset.Now, Note: note, WorkLog: workLog,
-                    PendingFor: RecipientFlag(target), PostId: Guid.NewGuid());
+                    PendingFor: RecipientFlag(target), PostId: Guid.NewGuid(), Diff: delivery.Post?.Message.Diff);
                 var savedHandoff = Append(room, handoffMessage, completedDesktop);
                 queue.Enqueue(new Delivery(target, agent, body, null, Discuss: plan, Post: new UserPost(handoffMessage, savedHandoff)));
             }
@@ -2238,6 +2273,7 @@ internal sealed partial class DiscussionWindow(
         SpeakReply(room, message);
         room.Messages.Add(message);
         room.Updated = message.Time;
+        if (ViewingChat && _stick && ReferenceEquals(room, _room)) room.LastViewed = DateTimeOffset.UtcNow;
         var saved = Persist(room, preserveReply: receivedReply);
         if (ReferenceEquals(room, _room))
         {
@@ -2288,8 +2324,16 @@ internal sealed partial class DiscussionWindow(
     {
         var view = new MarkdownView { IsVisible = false };
         var waiting = new TextBlock { Text = "•", FontSize = 18, Foreground = MemberColor(agent), LetterSpacing = 2 };
-        var steps = new TextBlock { FontSize = 11.5, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, IsVisible = false, LineHeight = 17 };
-        var log = WorkLogPanel(steps, expanded: true);
+        var steps = new SelectableTextBlock { FontSize = 11.5, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, IsVisible = false, LineHeight = 17 };
+        var log = WorkLogPanel(steps);
+        var askStep = TrayvoraTheme.Chip("Ask about this step");
+        askStep.Click += (_, _) =>
+        {
+            var step = !string.IsNullOrWhiteSpace(steps.SelectedText) ? steps.SelectedText
+                : stream.CurrentStep?.Label ?? stream.Snapshot().Activity;
+            if (!string.IsNullOrWhiteSpace(step)) ComposeContext(agent, $"Regarding this {agent} step:\n{step}\n\n");
+            else _status.Text = "Waiting for the first reported step.";
+        };
         log.IsVisible = false;
         var stop = new Button { Content = $"Stop {agent}" };
         TrayvoraTheme.Ghost(stop);
@@ -2300,13 +2344,14 @@ internal sealed partial class DiscussionWindow(
             stream.Activity("Stop requested", record: false);
             request.Cancel();
         };
-        var activity = new TextBlock { FontSize = 11, Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var activity = new TextBlock { FontSize = 11, Foreground = TrayvoraTheme.Muted, MaxHeight = 23, MaxWidth = 450, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        activity.PointerPressed += (_, _) => log.IsExpanded = !log.IsExpanded;
         var meta = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 8,
-            Children = { new TextBlock { Text = DisplayName(agent), FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = MemberColor(agent) }, activity, stop },
+            Children = { new TextBlock { Text = DisplayName(agent), FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = MemberColor(agent) }, stop },
         };
-        var column = new StackPanel { Spacing = 4, Children = { meta, log, waiting, view } };
+        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep), log, waiting, view } };
         var row = TimelineRow(agent, column);
         Button? steer = null;
         if (SupportsLiveInput || agent == DiscussionMember.Codex || stream.Steer is not null)
@@ -2338,7 +2383,11 @@ internal sealed partial class DiscussionWindow(
             var (text, activity, version) = bubble.Stream.Snapshot();
             var seconds = (int)(DateTime.Now - bubble.Started).TotalSeconds;
             var doing = activity ?? (text.Length == 0 ? "is working" : "is writing");
-            bubble.Activity.Text = seconds < 1 ? doing + "…" : $"{doing}… · {seconds} s";
+            var current = bubble.Stream.CurrentStep;
+            bubble.Activity.Text = current is { } step
+                ? step.State == "running" ? $"{step.Label} · {(int)(DateTimeOffset.Now - step.Started).TotalSeconds} s"
+                    : $"{step.Label.ReplaceLineEndings(" ")} · {step.State ?? "reported"}"
+                : $"{doing}… · {seconds} s";
             if (text.Length == 0) bubble.Waiting.Text = new string('•', 1 + (int)(DateTime.Now - bubble.Started).TotalMilliseconds / 380 % 3);
             if (version == bubble.Version) continue;
             var steps = bubble.Stream.WorkLog ?? "";
@@ -2368,10 +2417,27 @@ internal sealed partial class DiscussionWindow(
         Content = new ScrollViewer { MaxHeight = 188, Content = steps },
     };
 
-    private static Expander SavedWorkLog(string log) => WorkLogPanel(new SelectableTextBlock
+    private Expander SavedWorkLog(string log, DiscussionMember agent)
     {
-        FontSize = 11.5, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, Text = log,
-    });
+        var text = new SelectableTextBlock { Text = log, TextWrapping = TextWrapping.Wrap };
+        var ask = TrayvoraTheme.Chip("Ask about selected step");
+        ask.Click += (_, _) =>
+        {
+            var selected = string.IsNullOrWhiteSpace(text.SelectedText) ? log.Split('\n')[^1] : text.SelectedText;
+            ComposeContext(agent, $"Regarding this {agent} step:\n{selected}\n\n");
+        };
+        return new Expander { Header = "Work log", Content = new StackPanel { Children =
+            { new ScrollViewer { Content = text, MaxHeight = 188 }, ask } } };
+    }
+
+    private void ComposeContext(DiscussionMember agent, string context)
+    {
+        CloseCommandMode();
+        SelectReplyRoute(agent == DiscussionMember.Claude ? DiscussionTarget.Claude : DiscussionTarget.Codex);
+        PromptTemplates.InsertInto(_editor, context);
+        DraftChanged();
+        _editor.Focus();
+    }
 
     private static string CommandTitle(DiscussionMessage message)
     {
@@ -2429,7 +2495,7 @@ internal sealed partial class DiscussionWindow(
                     failedTools,
                 },
             };
-            if (message.WorkLog is { Length: > 0 } failedLog) notice.Children.Insert(1, SavedWorkLog(failedLog));
+            if (message.WorkLog is { Length: > 0 } failedLog) notice.Children.Insert(1, SavedWorkLog(failedLog, message.Sender));
             AttachTools(notice, failedTools, message);
             Place(message, notice, scroll, insertAt);
             return;
@@ -2510,9 +2576,11 @@ internal sealed partial class DiscussionWindow(
         body.MaxWidth = 704;
         var tools = LazyTools(alignRight: false);
         var column = new StackPanel { Spacing = 4, Children = { header, body } };
+        if (message.Decision is { } decision) column.Children.Add(DecisionCard(decision));
+        if (message.Diff is { } diff) column.Children.Add(DiffCard(diff));
         if (message.WorkLog is { Length: > 0 } log)
         {
-            var work = SavedWorkLog(log);
+            var work = SavedWorkLog(log, message.Sender);
             work.HorizontalAlignment = HorizontalAlignment.Left;
             column.Children.Add(work);
         }
@@ -2680,6 +2748,16 @@ internal sealed partial class DiscussionWindow(
             items.Add(item);
         }
 
+        if (message.Sender != DiscussionMember.Boss && !message.Failed && message.Command is null)
+        {
+            var reviewer = OtherAgent(message.Sender);
+            Add("⇄", "Review", $"Request review from {reviewer}", () => RequestReviewAsync(message, reviewer));
+        }
+        var asideTarget = message.Sender == DiscussionMember.Boss ? message.To ?? DiscussionMember.Codex : message.Sender;
+        Add("⑂", "Ask aside", $"Start a side question for {asideTarget}", () => OpenAsideAsync(message, asideTarget));
+        if (_room?.ParentRoom is not null && message.Sender != DiscussionMember.Boss)
+            Add("↩", "Use in task", "Bring this answer to the parent discussion", () => ReturnFromAsideAsync(message));
+        Add("◆", null, "Pin to shared brief", () => PinBriefAsync(message));
         if (view is not null)
         {
             Add("", "Select", "Select plain text across the whole message (Esc to return)", () => { view.ToggleSelecting(); return Task.CompletedTask; });
@@ -2784,9 +2862,10 @@ internal sealed partial class DiscussionWindow(
                 var work = new ReplyStream();
                 foreach (var entry in turn.Activity) work.Observe(entry);
                 work.FinishActivity(turn.Status == "interrupted");
+                var decision = turn.Status == "completed" && !string.IsNullOrEmpty(turn.Answer) ? DecisionRequest.Parse(StripAddress(turn.Answer)) : null;
                 replacement = replacement with
                 {
-                    DeliveryId = null, Text = string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer,
+                    Decision = decision, ActivityAt = DateTimeOffset.UtcNow, DeliveryId = null, Text = decision?.Question ?? (string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer),
                     Failed = turn.Status == "failed", Interrupted = turn.Status == "interrupted", WorkLog = work.WorkLog,
                 };
             }
@@ -2850,6 +2929,7 @@ internal sealed partial class DiscussionWindow(
         }
         if (_room is not { } room) return;
         var files = ComposerAttachments.FilesIn(message.Text, AttachmentsFolder(room));
+        _draftDiff = message.Diff;
         _editor.Text = ComposerAttachments.WithoutFiles(message.Text);
         Attachments.Restore(files);
         _relayFromCodex = targets == DeliveryRecipients.Codex && message.RelayTo == DiscussionMember.Claude;

@@ -60,6 +60,8 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 activity?.Report(new(key, $"{kind} · {update}"));
                 break;
             case "turn/plan/updated":
+                if (String(data, "explanation") is { Length: > 0 } explanation)
+                    activity?.Report(new("plan:explanation", "Plan update · " + explanation[..Math.Min(1200, explanation.Length)]));
                 if (data.TryGetProperty("plan", out var plan) && plan.ValueKind == JsonValueKind.Array)
                     foreach (var (step, position) in plan.EnumerateArray().Take(30).Select((step, position) => (step, position)))
                         if (String(step, "step") is { } task)
@@ -105,6 +107,16 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 "inProgress" or "running" => "running",
                 _ => completed ? "completed" : "running",
             };
+            if (type == "commandExecution" && item.TryGetProperty("exitCode", out var exit) &&
+                exit.ValueKind == JsonValueKind.Number && exit.TryGetInt32(out var code)) label += $" · exit {code}";
+            if (type == "fileChange" && item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array)
+            {
+                var names = changes.EnumerateArray().Take(6).Select(change => String(change, "path"))
+                    .OfType<string>().Select(path => Path.GetFileName(path.Replace('\\', '/')))
+                    .Where(name => name.Length is > 0 and <= 120 && !name.Any(char.IsControl));
+                var files = string.Join(", ", names);
+                if (files.Length > 0) label += " · " + files;
+            }
             activity?.Report(new("tool:" + id, label, status));
         }
         else if (completed && type == "plan" && String(item, "text") is { } plan)

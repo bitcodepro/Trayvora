@@ -146,7 +146,8 @@ internal sealed partial class DiscussionWindow
         _dateRow.Children.AddRange([_timelineDate, dateRule]);
         Grid.SetRow(timeline, 1);
         Grid.SetRow(runActions, 2);
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { _dateRow, timeline, runActions } };
+        var heading = new StackPanel { Children = { _dateRow, _contextBar } };
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { heading, timeline, runActions } };
         var composer = BuildComposer();
         var chat = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), ClipToBounds = true };
         Grid.SetRow(composer, 1);
@@ -369,7 +370,15 @@ internal sealed partial class DiscussionWindow
         {
             CloseWorkbenchPreview(restoreFocus: false);
             reply(target, quote);
-        }, literalPath, preferDiff: changed);
+        }, literalPath, preferDiff: changed, comment: (target, diff) =>
+        {
+            if (_room is null) NewRoom();
+            if (_room is null) return;
+            CloseWorkbenchPreview(restoreFocus: false);
+            _draftDiff = diff;
+            reply(target, diff.Quote);
+            DraftChanged();
+        });
         preview.CloseRequested += () => { if (ReferenceEquals(preview, _workbenchPreview)) CloseWorkbenchPreview(); };
         _workbenchPreview = preview;
 

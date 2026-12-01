@@ -146,7 +146,7 @@ internal sealed class FilePreview : Border, IDisposable
     internal Panel HeaderActions { get; }
     internal Panel FooterActions { get; }
 
-    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply, bool literalPath = false, bool preferDiff = false)
+    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply, bool literalPath = false, bool preferDiff = false, Action<DiscussionTarget, DiffComment>? comment = null)
     {
         Focusable = true;
         Padding = new Thickness(16);
@@ -207,6 +207,20 @@ internal sealed class FilePreview : Border, IDisposable
         void Quote(DiscussionTarget to)
         {
             if (file is null || loading) return;
+            if (changes is not null && mode != PreviewMode.Source && comment is not null)
+            {
+                var onBase = ReferenceEquals(body.Content, split) && !string.IsNullOrEmpty(before.SelectedText);
+                var block = ReferenceEquals(body.Content, split) ? onBase ? before : after : diffText;
+                var side = ReferenceEquals(block, before) ? "base diff rows" : ReferenceEquals(block, after) ? "working diff rows" : "unified diff rows";
+                var displayed = ReferenceEquals(block, before) ? changes.Before : ReferenceEquals(block, after) ? changes.After : changes.Unified;
+                // Match the platform line endings used by Avalonia's inline LineBreak selection.
+                if (ReferenceEquals(block, diffText) && diffText.Inlines?.Count > 0)
+                    displayed = displayed.ReplaceLineEndings(Environment.NewLine);
+                comment(to, DiffComment.Capture(file, baseFolder ?? Path.GetDirectoryName(file)!, changes, side,
+                    displayed, block.SelectionStart, block.SelectionEnd));
+                CloseRequested?.Invoke();
+                return;
+            }
             var selected = ReferenceEquals(body.Content, split) ? before.SelectedText is { Length: > 0 } left ? left : after.SelectedText
                 : ReferenceEquals(body.Content, unifiedScroll) ? diffText.SelectedText : text.SelectedText;
             var value = string.IsNullOrEmpty(selected) ? excerpt : selected;
