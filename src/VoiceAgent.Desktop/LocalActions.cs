@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace VoiceAgent.Desktop;
 
@@ -53,19 +54,6 @@ internal static class LocalActions
         return $"Branch: {branch ?? "(detached HEAD)"}{Environment.NewLine}Commit: {head ?? "(no commit yet)"}";
     }
 
-    internal static async Task<string> FileChangesAsync(string path, CancellationToken ct)
-    {
-        var directory = Workspace(Path.GetDirectoryName(path)!);
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(8));
-        var result = await RunGitWithLimitAsync(GitExecutable(), directory, limit.Token, 256_000, "--literal-pathspecs",
-            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--", Path.GetFileName(path));
-        if (result is null) throw new IOException("No Git HEAD is available for this file.");
-        if (result.Length > 0) return result;
-        var tracked = await RunGitAsync(GitExecutable(), directory, limit.Token, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", Path.GetFileName(path));
-        return tracked is null ? "This file is not tracked in HEAD." : "No changes compared with HEAD.";
-    }
-
     public static async Task InitializeEmptyRepositoryAsync(string directory)
     {
         directory = Workspace(directory);
@@ -81,7 +69,7 @@ internal static class LocalActions
         }
     }
 
-    private static string GitExecutable()
+    internal static string GitExecutable()
     {
         var executable = Environment.GetEnvironmentVariable("VOICEAGENT_GIT_EXE")
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "cmd", "git.exe");
@@ -95,12 +83,15 @@ internal static class LocalActions
     private static Task<string?> RunGitAsync(string executable, string directory, CancellationToken ct, params string[] args) =>
         RunGitWithLimitAsync(executable, directory, ct, 2048, args);
 
-    private static async Task<string?> RunGitWithLimitAsync(string executable, string directory, CancellationToken ct, int capacity, params string[] args)
+    internal static Task<string?> RunGitWithLimitAsync(string executable, string directory, CancellationToken ct, int capacity, params string[] args) =>
+        RunGitWithLimitAsync(executable, directory, ct, capacity, true, args);
+
+    internal static async Task<string?> RunGitWithLimitAsync(string executable, string directory, CancellationToken ct, int capacity, bool trimOutput, params string[] args)
     {
         var start = new ProcessStartInfo(executable)
         {
             WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
+            RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8,
         };
         foreach (var key in start.Environment.Keys.Where(key => key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
         {
@@ -111,6 +102,7 @@ internal static class LocalActions
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
         start.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
         start.Environment["GIT_CONFIG_GLOBAL"] = "NUL";
+        start.Environment["GIT_NO_LAZY_FETCH"] = "1";
         foreach (var argument in new[] { "--no-pager", "-c", "core.fsmonitor=false" }.Concat(args))
         {
             start.ArgumentList.Add(argument);
@@ -125,7 +117,9 @@ internal static class LocalActions
             if (length == output.Length) throw new IOException("The Git result exceeds the preview limit.");
             await process.WaitForExitAsync(ct);
             await stderr;
-            return process.ExitCode == 0 ? new string(output, 0, length).Trim() : null;
+            if (process.ExitCode != 0) return null;
+            var result = new string(output, 0, length);
+            return trimOutput ? result.Trim() : result;
         }
         finally
         {

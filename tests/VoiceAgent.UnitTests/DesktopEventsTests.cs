@@ -45,6 +45,7 @@ public sealed class DesktopEventsTests
                 window.Close();
                 VerifyOverlay();
                 VerifySessions();
+                VerifyWorkbenchPreview();
                 VerifyCommandMode();
                 VerifyCodexCommandMode();
                 VerifyTerminalReplacement();
@@ -78,6 +79,76 @@ public sealed class DesktopEventsTests
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         await result.Task.WaitAsync(TimeSpan.FromSeconds(20));
+    }
+
+    private static void VerifyWorkbenchPreview()
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-workbench-");
+        var window = new Window { Width = 1180, Height = 720 };
+        DiscussionWindow? view = null;
+        try
+        {
+            var path = Path.Combine(folder.FullName, "sample file%20.md");
+            File.WriteAllText(path, "# Explorer preview fixture");
+            var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
+            var room = new DiscussionRoom { Claude = new ClaudeChat(Guid.NewGuid(), folder.FullName, "Fixture chat") };
+            store.Save(room);
+            view = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Preview sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+            {
+                ExplorerSettingsDirectory = folder.FullName,
+            };
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            void Click(string name) => WaitForButton(view, name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click("Collapse discussions");
+            Click("Collapse file explorer");
+            Click("Expand discussions");
+            Click("Expand file explorer");
+            Click("Collapse header");
+            Click("Expand header");
+            var explorer = view.GetLogicalDescendants().OfType<WorkspaceExplorer>().Single();
+            Assert.True(explorer.IsEffectivelyVisible);
+            var editor = view.GetLogicalDescendants().OfType<TextBox>().First(box => box.AcceptsReturn && box.IsEffectivelyVisible);
+            editor.Text = "Keep this draft";
+            TreeViewItem? FindFile(string name) => explorer.GetLogicalDescendants().OfType<TreeViewItem>()
+                .FirstOrDefault(item => AutomationProperties.GetName(item) == name);
+            void OpenFile(string name)
+            {
+                PumpUntil(() => FindFile(name) is not null);
+                Assert.IsType<TreeViewItem>(FindFile(name)).RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            }
+            OpenFile(Path.GetFileName(path));
+            PumpUntil(() => view.GetLogicalDescendants().OfType<TextBox>().Any(box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true));
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBox>(), box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true);
+            Click("Maximize");
+            Click("Restore");
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
+            Assert.Equal("Keep this draft", editor.Text);
+            using (var image = new Avalonia.Media.Imaging.WriteableBitmap(new PixelSize(6, 4), new Vector(96, 96)))
+                image.Save(Path.Combine(folder.FullName, "new-image.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+            OpenFile("new-image.png");
+            PumpUntil(() => view.GetLogicalDescendants().OfType<Image>().Any(image => image.Source is not null));
+            Assert.Contains(view.GetLogicalDescendants().OfType<Image>(), image => image.Source is not null);
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Light"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(TrayvoraTheme.IsLight);
+            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Dark"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(TrayvoraTheme.IsLight);
+            view.Pause();
+            Pump(view.PendingSaves);
+        }
+        finally
+        {
+            view?.DisposeWorkbench();
+            window.Close();
+            folder.Delete(recursive: true);
+        }
     }
 
     private static void VerifyOverlay()
@@ -303,17 +374,17 @@ public sealed class DesktopEventsTests
             var voice = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>()
                 .Single(b => Equals(b.Content, "Voice mode"));
             var switches = Assert.IsType<StackPanel>(mode.Parent);
-            var codexMode = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Command Codex"));
-            Assert.Equal("Command Claude", mode.Content);
-            Assert.Equal<Control>([voice, mode, codexMode], switches.Children);
+            var codexMode = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Codex CLI"));
+            var chatMode = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Chat"));
+            Assert.Equal("Claude CLI", mode.Content);
+            Assert.Equal<Control>([chatMode, codexMode, mode], switches.Children);
             Assert.True(mode.IsEffectivelyVisible);
             Assert.True(voice.IsEffectivelyVisible);
 
             editor.Text = "/version";
             mode.IsChecked = true;
             Assert.True(mode.IsEffectivelyVisible);
-            Assert.True(voice.IsEffectivelyVisible);
-            Assert.False(voice.IsEnabled);
+            Assert.False(voice.IsEffectivelyVisible);
             Assert.True(line.IsEffectivelyVisible);
             Assert.False(editor.IsEffectivelyVisible);
             var console = controls.OfType<Button>().Single(b => Equals(b.Content, "Claude console"));
@@ -464,8 +535,8 @@ public sealed class DesktopEventsTests
             window.Show();
             PumpUntil(() => view.IsEnabled);
             var controls = view.GetLogicalDescendants().ToArray();
-            var codex = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Command Codex"));
-            var claude = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Command Claude"));
+            var codex = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Codex CLI"));
+            var claude = controls.OfType<Avalonia.Controls.Primitives.ToggleButton>().Single(b => Equals(b.Content, "Claude CLI"));
             var editor = controls.OfType<TextBox>().Single(b => b.PlaceholderText?.StartsWith("Message Codex") == true);
             var line = controls.OfType<TextBox>().Single(b => b.PlaceholderText == "Type / for Claude CLI commands");
             var list = controls.OfType<ListBox>().Single(b => AutomationProperties.GetName(b) == "Claude command suggestions");
@@ -843,12 +914,15 @@ public sealed class DesktopEventsTests
             // The number of rounds comes from Settings and applies to the next discussion.
             rounds = 2;
             calls.Clear();
-            editor.Text = "Обсуди с Клодом ещё раз";
+            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Discuss together"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            editor.Text = "Review the final design";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Pump(Task.Delay(300));
             Assert.Equal(5, calls.Count); // lead + 2 × (partner + lead)
             Assert.Contains("at most 2 times", calls[0].Text);
             Assert.Contains("That was the last exchange", calls[^1].Text);
+            Assert.Equal(DiscussionMember.Claude, store.Load().Single().Messages.Last(message => message.Sender == DiscussionMember.Boss).DiscussWith);
         }
         finally
         {
@@ -1189,6 +1263,7 @@ public sealed class DesktopEventsTests
             Assert.Equal(DeliveryRecipients.None, store.ReadRoom(room.Id).Messages.Single(m => m.Text == "Codex first").UnconfirmedFor);
 
             var replayed = false;
+            view.DisposeWorkbench();
             var restarted = new DiscussionWindow(restartStore, (_, _, _, _, _, _) =>
             {
                 replayed = true;
@@ -1205,8 +1280,9 @@ public sealed class DesktopEventsTests
         }
         finally
         {
+            (window.Content as DiscussionWindow)?.DisposeWorkbench();
             window.Close();
-            folder.Delete(recursive: true);
+            DeleteClosedWorkspace(folder);
         }
     }
 
@@ -1900,6 +1976,16 @@ public sealed class DesktopEventsTests
     {
         var deadline = DateTime.UtcNow.AddSeconds(8);
         while (!done() && DateTime.UtcNow < deadline) Pump(Task.Delay(20));
+    }
+
+    private static void DeleteClosedWorkspace(DirectoryInfo folder)
+    {
+        // Windows can still be completing a cancelled filesystem notification after its watcher closes.
+        for (var attempt = 0; ; attempt++)
+        {
+            try { folder.Delete(recursive: true); return; }
+            catch (IOException) when (attempt < 20) { Pump(Task.Delay(25)); }
+        }
     }
 
     /// <summary>

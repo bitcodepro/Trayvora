@@ -12,7 +12,60 @@ namespace VoiceAgent.Desktop;
 
 internal static class TrayvoraTheme
 {
-    private static IBrush Color(string value) => Brush.Parse(value);
+    private static readonly Dictionary<string, SolidColorBrush> BrushesByToken = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, (string Dark, string Light)> Palette = new(StringComparer.Ordinal)
+    {
+        ["#0E1016"] = ("#181C1B", "#F7F8F5"), ["#12141C"] = ("#141A18", "#EAEFE9"),
+        ["#171A24"] = ("#202624", "#FFFFFF"), ["#1F2330"] = ("#28312C", "#EDF2EC"),
+        ["#272C3B"] = ("#323E37", "#DFEAE2"), ["#2A2F3E"] = ("#3C4941", "#CFDAD2"),
+        ["#E9ECF5"] = ("#EEF3EF", "#203029"), ["#8E96AB"] = ("#ACBCB2", "#4D6457"),
+        ["#5E667A"] = ("#95A79D", "#5B6F62"), ["#7C8CFF"] = ("#9BE5BA", "#09744F"),
+        ["#262B4D"] = ("#2B493A", "#D9EFE0"), ["#F0627A"] = ("#F78196", "#A12441"),
+        ["#4FD1A1"] = ("#80D8AD", "#116F4A"), ["#F5B65C"] = ("#F1BD72", "#855300"),
+        ["#6EA8FF"] = ("#8BC9BA", "#136A68"), ["#F19A6B"] = ("#F1AA82", "#9A481E"),
+        ["#B7BDCD"] = ("#CAD7CF", "#354F41"), ["#C9CEDD"] = ("#D2DDD6", "#354F41"),
+        ["#3A4054"] = ("#49594F", "#A5BAAC"), ["#2F3546"] = ("#39483F", "#CADFD2"),
+        ["#2D3360"] = ("#335343", "#C7E7D4"), ["#12151E"] = ("#1B221E", "#F7F9F6"),
+        ["#151924"] = ("#222B26", "#F1F5F1"), ["#141720"] = ("#1C2520", "#F4F7F3"),
+        ["#3D4785"] = ("#3C6352", "#9ED6B7"), ["#919FFF"] = ("#B2EFCB", "#076344"),
+        ["#6B7AF0"] = ("#81CCA0", "#055337"), ["#0E1130"] = ("#102A20", "#FFFFFF"),
+    };
+    private static string? _themeFile;
+    public static bool IsLight { get; private set; }
+
+    private static IBrush Color(string token)
+    {
+        if (!Palette.TryGetValue(token, out var colors)) return Brush.Parse(token);
+        if (!BrushesByToken.TryGetValue(token, out var brush))
+            BrushesByToken[token] = brush = new SolidColorBrush(Avalonia.Media.Color.Parse(IsLight ? colors.Light : colors.Dark));
+        return brush;
+    }
+
+    public static void Load(string settingsDirectory)
+    {
+        _themeFile = Path.Combine(settingsDirectory, "color-scheme.json");
+        try { ApplyScheme(SettingsFile.Read<string>(_themeFile) == "light"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { ApplyScheme(false); }
+    }
+
+    public static void Select(bool light)
+    {
+        ApplyScheme(light);
+        if (_themeFile is not null) SettingsFile.Write(_themeFile, light ? "light" : "dark");
+    }
+
+    private static void ApplyScheme(bool light)
+    {
+        IsLight = light;
+        foreach (var (token, brush) in BrushesByToken)
+        {
+            var (dark, bright) = Palette[token];
+            brush.Color = Avalonia.Media.Color.Parse(light ? bright : dark);
+        }
+        if (Avalonia.Application.Current is { } app)
+            app.RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
+    }
 
     public static readonly IBrush Background = Color("#0E1016");
     public static readonly IBrush Sidebar = Color("#12141C");
@@ -407,7 +460,6 @@ internal static class TrayvoraTheme
 
     public static void Apply(Window window)
     {
-        window.RequestedThemeVariant = ThemeVariant.Dark;
         window.Background = Background;
         window.Foreground = Text;
         window.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Inter");
@@ -507,7 +559,7 @@ internal static class TrayvoraTheme
         Child = new TextBlock
         {
             Text = initials, FontSize = size * .38, FontWeight = FontWeight.Bold,
-            Foreground = Color("#0E1016"),
+            Foreground = Color("#0E1130"),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         },
     };

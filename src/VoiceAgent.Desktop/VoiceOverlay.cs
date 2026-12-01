@@ -748,6 +748,10 @@ internal sealed class VoiceOverlay : Window
                 _discussion.CheckRemoteTurn = _sharedChat.CheckTurnAsync;
             }
             _discussion.RunningChanged += RefreshControls;
+            _discussion.ExplorerSettingsDirectory = _settingsDirectory;
+            _discussion.ShowAudioTools = ShowDiscussionAudioTools;
+            _discussion.WorkbenchSettingsRequested += () => SettingsRequested?.Invoke();
+            _discussion.WorkbenchSetupRequested += ShowReadiness;
             _discussion.Initialize();
             _discussion.BackRequested += CloseDiscussion;
             if (_replyAudio is not null) _discussion.Speak = text => _replyAudio.ReadAsync(text);
@@ -817,10 +821,14 @@ internal sealed class VoiceOverlay : Window
     private FilePreview? _fileView;
     private void ShowFile(string path, string? workspace, string? attachments, Action<DiscussionTarget, string> reply)
     {
-        if (_fileView is not null) _shell.Children.Remove(_fileView);
+        if (_fileView is not null)
+        {
+            _shell.Children.Remove(_fileView);
+            _fileView.Dispose();
+        }
         var pane = new FilePreview(path, workspace, attachments, reply) { Width = Math.Clamp(Bounds.Width * .46, 310, 720) };
         _fileView = pane;
-        pane.CloseRequested += () => { _shell.Children.Remove(pane); if (_fileView == pane) _fileView = null; };
+        pane.CloseRequested += () => { _shell.Children.Remove(pane); pane.Dispose(); if (_fileView == pane) _fileView = null; };
         Grid.SetColumn(pane, 3);
         _shell.Children.Add(pane);
         pane.Focus();
@@ -890,6 +898,16 @@ internal sealed class VoiceOverlay : Window
     }
 
     private AudioToTextView? _audioToText;
+
+    private void ShowDiscussionAudioTools(Control anchor)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var transcribe = new MenuItem { Header = "Audio to text" };
+        var speak = new MenuItem { Header = "Text to audio" };
+        transcribe.Click += (_, _) => { if (OperatingSystem.IsWindows()) OpenAudioToText(fromDiscussion: true); };
+        speak.Click += (_, _) => { if (OperatingSystem.IsWindows()) OpenTextToAudio(fromDiscussion: true); };
+        new MenuFlyout { Items = { transcribe, speak } }.ShowAt(anchor);
+    }
     private AccountsView? _accounts;
     private Button? _chatGptButton;
     private Button? _claudeButton;
@@ -1149,7 +1167,7 @@ internal sealed class VoiceOverlay : Window
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private void OpenAudioToText()
+    private void OpenAudioToText(bool fromDiscussion = false)
     {
         if (_audioToText is null)
         {
@@ -1163,22 +1181,34 @@ internal sealed class VoiceOverlay : Window
                     () => _speech?.Current.Local ?? 0,
                     index => _speech?.ModelAt(index).Exists ?? (index == 0 && _model.Exists),
                     (index, progress, ct) => _speech is not null ? _speech.ModelAt(index).DownloadAsync(progress, ct) : _model.DownloadAsync(progress, ct)));
-            _audioToText.BackRequested += CloseDiscussion;
+            _audioToText.BackRequested += BackFromAudioTools;
         }
+        _returnToDiscussionFromAudio = fromDiscussion;
         ShowPage(_audioToText, "Trayvora · Audio to text");
         _audioToText.Refresh();
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private void OpenTextToAudio()
+    private void OpenTextToAudio(bool fromDiscussion = false)
     {
         if (_settingsDirectory is null) return;
         if (_textToAudio is null)
         {
             _textToAudio = new TextToAudioView(_settingsDirectory, () => _speech?.Current.ProtectedKey);
-            _textToAudio.BackRequested += CloseDiscussion;
+            _textToAudio.BackRequested += BackFromAudioTools;
         }
+        _returnToDiscussionFromAudio = fromDiscussion;
         ShowPage(_textToAudio, "Trayvora · Text to audio");
+    }
+
+    private bool _returnToDiscussionFromAudio;
+
+    private void BackFromAudioTools()
+    {
+        var fromDiscussion = _returnToDiscussionFromAudio;
+        _returnToDiscussionFromAudio = false;
+        if (fromDiscussion && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+        else CloseDiscussion();
     }
 
     /// <summary>Shows the window with the Sessions view open.</summary>
@@ -1879,6 +1909,8 @@ internal sealed class VoiceOverlay : Window
     {
         _disposed = true;
         _discussion?.Pause();
+        _discussion?.DisposeWorkbench();
+        _fileView?.Dispose();
         _accounts?.Stop();
         HideTerminal();
         if (OperatingSystem.IsWindows())

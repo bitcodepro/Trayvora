@@ -51,7 +51,6 @@ internal sealed partial class DiscussionWindow(
     /// <summary>Raised when the user presses Back to return to the main view.</summary>
     public event Action? BackRequested;
     private readonly Button _back = new() { Content = "←  Back" };
-    private Control? _header;
     private const int MaxAgentReplies = 4;
     // Codex accepts 16,000 characters per turn; the rest is left for the routing instructions Trayvora adds.
     internal const int MaxLength = 12000;
@@ -153,17 +152,22 @@ internal sealed partial class DiscussionWindow(
         AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 44, MaxHeight = 160,
         VerticalContentAlignment = VerticalAlignment.Top,
     };
-    private readonly Button _send = new() { Content = new TextBlock { Text = TrayvoraTheme.IconSend, FontFamily = IconFont, FontSize = 16 } };
-    private readonly Button _attachButton = new() { Content = new TextBlock { Text = "\uE723", FontFamily = IconFont, FontSize = 15 } };
+    private readonly Button _send = new() { Content = "Send" };
+    private readonly Button _attachButton = new() { Content = "Attach" };
     private ComposerAttachments? _attachments;
     private ComposerAttachments Attachments => _attachments ??= new ComposerAttachments(
-        () => _room is { } room ? AttachmentsFolder(room) : null);
+        () => _room is { } room ? AttachmentsFolder(room) : null, () =>
+        {
+            if (_room is null) NewRoom();
+            return _room is not null;
+        });
 
     private string AttachmentsFolder(DiscussionRoom room) => Path.Combine(store.Directory, "attachments", room.Id.ToString("N"));
     internal const double EditorMinHeight = 44, EditorDefaultMaxHeight = 160;
     private readonly Button _pause = new() { Content = "Stop session", IsVisible = false };
     private readonly Button _queuePause = new() { Content = "Pause queue", IsVisible = false };
     private readonly Button _mic = new();
+    private readonly Button _cancelDictation = new() { Content = "Cancel dictation", IsVisible = false };
     private readonly ComboBox _recognizer = new() { ItemsSource = new[] { "Recognition: default", "Recognition: Whisper", "Recognition: OpenAI" }, SelectedIndex = 0, IsVisible = false };
     private Action<bool?>? _recognitionChanged;
 
@@ -185,11 +189,13 @@ internal sealed partial class DiscussionWindow(
     // Relay toggles: when on, the agent's reply is passed to the other agent (and shown here).
     private readonly Button _relayCodex = RelayToggle(DiscussionMember.Claude);
     private readonly Button _relayClaude = RelayToggle(DiscussionMember.Codex);
+    private readonly Button _noRelay = TrayvoraTheme.Chip("None");
     private bool _relayFromCodex;
     private bool _relayFromClaude;
+    private readonly Button _discuss = TrayvoraTheme.Chip("Discuss together");
+    private bool _discussTogether;
     private readonly Button _collapse = new();
     private readonly StackPanel _details = new() { Spacing = 12 };
-    private readonly TextBlock _summary = new() { FontSize = 12, Foreground = TrayvoraTheme.Muted, TextTrimming = TextTrimming.CharacterEllipsis, IsVisible = false };
     private static bool _headerCollapsed;
 
     // Rendering: only the latest page of a session is drawn; older messages load on request.
@@ -218,11 +224,11 @@ internal sealed partial class DiscussionWindow(
         _back.Click += (_, _) => BackRequested?.Invoke();
         Avalonia.Automation.AutomationProperties.SetName(_back, "Back to Trayvora");
         TrayvoraTheme.Primary(_send);
-        _send.Classes.Add("round");
-        TrayvoraTheme.StyleControls(_mic);
-        _mic.Classes.Add("round");
+        TrayvoraTheme.Ghost(_mic);
         _mic.IsVisible = dictate is not null;
         _mic.Click += async (_, _) => await ToggleDictationAsync();
+        TrayvoraTheme.Ghost(_cancelDictation);
+        _cancelDictation.Click += (_, _) => _dictationCancel?.Cancel();
         UpdateMic();
         Avalonia.Automation.AutomationProperties.SetName(_send, "Send");
         TrayvoraTheme.Primary(_newRoom);
@@ -306,8 +312,10 @@ internal sealed partial class DiscussionWindow(
         _toCodex.Click += (_, _) => SetTarget(DiscussionTarget.Codex);
         _toClaude.Click += (_, _) => SetTarget(DiscussionTarget.Claude);
         _toBoth.Click += (_, _) => SetTarget(DiscussionTarget.Both);
-        _relayCodex.Click += (_, _) => { _relayFromCodex = !_relayFromCodex; SetTarget(DiscussionTarget.Codex); };
-        _relayClaude.Click += (_, _) => { _relayFromClaude = !_relayFromClaude; SetTarget(DiscussionTarget.Claude); };
+        _relayCodex.Click += (_, _) => SelectReplyRoute(DiscussionTarget.Codex, relay: true);
+        _relayClaude.Click += (_, _) => SelectReplyRoute(DiscussionTarget.Claude, relay: true);
+        _noRelay.Click += (_, _) => SelectReplyRoute(_target);
+        _discuss.Click += (_, _) => SelectReplyRoute(_target, discuss: true);
         TrayvoraTheme.StyleControls(_collapse);
         TrayvoraTheme.Ghost(_collapse);
         _collapse.Click += (_, _) => { _headerCollapsed = !_headerCollapsed; UpdateHeader(); };
@@ -388,7 +396,7 @@ internal sealed partial class DiscussionWindow(
         {
             if (args.Key != Key.Enter || args.KeyModifiers.HasFlag(KeyModifiers.Shift)) return;
             args.Handled = true;
-            await PostAsync();
+            if (!_commandEnterDown) await PostAsync();
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         KeyDown += (_, args) =>
         {
@@ -397,20 +405,7 @@ internal sealed partial class DiscussionWindow(
             else if (args.Key == Key.Escape) { BackRequested?.Invoke(); args.Handled = true; }
         };
 
-        var chat = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
-        var header = BuildHeader();
-        _header = header;
-        var composer = BuildComposer();
-        var body = new Grid { Children = { _scroll, _jump } };
-        Grid.SetRow(body, 1);
-        Grid.SetRow(composer, 2);
-        chat.Children.AddRange([header, body, composer]);
-
-        var shell = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
-        var sidebar = BuildSidebar();
-        Grid.SetColumn(chat, 1);
-        shell.Children.AddRange([sidebar, chat]);
-        Content = shell;
+        Content = BuildWorkbench();
 
         _draftTimer.Tick += (_, _) => FlushDraft();
         SetTarget(DiscussionTarget.Codex);
@@ -486,6 +481,7 @@ internal sealed partial class DiscussionWindow(
         _live.Clear();
         RenderLatest(room);
         ShowRunState();
+        UpdateWorkbenchActivity();
     }
 
     internal Func<DiscussionRoom, DiscussionMember, string?>? CurrentAgentProfile { get; set; }
@@ -630,28 +626,29 @@ internal sealed partial class DiscussionWindow(
 
     private Control BuildSidebar()
     {
+        var brand = new TextBlock { Text = "Trayvora", FontSize = 20, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var brandRow = new DockPanel { Children = { _foldDiscussions, brand } };
+        DockPanel.SetDock(_foldDiscussions, Dock.Right);
         var top = new StackPanel
         {
             Spacing = 12,
             Children =
             {
-                _back,
-                new TextBlock { Text = "Sessions", FontSize = 18, FontWeight = FontWeight.SemiBold, Margin = new Thickness(4, 0, 0, 0) },
+                brandRow,
                 _newRoom,
                 _roomSearch,
                 TrayvoraTheme.Caption("Saved sessions"),
                 _roomsEmpty,
             },
         };
-        var footer = TrayvoraTheme.Hint("Sessions are saved on this computer until you delete them. Several sessions can run at the same time.");
-        footer.Margin = new Thickness(4, 8, 4, 0);
+        var footer = new StackPanel { Spacing = 4, Children = { _workbenchSettings, _workbenchSetup } };
         var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 4 };
         Grid.SetRow(_rooms, 1);
         Grid.SetRow(footer, 2);
         grid.Children.AddRange([top, _rooms, footer]);
         return new Border
         {
-            Width = 270,
+            Width = 218,
             Background = TrayvoraTheme.Sidebar,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 1, 0),
@@ -720,19 +717,17 @@ internal sealed partial class DiscussionWindow(
             });
         }
 
-        var top = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
-        var actions = openTerminal is null ? TrayvoraTheme.Row(_export, _queuePause, _pause, _delete, _collapse) : TrayvoraTheme.Row(_terminal, _export, _queuePause, _pause, _delete, _collapse);
-        actions.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(actions, 1);
-        _title.Margin = new Thickness(-4, 0, 0, 0);
+        var top = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 6 };
+        var appearance = TrayvoraTheme.Row(_lightTheme, _darkTheme, _collapse);
+        appearance.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(appearance, 2);
         ToolTip.SetTip(_title, "Click to rename");
-        var titleBlock = new StackPanel { Spacing = 0, Children = { _title, _summary } };
-        _summary.Margin = new Thickness(0, -2, 0, 0);
-        top.Children.AddRange([titleBlock, actions]);
+        Grid.SetColumn(_title, 1);
+        top.Children.AddRange([_back, _title, appearance]);
 
-        static Control Binding(string who, IBrush color, Control picker, Control extra, Control search, Control create) => new StackPanel
+        static Control Binding(string who, IBrush color, Control picker, Control extra, Control search, Control create) => new WrapPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = 8,
+            Orientation = Orientation.Horizontal, ItemSpacing = 6, LineSpacing = 4,
             Children =
             {
                 TrayvoraTheme.Dot(color, 8),
@@ -752,6 +747,8 @@ internal sealed partial class DiscussionWindow(
             Orientation = Orientation.Horizontal, Spacing = 8,
             Children = { new TextBlock { Text = "Claude may", FontSize = 12, Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center }, _claudeRights },
         });
+        var actions = openTerminal is null ? TrayvoraTheme.Row(_export, _delete) : TrayvoraTheme.Row(_terminal, _export, _delete);
+        _details.Children.Add(actions);
 
         var yes = new Button { Content = "Delete session" };
         var no = new Button { Content = "Keep" };
@@ -780,87 +777,111 @@ internal sealed partial class DiscussionWindow(
             Background = TrayvoraTheme.Sidebar,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(24, 14, 24, 14),
-            Child = new StackPanel { Spacing = 12, Children = { top, _details, _confirm } },
+            Padding = new Thickness(10, 5),
+            Child = new StackPanel { Spacing = 5, Children = { top, _details, _confirm } },
         };
     }
 
     private void UpdateHeader()
     {
         _details.IsVisible = !_headerCollapsed;
-        _summary.IsVisible = _headerCollapsed;
+        _lightTheme.IsVisible = _darkTheme.IsVisible = !_headerCollapsed;
         _collapse.Content = new TextBlock { Text = _headerCollapsed ? "\uE70D" : "\uE70E", FontFamily = IconFont, FontSize = 12 };
-        var tip = _headerCollapsed ? "Show chat settings" : "Hide chat settings";
+        var tip = _headerCollapsed ? "Expand header" : "Collapse header";
         ToolTip.SetTip(_collapse, tip);
         Avalonia.Automation.AutomationProperties.SetName(_collapse, tip);
-        if (_room is { } room)
-            _summary.Text = $"Codex: {(room.OwnCodexThread ? "own thread" : room.CodexChatTitle ?? "chat")}   ·   Claude: {room.Claude?.Title ?? "not selected"}";
+        UpdateExplorerWorkspace();
     }
 
     private Control BuildComposer()
     {
-        var toRow = new WrapPanel
+        static WrapPanel Wrap(params Control[] controls)
         {
-            Orientation = Orientation.Horizontal, ItemSpacing = 6, LineSpacing = 6,
-            Children = { new TextBlock { Text = "To", Foreground = TrayvoraTheme.Muted, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 4, 0) }, Joined(_toCodex, _relayCodex), Joined(_toClaude, _relayClaude), _toBoth, RelayHint() },
-        };
-        var bottom = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        Grid.SetColumn(_counter, 1);
-        bottom.Children.AddRange([toRow, _counter]);
+            var row = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 6, LineSpacing = 6 };
+            row.Children.AddRange(controls);
+            return row;
+        }
 
-        var input = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,Auto"), ColumnSpacing = 8 };
+        static TextBlock Label(string text) => new()
+        {
+            Text = text, Foreground = TrayvoraTheme.Muted, FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0),
+        };
+
+        static Control RouteGroup(string label, params Control[] controls) => new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6, Children = { Label(label), Wrap(controls) },
+        };
+
+        var audioTools = new Button { Content = "Audio tools", IsVisible = _showAudioTools is not null };
+        TrayvoraTheme.Ghost(audioTools);
+        audioTools.Click += (_, _) => _showAudioTools?.Invoke(audioTools);
+        var routing = Wrap(
+            RouteGroup("Send to", _toCodex, _toClaude, _toBoth),
+            RouteGroup("Then", _noRelay, _relayCodex, _relayClaude, _discuss, RelayHint()),
+            audioTools);
+
         var templates = Templates.Button(() => _editor.Text, text => PromptTemplates.InsertInto(_editor, text));
-        templates.VerticalAlignment = VerticalAlignment.Bottom;
-        _send.VerticalAlignment = VerticalAlignment.Bottom;
-        _mic.VerticalAlignment = VerticalAlignment.Bottom;
-        _attachButton.VerticalAlignment = VerticalAlignment.Bottom;
+        templates.Content = "Templates";
+        templates.Classes.Remove("round");
+        TrayvoraTheme.Ghost(templates);
         TrayvoraTheme.Ghost(_attachButton);
-        ToolTip.SetTip(_attachButton, "Attach files (or drop them here, or paste a picture with Ctrl+V)");
+        ToolTip.SetTip(_attachButton, "Attach files, drop them into the chat, or paste a picture with Ctrl+V");
         Avalonia.Automation.AutomationProperties.SetName(_attachButton, "Attach files");
         _attachButton.Click += async (_, _) => await ChooseAttachmentsAsync();
-        Grid.SetColumn(_attachButton, 1);
-        Grid.SetColumn(templates, 2);
-        Grid.SetColumn(_mic, 3);
-        Grid.SetColumn(_send, 4);
-        input.Children.AddRange([_editor, _attachButton, templates, _mic, _send]);
         Attachments.Problem += problem => _status.Text = problem;
         Attachments.Changed += () => { UpdateComposer(); DraftChanged(); };
+        Attachments.OpenPreview += path =>
+        {
+            var room = _room;
+            if (room is null) return;
+            var folder = AttachmentsFolder(room);
+            ShowWorkbenchPreview(path, folder, folder, (target, quote) => InsertFileReview(room, target, quote), literalPath: true);
+        };
         Attachments.HandlePaste(_editor);
+
         _voiceMode.IsVisible = dictate is not null;
         _voiceMode.FontSize = 11.5;
         _voiceMode.Padding = new Thickness(10, 3);
-        _commandClaude.FontSize = _commandCodex.FontSize = _voiceMode.FontSize;
-        _commandClaude.Padding = _commandCodex.Padding = _voiceMode.Padding;
-        toRow.Children.Add(new StackPanel
-        {
-            Orientation = Orientation.Horizontal, Spacing = 6, Children = { _voiceMode, _commandClaude, _commandCodex },
-        });
         _recognizer.FontSize = 11.5;
         _recognizer.MinHeight = 26;
         _recognizer.Padding = new Thickness(10, 2);
-        ToolTip.SetTip(_recognizer, "How the 🎤 dictation in sessions is recognized: local Whisper (free, offline) or OpenAI (needs the API key in Settings).");
+        ToolTip.SetTip(_recognizer, "Choose local Whisper or OpenAI for dictation in sessions.");
+        Avalonia.Automation.AutomationProperties.SetName(_recognizer, "Recognition");
         _recognizer.SelectionChanged += (_, _) =>
         {
             try { _recognitionChanged?.Invoke(Recognizers.Value(_recognizer.SelectedIndex)); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         };
         TrayvoraTheme.StyleControls(_recognizer);
-        toRow.Children.Add(_recognizer);
 
-        var messageInput = new StackPanel { Spacing = 8, Children = { ResizeGrip(), Attachments.Chips, input, _level } };
+        var submit = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _counter, _send } };
+        DockPanel.SetDock(submit, Dock.Right);
+        var actions = new DockPanel
+        {
+            Children = { submit, Wrap(_attachButton, _mic, _cancelDictation, _recognizer, _voiceMode, templates) },
+        };
+        var messageInput = new StackPanel
+        {
+            Spacing = 8,
+            Children = { ResizeGrip(), Attachments.Chips, _editor, _level, actions, TrayvoraTheme.Divider(), routing },
+        };
         var commandInput = BuildCommandInput(messageInput);
         var box = new Border
         {
             Background = TrayvoraTheme.Surface,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(14, 10, 10, 10),
-            Child = new StackPanel { Spacing = 8, Children = { messageInput, commandInput, bottom } },
+            CornerRadius = new CornerRadius(16),
+            Padding = new Thickness(14, 10, 14, 10),
+            Child = new StackPanel { Spacing = 8, Children = { BuildInputModes(), messageInput, commandInput } },
         };
         _editor.GotFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Accent;
         _editor.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Border;
-        Attachments.AcceptDrops(this, on => box.BorderBrush = on ? TrayvoraTheme.Accent : _editor.IsFocused ? TrayvoraTheme.Accent : TrayvoraTheme.Border);
+        _commandInput.GotFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Accent;
+        _commandInput.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Border;
+        Attachments.AcceptDrops(this, on => box.BorderBrush = on || _editor.IsFocused || _commandInput.IsFocused
+            ? TrayvoraTheme.Accent : TrayvoraTheme.Border);
         return new Border
         {
             Padding = new Thickness(20, 6, 20, 16),
@@ -914,9 +935,10 @@ internal sealed partial class DiscussionWindow(
 
     private async Task ChooseAttachmentsAsync()
     {
-        if (_room is null) NewRoom();
         if (TopLevel.GetTopLevel(this)?.StorageProvider is not { } storage) return;
+        var origin = _room;
         var files = await storage.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions { Title = "Attach files", AllowMultiple = true });
+        if (!ReferenceEquals(origin, _room)) return;
         await Attachments.AddFilesAsync(files.Select(file => Avalonia.Platform.Storage.StorageProviderExtensions.TryGetLocalPath(file)).OfType<string>());
     }
 
@@ -1057,6 +1079,7 @@ internal sealed partial class DiscussionWindow(
             _items.Insert(0, room);
             if (_room is null) room.Draft = ReadDraft();
             Open(room);
+            if (room.Draft is { } draft && (draft.Text.Length > 0 || draft.Files.Length > 0)) DraftChanged();
             RefreshList();
             _title.Focus();
             _title.SelectAll();
@@ -1085,7 +1108,7 @@ internal sealed partial class DiscussionWindow(
     private readonly DispatcherTimer _draftTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private bool _restoringDraft;
 
-    private DiscussionDraft ReadDraft() => new(_editor.Text ?? "", Attachments.Files.ToArray(), _target, _relayFromCodex, _relayFromClaude);
+    private DiscussionDraft ReadDraft() => new(_editor.Text ?? "", Attachments.Files.ToArray(), _target, _relayFromCodex, _relayFromClaude, _discussTogether);
 
     private void DraftChanged()
     {
@@ -1104,6 +1127,7 @@ internal sealed partial class DiscussionWindow(
 
     private void Open(DiscussionRoom? room)
     {
+        CloseWorkbenchPreview(restoreFocus: false);
         _openVersion++;
         CloseCommandMode();
         FlushDraft();
@@ -1116,6 +1140,7 @@ internal sealed partial class DiscussionWindow(
             Attachments.Restore(draft?.Files ?? []);
             _relayFromCodex = draft?.RelayCodex ?? false;
             _relayFromClaude = draft?.RelayClaude ?? false;
+            _discussTogether = draft?.Discuss ?? false;
             SetTarget(draft?.To ?? DiscussionTarget.Codex);
         }
         finally { _restoringDraft = false; }
@@ -1124,8 +1149,7 @@ internal sealed partial class DiscussionWindow(
         _live.Clear();
         _messages.Children.Clear();
         _rendered.Clear();
-        _title.Text = room?.Title ?? "";
-        if (_header is not null) _header.IsVisible = room is not null;
+        _title.Text = room?.Title ?? "Discussions";
         UpdateHeader();
         _title.IsEnabled = room is not null;
         RefreshList();
@@ -1439,7 +1463,7 @@ internal sealed partial class DiscussionWindow(
 
     // ── Composer ─────────────────────────────────────────────────────────
 
-    /// <summary>"?" next to the chips: the key phrases that pass a reply on without the ⇄ toggle.</summary>
+    /// <summary>Shows the phrases that can add a handoff to a message.</summary>
     private static Control RelayHint()
     {
         var hint = new TextBlock
@@ -1447,7 +1471,7 @@ internal sealed partial class DiscussionWindow(
             Text = "\uE946", FontFamily = IconFont, FontSize = 14, Foreground = TrayvoraTheme.Muted,
             VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0),
         };
-        ToolTip.SetTip(hint, "Pass the reply on without the ⇄ toggle: end your message with a phrase such as\n"
+        ToolTip.SetTip(hint, "Choose who gets the reply, or end your message with a phrase such as\n"
             + string.Join("\n", KeyPhrases.Current.ForwardLines.Select(example => "  • " + example))
             + "\n\nLet them work it out together and send you one final answer:\n"
             + string.Join("\n", KeyPhrases.Current.DiscussLines.Select(example => "  • " + example))
@@ -1458,51 +1482,44 @@ internal sealed partial class DiscussionWindow(
 
     private static Button RelayToggle(DiscussionMember to)
     {
-        var button = new Button
-        {
-            Content = new StackPanel
-            {
-                Orientation = Orientation.Horizontal, Spacing = 4,
-                Children =
-                {
-                    new TextBlock { Text = "\uE8AB", FontFamily = IconFont, FontSize = 11, VerticalAlignment = VerticalAlignment.Center },
-                    new TextBlock { Text = to.ToString(), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center },
-                },
-            },
-        };
-        button.Classes.Add("chip");
+        var button = TrayvoraTheme.Chip(to.ToString());
         var tip = $"Pass the reply on to {to}";
         ToolTip.SetTip(button, $"{tip}. Or end your message with \"{(to == DiscussionMember.Claude ? "перешли Клоду" : "перешли Кодексу")}\".");
         Avalonia.Automation.AutomationProperties.SetName(button, tip);
         return button;
     }
 
-    private static Control Joined(Button main, Button relay)
-    {
-        main.CornerRadius = new CornerRadius(14, 0, 0, 14);
-        relay.CornerRadius = new CornerRadius(0, 14, 14, 0);
-        relay.Margin = new Thickness(-1, 0, 0, 0);
-        relay.Padding = new Thickness(8, 4, 10, 4);
-        return new StackPanel { Orientation = Orientation.Horizontal, Children = { main, relay } };
-    }
-
     private bool RelayFor(DiscussionMember agent) => agent == DiscussionMember.Codex ? _relayFromCodex : _relayFromClaude;
 
-    /// <summary>The ⇄ toggles that stay on after choosing <paramref name="target"/>: only the chosen agent's own.</summary>
+    private void SelectReplyRoute(DiscussionTarget target, bool relay = false, bool discuss = false)
+    {
+        _relayFromCodex = relay && target == DiscussionTarget.Codex && !_relayFromCodex;
+        _relayFromClaude = relay && target == DiscussionTarget.Claude && !_relayFromClaude;
+        _discussTogether = discuss;
+        SetTarget(target);
+    }
+
+    /// <summary>Keeps the handoff for the selected recipient after an address change.</summary>
     internal static (bool Codex, bool Claude) RelayAfterSwitch(DiscussionTarget target, bool codex, bool claude) =>
         (target == DiscussionTarget.Codex && codex, target == DiscussionTarget.Claude && claude);
 
     private void SetTarget(DiscussionTarget target)
     {
         _target = target;
-        // Only the chosen recipient can pass its reply on: switching clears the other ⇄ toggle.
+        // A handoff is only available for a message addressed to one agent.
         (_relayFromCodex, _relayFromClaude) = RelayAfterSwitch(target, _relayFromCodex, _relayFromClaude);
+        if (target == DiscussionTarget.Both) _discussTogether = false;
         DraftChanged();
         TrayvoraTheme.SetSelected(_toCodex, target == DiscussionTarget.Codex);
         TrayvoraTheme.SetSelected(_toClaude, target == DiscussionTarget.Claude);
         TrayvoraTheme.SetSelected(_toBoth, target == DiscussionTarget.Both);
         TrayvoraTheme.SetSelected(_relayCodex, _relayFromCodex);
         TrayvoraTheme.SetSelected(_relayClaude, _relayFromClaude);
+        TrayvoraTheme.SetSelected(_noRelay, !_relayFromCodex && !_relayFromClaude && !_discussTogether);
+        TrayvoraTheme.SetSelected(_discuss, _discussTogether);
+        _relayCodex.IsVisible = target == DiscussionTarget.Codex;
+        _relayClaude.IsVisible = target == DiscussionTarget.Claude;
+        _noRelay.IsEnabled = !InCommandMode && _commandCancel is null && target != DiscussionTarget.Both;
         var relay = target switch
         {
             DiscussionTarget.Codex when _relayFromCodex => " — reply goes on to Claude",
@@ -1524,7 +1541,7 @@ internal sealed partial class DiscussionWindow(
         _counter.Foreground = length > MaxTypedLength ? TrayvoraTheme.Danger : TrayvoraTheme.Faint;
         _counter.IsVisible = !InCommandMode;
         var idle = CurrentRun is null && _commandCancel is null;
-        _commandClaude.IsEnabled = _commandCodex.IsEnabled = CurrentRun is null && _dictationStop is null && !Attachments.Copying;
+        UpdateInputModes();
         var open = _room is not null;
         var files = _attachments?.Files.Count ?? 0;
         if (Attachments.Copying) _counter.Text = "Copying attachment…";
@@ -1539,7 +1556,10 @@ internal sealed partial class DiscussionWindow(
         _delete.IsEnabled = idle && open;
         var messageMode = !InCommandMode;
         _voiceMode.IsEnabled = _recognizer.IsEnabled = messageMode;
-        _toCodex.IsEnabled = _toClaude.IsEnabled = _toBoth.IsEnabled = _relayCodex.IsEnabled = _relayClaude.IsEnabled = messageMode && _commandCancel is null;
+        var canAddress = messageMode && _commandCancel is null;
+        _toCodex.IsEnabled = _toClaude.IsEnabled = _toBoth.IsEnabled = _relayCodex.IsEnabled = _relayClaude.IsEnabled = canAddress;
+        _noRelay.IsEnabled = canAddress && _target != DiscussionTarget.Both;
+        _discuss.IsEnabled = _noRelay.IsEnabled;
         _codexChat.IsEnabled = _claudeChat.IsEnabled = _codexSearch.IsEnabled = _claudeSearch.IsEnabled = _claudeRights.IsEnabled = _newCodex.IsEnabled = _newClaude.IsEnabled = idle && open;
         _loadDesktop.IsEnabled = idle && open && !Equals(_loadDesktop.Content, "Loading…");
         _loadClaude.IsEnabled = idle && open && !Equals(_loadClaude.Content, "Loading…");
@@ -1593,16 +1613,13 @@ internal sealed partial class DiscussionWindow(
 
     private void UpdateMic()
     {
-        _commandClaude.IsEnabled = _commandCodex.IsEnabled = CurrentRun is null && _dictationStop is null && _attachments?.Copying != true;
+        UpdateInputModes();
         var recording = _dictationStop is not null && !_dictationTranscribing;
-        _mic.Content = new TextBlock
-        {
-            Text = recording ? TrayvoraTheme.IconStop : TrayvoraTheme.IconMic,
-            FontFamily = IconFont, FontSize = 16,
-        };
+        _mic.Content = _dictationTranscribing ? "Transcribing…" : recording ? "Stop dictation" : "Dictate";
         if (recording && !_mic.Classes.Contains("recording")) _mic.Classes.Add("recording");
         if (!recording) _mic.Classes.Remove("recording");
         _mic.IsEnabled = !_dictationTranscribing;
+        _cancelDictation.IsVisible = _dictationCancel is not null;
         var tip = _dictationTranscribing ? "Transcribing…" : recording ? "Stop and insert the transcript" : "Dictate a message";
         ToolTip.SetTip(_mic, tip);
         Avalonia.Automation.AutomationProperties.SetName(_mic, tip);
@@ -1621,7 +1638,7 @@ internal sealed partial class DiscussionWindow(
         if (_room is null) NewRoom();
         if (_room is not { } origin) return;
         var target = _target;
-        var relays = (_relayFromCodex, _relayFromClaude);
+        var relays = (_relayFromCodex, _relayFromClaude, _discussTogether);
         var codex = (origin.CodexChatId, origin.CodexDesktop, CurrentAgentProfile?.Invoke(origin, DiscussionMember.Codex));
         var claude = (origin.Claude?.Id, CurrentAgentProfile?.Invoke(origin, DiscussionMember.Claude));
         var voiceSend = _voiceMode.IsChecked == true && string.IsNullOrWhiteSpace(_editor.Text) && Attachments.Files.Count == 0;
@@ -1674,7 +1691,7 @@ internal sealed partial class DiscussionWindow(
             _status.Text = "Transcript inserted. Edit it if needed, then press Enter to send.";
             _editor.Focus();
             if (voiceSend && _voiceMode.IsChecked == true && string.IsNullOrWhiteSpace(current) &&
-                Attachments.Files.Count == 0 && _send.IsEnabled && relays == (_relayFromCodex, _relayFromClaude) && target == _target &&
+                Attachments.Files.Count == 0 && _send.IsEnabled && relays == (_relayFromCodex, _relayFromClaude, _discussTogether) && target == _target &&
                 codex == (origin.CodexChatId, origin.CodexDesktop, CurrentAgentProfile?.Invoke(origin, DiscussionMember.Codex)) &&
                 claude == (origin.Claude?.Id, CurrentAgentProfile?.Invoke(origin, DiscussionMember.Claude))) await PostAsync();
         }
@@ -1736,6 +1753,7 @@ internal sealed partial class DiscussionWindow(
                 relayTo = other;
                 sent = phrase.Text;
             }
+            else if (addressed is null && _discussTogether) discuss = new DiscussionPlan(targets[0], other, DiscussExchanges);
             else if (addressed is null && RelayFor(targets[0])) relayTo = other;
         }
         if (!Ready(room, (relayTo ?? discuss?.Partner) is { } partnerAgent ? [.. targets, partnerAgent] : targets)) return;
@@ -2136,6 +2154,7 @@ internal sealed partial class DiscussionWindow(
             Render(message, scroll: false);
             foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
             ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
+            UpdateWorkbenchActivity();
         }
         RefreshList();
         return saved;
@@ -2264,7 +2283,11 @@ internal sealed partial class DiscussionWindow(
             bubble.View.Show(text);
             grew = true;
         }
-        if (grew) ScrollToEnd();
+        if (grew)
+        {
+            UpdateWorkbenchActivity();
+            ScrollToEnd();
+        }
     }
 
     private static Expander WorkLogPanel(TextBlock steps, bool expanded = false) => new()
@@ -2419,7 +2442,7 @@ internal sealed partial class DiscussionWindow(
             MaxWidth = BubbleWidth,
             // Agents write Markdown; what you typed is shown exactly as typed.
             Child = mine && message.ForwardedFrom is null
-                ? new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, FontSize = 13.5, LineHeight = 20 }
+                ? UserMessage(message)
                 : Markdown(message),
         };
         var tools = LazyTools(alignRight: mine);
@@ -2469,21 +2492,35 @@ internal sealed partial class DiscussionWindow(
 
     private MarkdownView Markdown(DiscussionMessage message)
     {
-        var room = _room;
-        var view = new MarkdownView { OpenFile = path =>
-        {
-            if (room is null) return;
-            PreviewFile?.Invoke(path, message.Workspace, AttachmentsFolder(room), (to, quote) =>
-            {
-                if (!_items.Contains(room)) return;
-                if (!ReferenceEquals(room, _room)) Open(room);
-                SetTarget(to);
-                PromptTemplates.InsertInto(_editor, quote);
-                _editor.Focus();
-            });
-        } };
+        var view = FileAwareMarkdown(message.Workspace);
         view.Show(message.Text);
         return view;
+    }
+
+    private Control UserMessage(DiscussionMessage message)
+    {
+        var text = new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, FontSize = 13.5, LineHeight = 20 };
+        if (_room is not { } room) return text;
+        var images = ComposerAttachments.FilesIn(message.Text, AttachmentsFolder(room)).Where(ComposerAttachments.IsImage).ToArray();
+        if (images.Length == 0) return text;
+        var thumbnails = FileAwareMarkdown(message.Workspace);
+        thumbnails.ShowAttachedImages(images);
+        return new StackPanel { Spacing = 6, Children = { text, thumbnails } };
+    }
+
+    private MarkdownView FileAwareMarkdown(string? workspace)
+    {
+        var room = _room;
+        var attachments = room is null ? null : AttachmentsFolder(room);
+        return new MarkdownView
+        {
+            PreviewImage = path => FilePreview.ReadThumbnailAsync(path, workspace, attachments),
+            OpenFile = path =>
+            {
+                if (room is null) return;
+                ShowWorkbenchPreview(path, workspace, attachments, (to, quote) => InsertFileReview(room, to, quote));
+            },
+        };
     }
 
     private void Place(DiscussionMessage message, Control control, bool scroll, int insertAt)
@@ -2721,6 +2758,7 @@ internal sealed partial class DiscussionWindow(
         Attachments.Restore(files);
         _relayFromCodex = targets == DeliveryRecipients.Codex && message.RelayTo == DiscussionMember.Claude;
         _relayFromClaude = targets == DeliveryRecipients.Claude && message.RelayTo == DiscussionMember.Codex;
+        _discussTogether = message.DiscussWith is not null;
         SetTarget(targets == DeliveryRecipients.Claude ? DiscussionTarget.Claude
             : targets == (DeliveryRecipients.Claude | DeliveryRecipients.Codex) ? DiscussionTarget.Both : DiscussionTarget.Codex);
         _editor.CaretIndex = _editor.Text.Length;

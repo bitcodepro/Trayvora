@@ -1,146 +1,364 @@
 using DiscussionTarget = VoiceAgent.Desktop.DiscussionWindow.DiscussionTarget;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
+using Microsoft.Win32.SafeHandles;
+using SkiaSharp;
 
 namespace VoiceAgent.Desktop;
 
-internal sealed class FilePreview : Border
+internal sealed class FilePreview : Border, IDisposable
 {
+    private const long MaxTextBytes = 32L * 1024 * 1024;
+    private const long MaxImageBytes = 24L * 1024 * 1024;
+    private const long MaxImagePixels = 16_000_000;
     private static readonly Regex Location = new(@"^(?<path>.+?)(?:(?::|#L)(?<line>\d+)(?:-L?(?<end>\d+))?)?$", RegexOptions.CultureInvariant);
+    private static readonly FontFamily Mono = new("Cascadia Mono, Consolas");
     private static readonly HashSet<string> Extensions = new(
-        ".cs .csproj .sln .slnx .fs .vb .cpp .cc .h .hpp .c .go .rs .py .js .mjs .tsx .jsx .ts .css .html .xml .xaml .axaml .md .txt .json .jsonl .yaml .yml .toml .ini .cfg .log .ps1 .sh .sql .java .kt .swift .rb .php .diff .patch .csv .props .targets".Split(' '),
+        ".cs .csproj .sln .slnx .fs .vb .cpp .cc .h .hpp .c .go .rs .py .js .mjs .tsx .jsx .ts .css .html .xml .xaml .axaml .md .txt .json .jsonl .yaml .yml .toml .ini .cfg .log .ps1 .sh .sql .java .kt .swift .rb .php .diff .patch .csv .props .targets .svg".Split(' '),
         StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> TextNames = new([".gitignore", ".gitattributes", ".editorconfig", "Dockerfile", "Makefile", "LICENSE"],
+        StringComparer.OrdinalIgnoreCase);
+    private static readonly SemaphoreSlim ThumbnailReads = new(2);
+    private readonly CancellationTokenSource _lifetime = new();
+    private Bitmap? _bitmap;
+    private bool _disposed;
+
     public event Action? CloseRequested;
-    internal static bool IsReference(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 2048 || value.Any(char.IsControl)) return false;
-        var path = Parse(value).Path;
-        return !path.Contains("://") && !path.StartsWith(@"\\") && !path.StartsWith("//") && Extensions.Contains(Path.GetExtension(path));
-    }
+
+    internal static bool IsReference(string? value) =>
+        value is { Length: > 0 and <= 2048 } && !value.Any(char.IsControl) && IsSupportedPath(Parse(value).Path);
+
+    internal static bool IsSupportedPath(string path) =>
+        IsLocalPath(path) && (Extensions.Contains(Path.GetExtension(path)) || TextNames.Contains(Path.GetFileName(path)) || ComposerAttachments.IsImage(path));
+
+    private static bool IsLocalPath(string path) => path.Length > 0 && !path.Any(char.IsControl)
+        && !path.Contains("://", StringComparison.Ordinal) && !path.StartsWith(@"\\") && !path.StartsWith("//")
+        && !(Path.IsPathRooted(path) && !Path.IsPathFullyQualified(path))
+        && !path.AsSpan(path.Length > 1 && char.IsAsciiLetter(path[0]) && path[1] == ':' ? 2 : 0).Contains(':');
 
     internal static (string Path, int Line, int End) Parse(string value)
     {
-        var match = Location.Match(Uri.UnescapeDataString(value.Trim()));
-        var path = match.Groups["path"].Value;
+        var match = Location.Match(value.Trim());
+        var path = Uri.UnescapeDataString(match.Groups["path"].Value);
         if (path.Length > 3 && path[0] == '/' && char.IsAsciiLetter(path[1]) && path[2] == ':') path = path[1..];
         var line = int.TryParse(match.Groups["line"].Value, out var l) ? Math.Max(1, l) : 1;
         return (path, line, int.TryParse(match.Groups["end"].Value, out var e) ? Math.Max(line, e) : line);
     }
 
+    internal static string ReferenceForPath(string path) => path.Replace("%", "%25", StringComparison.Ordinal).Replace("#", "%23", StringComparison.Ordinal);
+
     internal static string Resolve(string value, params string?[] roots)
     {
         if (!IsReference(value)) throw new IOException("Unsupported file reference.");
-        var (raw, _, _) = Parse(value);
-        foreach (var root in roots.OfType<string>().Where(Path.IsPathFullyQualified))
-        {
-            var full = Path.GetFullPath(raw, root);
-            var relative = Path.GetRelativePath(root, full);
-            if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar) || Path.IsPathRooted(relative) || relative.Contains(':')) continue;
-            if (!File.Exists(full)) continue;
-            for (FileSystemInfo? item = new FileInfo(full); item is not null; item = item is FileInfo file ? file.Directory : ((DirectoryInfo)item).Parent)
-                if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Choose the file manually to open a linked path.");
-            return full;
-        }
-        throw new IOException("The linked file is missing or outside this chat’s workspace. Choose a local file to view.");
+        return ResolvePath(Parse(value).Path, mustExist: true, roots);
     }
 
-    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply)
+    internal static string ResolvePath(string path, bool mustExist, params string?[] roots)
+    {
+        if (!IsSupportedPath(path)) throw new IOException("Unsupported file reference.");
+        string? missing = null;
+        foreach (var root in roots.OfType<string>().Where(Path.IsPathFullyQualified))
+        {
+            if (!IsLocalPath(root)) continue;
+            var full = Path.GetFullPath(path, root);
+            var relative = Path.GetRelativePath(root, full);
+            if (relative == "." || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || Path.IsPathRooted(relative) || relative.Contains(':') || Directory.Exists(full)) continue;
+
+            var file = new FileInfo(full);
+            for (FileSystemInfo? item = file; item is not null; item = item is FileInfo info ? info.Directory : ((DirectoryInfo)item).Parent)
+            {
+                var attributes = item.Attributes;
+                if (attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Choose the file manually to open a linked path.");
+            }
+            if (file.Exists) return full;
+            missing ??= full;
+        }
+        return !mustExist && missing is not null ? missing
+            : throw new IOException("The linked file is missing or outside this chat’s workspace. Choose a local file to view.");
+    }
+
+    internal static FileStream OpenRead(string path, bool asynchronous = false, bool stable = false)
+    {
+        var sharing = stable ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete;
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, sharing, 4096, asynchronous);
+        // Validate the opened handle against a path swapped between validation and open.
+        if (!OperatingSystem.IsWindows()) return file;
+        var buffer = new StringBuilder(512);
+        var size = GetFinalPathNameByHandle(file.SafeFileHandle, buffer, (uint)buffer.Capacity, 0);
+        if (size >= buffer.Capacity)
+        {
+            buffer.EnsureCapacity(checked((int)size + 1));
+            size = GetFinalPathNameByHandle(file.SafeFileHandle, buffer, (uint)buffer.Capacity, 0);
+        }
+        var final = size > 0 && size < buffer.Capacity ? buffer.ToString() : null;
+        if (final is not null && final.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+            string.Equals(final[4..], path, StringComparison.OrdinalIgnoreCase)) return file;
+        file.Dispose();
+        throw new IOException("The file changed or points to a different location.");
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint pathLength, uint flags);
+
+    internal static async Task<Bitmap?> ReadThumbnailAsync(string path, string? workspace, string? attachments)
+    {
+        if (!IsReference(path) || !ComposerAttachments.IsImage(Parse(path).Path)) return null;
+        await ThumbnailReads.WaitAsync().ConfigureAwait(false);
+        try { return await Task.Run(() => ReadImage(Resolve(path, workspace, attachments), 240)).ConfigureAwait(false); }
+        catch (Exception error) when (IsReadError(error)) { return null; }
+        finally { ThumbnailReads.Release(); }
+    }
+
+    private static Bitmap ReadImage(string path, int edge)
+    {
+        using var file = OpenRead(path, stable: true);
+        if (file.Length > MaxImageBytes) throw new IOException("Image preview supports files up to 24 MiB.");
+        SKImageInfo dimensions;
+        using (var codec = SKCodec.Create(new SKManagedStream(file, false)))
+        {
+            if (codec is null) throw new IOException("The image could not be decoded.");
+            dimensions = codec.Info;
+            if (dimensions.Width <= 0 || dimensions.Height <= 0 || (long)dimensions.Width * dimensions.Height > MaxImagePixels)
+                throw new IOException("Image preview supports up to 16 megapixels.");
+        }
+        file.Position = 0;
+        return Math.Max(dimensions.Width, dimensions.Height) <= edge ? new Bitmap(file)
+            : dimensions.Width >= dimensions.Height ? Bitmap.DecodeToWidth(file, edge, BitmapInterpolationMode.MediumQuality)
+            : Bitmap.DecodeToHeight(file, edge, BitmapInterpolationMode.MediumQuality);
+    }
+
+    private static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or Win32Exception;
+
+    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply, bool literalPath = false)
     {
         Focusable = true;
-        Padding = new Thickness(16); Background = TrayvoraTheme.Surface;
-        var location = Parse(reference);
+        Padding = new Thickness(16);
+        Background = TrayvoraTheme.Surface;
+        var location = literalPath ? (Path: reference, Line: 1, End: 1) : Parse(reference);
         var status = TrayvoraTheme.Hint(reference);
-        var code = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12 };
+        var text = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, FontFamily = Mono, FontSize = 12 };
+        var image = new Image { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
+        var before = SplitColumn();
+        var after = SplitColumn();
+        var comparison = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 8 };
+        var right = DiffSide("On disk", after);
+        Grid.SetColumn(right, 1);
+        comparison.Children.AddRange([DiffSide("Base", before), right]);
+        var split = new ScrollViewer { Content = comparison, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        var body = new ContentControl() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         var close = new Button { Content = "Close" };
         var choose = new Button { Content = "Choose file…", IsVisible = false };
         var toCodex = new Button { Content = "Ask Codex", IsEnabled = false };
         var toClaude = new Button { Content = "Ask Claude", IsEnabled = false };
-        var header = new StackPanel { Spacing = 6, Children = { TrayvoraTheme.Heading("File preview"), status, choose } };
-        var diff = new Button { Content = "Changes", IsEnabled = false };
-        var showingChanges = false;
-        var actions = new WrapPanel { ItemSpacing = 6, Children = { diff, toCodex, toClaude, close } };
+        var source = new Button { Content = "Source", IsEnabled = false };
+        var unified = new Button { Content = "Unified diff", IsEnabled = false };
+        var sideBySide = new Button { Content = "Split diff", IsEnabled = false };
+        var modes = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { source, unified, sideBySide, choose } };
+        var header = new StackPanel { Spacing = 6, Children = { TrayvoraTheme.Heading("File preview"), status, modes } };
+        var actions = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { toCodex, toClaude, close } };
         var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 10 };
-        Grid.SetRow(code, 1); Grid.SetRow(actions, 2);
-        grid.Children.AddRange([header, code, actions]); Child = grid;
-        TrayvoraTheme.StyleControls(diff, toCodex, toClaude, close, choose);
+        Grid.SetRow(body, 1);
+        Grid.SetRow(actions, 2);
+        grid.Children.AddRange([header, body, actions]);
+        Child = grid;
+        TrayvoraTheme.StyleControls(source, unified, sideBySide, toCodex, toClaude, close, choose);
+
         string? file = null;
+        string? baseFolder = workspace;
         string excerpt = "";
+        string version = "";
+        var mode = PreviewMode.Source;
+        var loading = false;
+        FileDiff? changes = null;
+        string? pickedFile = null;
+        var ct = _lifetime.Token;
         void Quote(DiscussionTarget to)
         {
-            if (file is null) return;
-            var selected = string.IsNullOrEmpty(code.SelectedText) ? excerpt : code.SelectedText;
-            reply(to, $"Review {file} ({(showingChanges ? "working tree vs HEAD" : "current file on disk")}):\n\n{selected}\n\n");
+            if (file is null || loading) return;
+            var selected = ReferenceEquals(body.Content, split) ? before.SelectedText is { Length: > 0 } left ? left : after.SelectedText
+                : text.SelectedText;
+            var value = string.IsNullOrEmpty(selected) ? excerpt : selected;
+            reply(to, $"Review {file} ({version}):\n\n{value[..Math.Min(value.Length, 120_000)]}\n\n");
             CloseRequested?.Invoke();
         }
+
+        async Task Load(PreviewMode requested, string? picked = null)
+        {
+            if (loading || ct.IsCancellationRequested) return;
+            loading = true;
+            source.IsEnabled = unified.IsEnabled = sideBySide.IsEnabled = choose.IsEnabled = false;
+            toCodex.IsEnabled = toClaude.IsEnabled = false;
+            status.Text = "Opening file…";
+            try
+            {
+                if (picked is not null)
+                {
+                    pickedFile = picked;
+                    file = null;
+                    changes = null;
+                    baseFolder = Path.GetDirectoryName(picked);
+                }
+
+                // A user-picked source is explicitly scoped to its own folder.
+                var path = pickedFile is null
+                    ? ResolvePath(location.Path, mustExist: false, workspace, attachments)
+                    : ResolvePath(pickedFile, mustExist: true, baseFolder);
+                file = path;
+                var isImage = ComposerAttachments.IsImage(path);
+                var line = pickedFile is null ? location.Line : 1;
+                var end = pickedFile is null ? location.End : 1;
+                mode = requested == PreviewMode.Source && !File.Exists(path) && !isImage ? PreviewMode.Unified : requested;
+                if (mode == PreviewMode.Source && isImage)
+                {
+                    var bitmap = await Task.Run(() => ReadImage(path, 1600), ct);
+                    if (ct.IsCancellationRequested) { bitmap.Dispose(); return; }
+                    var previous = _bitmap;
+                    image.Source = _bitmap = bitmap;
+                    previous?.Dispose();
+                    body.Content = image;
+                    version = $"{bitmap.PixelSize.Width} × {bitmap.PixelSize.Height} preview";
+                    excerpt = "";
+                }
+                else if (mode == PreviewMode.Source)
+                {
+                    var page = await Task.Run(() => ReadPage(path, line, end), ct);
+                    if (ct.IsCancellationRequested) return;
+                    body.Content = text;
+                    text.Text = page.Text;
+                    excerpt = page.Text[page.Start..page.End];
+                    text.CaretIndex = page.End;
+                    text.SelectionStart = page.Start;
+                    text.SelectionEnd = page.End;
+                    version = $"line {line} · current file on disk";
+                }
+                else
+                {
+                    changes ??= await FileDiff.ReadAsync(path, pickedFile is null ? baseFolder : null, ct);
+                    if (ct.IsCancellationRequested) return;
+                    excerpt = changes.Unified;
+                    version = $"{changes.Base} → file on disk";
+                    if (mode == PreviewMode.Split && (changes.Before.Length > 0 || changes.After.Length > 0))
+                    {
+                        before.Text = changes.Before;
+                        after.Text = changes.After;
+                        body.Content = split;
+                    }
+                    else
+                    {
+                        text.Text = excerpt;
+                        text.CaretIndex = text.SelectionStart = text.SelectionEnd = 0;
+                        body.Content = text;
+                    }
+                }
+                status.Text = $"{path}  ·  {version}";
+                choose.IsVisible = false;
+                toCodex.IsEnabled = toClaude.IsEnabled = !isImage;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (OperationCanceledException)
+            {
+                status.Text = "Git took too long to respond.";
+                choose.IsVisible = true;
+            }
+            catch (Exception error) when (IsReadError(error))
+            {
+                if (ct.IsCancellationRequested) return;
+                status.Text = error.Message;
+                choose.IsVisible = true;
+            }
+            finally
+            {
+                if (!ct.IsCancellationRequested)
+                {
+                    loading = false;
+                    choose.IsEnabled = true;
+                    if (file is not null)
+                    {
+                        source.IsEnabled = File.Exists(file);
+                        unified.IsEnabled = sideBySide.IsEnabled = !ComposerAttachments.IsImage(file);
+                    }
+                }
+            }
+        }
+
         toCodex.Click += (_, _) => Quote(DiscussionTarget.Codex);
         toClaude.Click += (_, _) => Quote(DiscussionTarget.Claude);
         close.Click += (_, _) => CloseRequested?.Invoke();
         KeyDown += (_, args) => { if (args.Key == Key.Escape) { args.Handled = true; CloseRequested?.Invoke(); } };
-        async Task Load(string? picked)
-        {
-            try
-            {
-                var path = picked ?? Resolve(reference, workspace, attachments);
-                if (!Extensions.Contains(Path.GetExtension(path))) throw new IOException("Choose a text or source file.");
-                var page = await Task.Run(() => ReadPage(path, location.Line, location.End));
-                diff.IsEnabled = true;
-                showingChanges = false; diff.Content = "Changes";
-                file = path; code.Text = page.Text; excerpt = page.Text[page.Start..page.End];
-                code.CaretIndex = page.End; code.SelectionStart = page.Start; code.SelectionEnd = page.End;
-                status.Text = $"{path}  ·  line {location.Line}  ·  current file on disk";
-                toCodex.IsEnabled = toClaude.IsEnabled = true;
-                choose.IsVisible = false;
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            { status.Text = error.Message; choose.IsVisible = true; }
-        }
-        diff.Click += async (_, _) =>
-        {
-            if (file is null) return;
-            if (showingChanges) { await Load(file); return; }
-            diff.IsEnabled = false;
-            try
-            {
-                excerpt = await LocalActions.FileChangesAsync(file, CancellationToken.None);
-                code.Text = excerpt;
-                code.SelectionStart = code.SelectionEnd = 0;
-                status.Text = $"{file} · working tree vs HEAD";
-                showingChanges = true;
-                diff.Content = "File";
-            }
-            catch (Exception error) { status.Text = error.Message; }
-            finally { diff.IsEnabled = true; }
-        };
+        source.Click += async (_, _) => { changes = null; await Load(PreviewMode.Source); };
+        unified.Click += async (_, _) => await Load(PreviewMode.Unified);
+        sideBySide.Click += async (_, _) => await Load(PreviewMode.Split);
         choose.Click += async (_, _) =>
         {
             if (TopLevel.GetTopLevel(this)?.StorageProvider is not { } picker) return;
-            var result = await picker.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Choose a source file" });
-            if (result.FirstOrDefault()?.TryGetLocalPath() is { } path) await Load(path);
+            try
+            {
+                var result = await picker.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Choose a source file or image" });
+                if (result.FirstOrDefault()?.TryGetLocalPath() is { } path) await Load(PreviewMode.Source, path);
+            }
+            catch (Exception error) when (IsReadError(error)) { if (!ct.IsCancellationRequested) status.Text = error.Message; }
         };
-        _ = Load(null);
+        _ = Load(PreviewMode.Source);
+    }
+
+    private enum PreviewMode { Source, Unified, Split }
+
+    private static SelectableTextBlock SplitColumn() => new() { FontFamily = Mono, FontSize = 12, TextWrapping = TextWrapping.NoWrap };
+
+    private static Control DiffSide(string title, Control text) => new StackPanel
+    {
+        Spacing = 4,
+        Children =
+        {
+            TrayvoraTheme.Hint(title),
+            new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = text },
+        },
+    };
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        Child = null;
+        _bitmap?.Dispose();
+        _bitmap = null;
     }
 
     internal static (string Text, int Start, int End) ReadPage(string path, int line, int endLine)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        if (file.Length > 32L * 1024 * 1024) throw new IOException("Preview supports text files up to 32 MiB.");
+        using var file = OpenRead(path);
+        if (file.Length > MaxTextBytes) throw new IOException("Preview supports text files up to 32 MiB.");
         using var reader = new StreamReader(file);
         var text = new StringBuilder();
         int start = 0, end = 0;
         var last = Math.Min((long)endLine, (long)line + 120) + 60;
         for (long n = 1; n <= last; n++)
         {
-            if (file.Position > 32L * 1024 * 1024) throw new IOException("The requested line is beyond the preview limit.");
+            if (file.Position > MaxTextBytes) throw new IOException("The requested line is beyond the preview limit.");
             var row = reader.ReadLine();
-            if (row is null) { if (n <= line) throw new IOException("This line no longer exists in the file."); break; }
-            if (n < line - 35) continue;
+            if (row is null)
+            {
+                if (n == 1 && line == 1) break;
+                if (n <= line) throw new IOException("This line no longer exists in the file.");
+                break;
+            }
             if (row.Contains('\0')) throw new IOException("This is a binary file.");
+            if (n < line - 35) continue;
             if (n == line) start = text.Length;
             text.Append(n.ToString().PadLeft(5)).Append("  ").Append(row.AsSpan(0, Math.Min(row.Length, 1600))).AppendLine();
             if (n >= line && n <= endLine) end = text.Length;

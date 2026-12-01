@@ -20,7 +20,7 @@ internal sealed record DiscussionMessage(DiscussionMember Sender, DiscussionMemb
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemoteTurnId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DeliveryPostId = null);
 
-internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude);
+internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude, bool Discuss = false);
 
 /// <summary>A "discuss with …" exchange: the lead works with the partner and reports the decision to Boss.</summary>
 internal sealed record DiscussionPlan(DiscussionMember Lead, DiscussionMember Partner, int ExchangesLeft);
@@ -224,18 +224,29 @@ internal sealed class DiscussionStore(string directory)
             Retry(() => { File.Delete(file); return true; });
             Retry(() => { File.Delete(RecoveryFileFor(id)); return true; });
             if (File.Exists(HeaderFile(id))) File.Delete(HeaderFile(id));
-            var root = Path.Combine(Directory, "attachments");
-            var folder = Path.Combine(root, id.ToString("N"));
-            if (!System.IO.Directory.Exists(folder) || new DirectoryInfo(root).Attributes.HasFlag(FileAttributes.ReparsePoint)
-                || new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
-            var otherRooms = LoadLocked();
-            foreach (var copy in System.IO.Directory.EnumerateFiles(folder))
-            {
-                if (!otherRooms.Any(room => room.Messages.Any(message => message.Text.Contains(copy, StringComparison.OrdinalIgnoreCase))))
-                    File.Delete(copy);
-            }
-            if (!System.IO.Directory.EnumerateFileSystemEntries(folder).Any()) System.IO.Directory.Delete(folder);
+            try { DeleteAttachments(id); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { ErrorLog.Write(error, "Cleaning session attachments"); }
         }
+    }
+
+    private void DeleteAttachments(Guid id)
+    {
+        var folder = Path.GetFullPath(Path.Combine(Directory, "attachments", id.ToString("N")));
+        if (!System.IO.Directory.Exists(folder)) return;
+        LocalActions.Workspace(folder);
+        var otherRooms = LoadLocked();
+        // Leave referenced files intact if a damaged saved session could not be read.
+        if (otherRooms.Count != SavedRoomIds().Count()) return;
+        var root = folder + Path.DirectorySeparatorChar;
+        foreach (var copy in System.IO.Directory.EnumerateFiles(folder))
+        {
+            if (!ComposerAttachments.Inside(copy, root)) continue;
+            if (otherRooms.Any(room => room.Draft?.Files?.Contains(copy, StringComparer.OrdinalIgnoreCase) == true
+                || room.Messages.Any(message => message.Text.Contains(copy, StringComparison.OrdinalIgnoreCase)))) continue;
+            File.Delete(copy);
+        }
+        if (!System.IO.Directory.EnumerateFileSystemEntries(folder).Any()) System.IO.Directory.Delete(folder);
     }
 
     /// <summary>Runs <paramref name="action"/> again while the file is briefly locked by someone else.</summary>

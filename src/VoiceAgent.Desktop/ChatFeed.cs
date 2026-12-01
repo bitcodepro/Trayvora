@@ -189,7 +189,11 @@ internal sealed class ChatFeed : UserControl
     {
         var color = entry.Who.StartsWith("Claude", StringComparison.Ordinal) ? TrayvoraTheme.ClaudeColor
             : entry.Who.StartsWith("Codex", StringComparison.Ordinal) ? TrayvoraTheme.CodexColor : TrayvoraTheme.Accent;
-        var view = new MarkdownView(14) { IsVisible = false, OpenFile = path => OpenFile?.Invoke(path, entry) };
+        var view = new MarkdownView(14)
+        {
+            IsVisible = false, OpenFile = path => OpenFile?.Invoke(path, entry),
+            PreviewImage = path => FilePreview.ReadThumbnailAsync(path, entry.Workspace, null),
+        };
         var waiting = new TextBlock { Text = "working…", FontSize = 12.5, Foreground = TrayvoraTheme.Muted, FontStyle = FontStyle.Italic };
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Opacity = 0, HorizontalAlignment = HorizontalAlignment.Left };
         var name = new TextBlock { Text = entry.Who, FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = color };

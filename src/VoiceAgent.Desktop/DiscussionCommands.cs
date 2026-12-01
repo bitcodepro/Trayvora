@@ -10,8 +10,10 @@ namespace VoiceAgent.Desktop;
 
 internal sealed partial class DiscussionWindow
 {
-    private readonly ToggleButton _commandClaude = new() { Content = "Command Claude", HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly ToggleButton _commandCodex = new() { Content = "Command Codex", HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly ToggleButton _chatMode = new() { Content = "Chat", IsChecked = true };
+    private readonly ToggleButton _commandCodex = new() { Content = "Codex CLI" };
+    private readonly ToggleButton _commandClaude = new() { Content = "Claude CLI" };
+    private bool _syncingInputMode;
     private DiscussionMember? _commandAgent;
     private bool InCommandMode => _commandAgent is not null;
     private readonly TextBox _commandInput = new() { PlaceholderText = "Type / for Claude CLI commands", MaxLength = 256 };
@@ -72,44 +74,85 @@ internal sealed partial class DiscussionWindow
         { _status.Text = "Could not open the terminal: " + error.Message; }
     }
 
+    private Control BuildInputModes()
+    {
+        foreach (var mode in new[] { _chatMode, _commandCodex, _commandClaude })
+        {
+            mode.FontSize = 12;
+            mode.Padding = new Thickness(10, 4);
+            mode.CornerRadius = new CornerRadius(7);
+            mode.BorderThickness = new Thickness(1);
+        }
+        SetInputModeSelection();
+        return new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6,
+            Children = { _chatMode, _commandCodex, _commandClaude },
+        };
+    }
+
+    private void SetInputModeSelection()
+    {
+        _syncingInputMode = true;
+        try
+        {
+            Select(_chatMode, !InCommandMode);
+            Select(_commandCodex, _commandAgent == DiscussionMember.Codex);
+            Select(_commandClaude, _commandAgent == DiscussionMember.Claude);
+        }
+        finally { _syncingInputMode = false; }
+
+        static void Select(ToggleButton toggle, bool selected)
+        {
+            toggle.IsChecked = selected;
+            toggle.Background = selected ? TrayvoraTheme.AccentSoft : TrayvoraTheme.Elevated;
+            toggle.BorderBrush = selected ? TrayvoraTheme.Accent : TrayvoraTheme.Border;
+            toggle.Foreground = selected ? TrayvoraTheme.Text : TrayvoraTheme.Muted;
+        }
+    }
+
+    private void UpdateInputModes() =>
+        _commandClaude.IsEnabled = _commandCodex.IsEnabled =
+            CurrentRun is null && _dictationStop is null && _attachments?.Copying != true;
+
     private Control BuildCommandInput(Control messages)
     {
-        TrayvoraTheme.StyleControls(_commandClaude, _commandCodex, _commandInput);
+        TrayvoraTheme.StyleControls(_commandInput);
         TrayvoraTheme.Primary(_runCommand);
         ToolTip.SetTip(_commandInput, "Enter inserts a suggestion. Enter again runs the command.");
+        Avalonia.Automation.AutomationProperties.SetName(_chatMode, "Chat mode");
         Avalonia.Automation.AutomationProperties.SetName(_commandClaude, "Claude command mode");
         Avalonia.Automation.AutomationProperties.SetName(_commandCodex, "Codex command mode");
         Avalonia.Automation.AutomationProperties.SetName(_commandChoices, "Claude command suggestions");
-        var line = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
-        Grid.SetColumn(_runCommand, 1);
-        line.Children.AddRange([_commandInput, _runCommand]);
-        var panel = new StackPanel { IsVisible = false, Spacing = 6, Children = { _commandChoices, line } };
-        var console = new Button { Content = "Claude console", HorizontalAlignment = HorizontalAlignment.Left };
-        if (openTerminal is not null)
+        var console = new Button { Content = "Claude console", IsVisible = openTerminal is not null };
+        TrayvoraTheme.Ghost(console);
+        ToolTip.SetTip(console, "Open the interactive CLI in this session’s workspace.");
+        console.Click += (_, _) => { if (_commandAgent is { } agent) OpenCommandConsole(agent); };
+        DockPanel.SetDock(_runCommand, Dock.Right);
+        var actions = new DockPanel { Children = { _runCommand, console } };
+        console.HorizontalAlignment = HorizontalAlignment.Left;
+        var panel = new StackPanel { IsVisible = false, Spacing = 8, Children = { _commandInput, _commandChoices, actions } };
+
+        void SetMode(DiscussionMember? next)
         {
-            TrayvoraTheme.Ghost(console);
-            ToolTip.SetTip(console, "Open the interactive CLI in this session’s workspace.");
-            console.Click += (_, _) => { if (_commandAgent is { } agent) OpenCommandConsole(agent); };
-            panel.Children.Add(console);
-        }
-        void SetMode(ToggleButton toggle, DiscussionMember agent)
-        {
-            if (toggle.IsChecked != true && _commandAgent != agent) return;
-            DiscussionMember? next = toggle.IsChecked == true ? agent : null;
-            if (next == _commandAgent) return;
+            if (_syncingInputMode) return;
+            if (next == _commandAgent)
+            {
+                SetInputModeSelection();
+                return;
+            }
             if (next is not null && _room is null)
             {
                 NewRoom();
                 if (_room is null)
                 {
-                    toggle.IsChecked = false;
+                    SetInputModeSelection();
                     return;
                 }
             }
 
             _commandAgent = next;
-            _commandClaude.IsChecked = next == DiscussionMember.Claude;
-            _commandCodex.IsChecked = next == DiscussionMember.Codex;
+            SetInputModeSelection();
             panel.IsVisible = InCommandMode;
             messages.IsVisible = !InCommandMode;
             _commandCancel?.Cancel();
@@ -125,8 +168,21 @@ internal sealed partial class DiscussionWindow
             UpdateComposer();
             if (InCommandMode) _commandInput.Focus(); else _editor.Focus();
         }
-        _commandClaude.IsCheckedChanged += (_, _) => SetMode(_commandClaude, DiscussionMember.Claude);
-        _commandCodex.IsCheckedChanged += (_, _) => SetMode(_commandCodex, DiscussionMember.Codex);
+
+        _chatMode.IsCheckedChanged += (_, _) =>
+        {
+            if (_chatMode.IsChecked == true || !InCommandMode) SetMode(null);
+        };
+        _commandClaude.IsCheckedChanged += (_, _) =>
+        {
+            if (_commandClaude.IsChecked == true) SetMode(DiscussionMember.Claude);
+            else if (_commandAgent == DiscussionMember.Claude) SetMode(null);
+        };
+        _commandCodex.IsCheckedChanged += (_, _) =>
+        {
+            if (_commandCodex.IsChecked == true) SetMode(DiscussionMember.Codex);
+            else if (_commandAgent == DiscussionMember.Codex) SetMode(null);
+        };
         _commandInput.TextChanged += (_, _) => RefreshCommandSuggestions();
         _commandInput.AddHandler(KeyDownEvent, CommandKeyDown, RoutingStrategies.Tunnel);
         _commandChoices.AddHandler(KeyDownEvent, CommandKeyDown, RoutingStrategies.Tunnel);

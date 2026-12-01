@@ -37,6 +37,10 @@ For a portable copy, download `trayvora-win-x64.zip`, extract it to a writable f
 
 ## Interactive controls
 
+- **Sessions** has three input modes in the same composer. **Chat** sends messages to the chosen recipient. **Codex CLI** and **Claude CLI** run supported slash commands and show their results in the discussion. Switch back to **Chat** to continue the draft. **Send to** selects the recipient and **Then** selects who should respond next. **Dictate** records directly into the draft. **Audio tools** opens file transcription and speech playback.
+- **Explorer** shows the bound agent workspaces and any local folders you add. **Show only changes** filters the tree to Git changes in the working tree. Use the arrows to collapse the discussion list and Explorer independently. **Collapse header** leaves more vertical space for messages. Use **Light** and **Dark** to change the saved color scheme.
+- Open a file or local image from Explorer or a discussion to preview it over the conversation. Drag the left edge to resize, choose **Maximize** for the full workspace, or press **Esc** to return to the draft. Changed source files support unified and split comparisons with Git `HEAD`. **Prev change** and **Next change** navigate changes, and **Ask Codex** or **Ask Claude** quotes into a draft.
+
 - Expand **Work log** under a Codex or Claude reply to follow tool calls, their outcomes and background progress. Codex can also report plans, public commentary and reasoning summaries. Claude reports MCP permission requests. The log stays with the saved reply. Trayvora filters tool arguments, tool output and internal reasoning from this view.
 
 - In **Sessions**, keep sending while the agents work. Each agent has its own queue. **Stop Codex** or **Stop Claude** stops just its current request. **Pause queue** holds waiting messages until you choose **Resume queue**. The message menu lets you edit or remove a queued message. **Stop session** stops both active requests, marks waiting messages **Not sent**, and keeps partial or finished replies. For messages known to be unsent, **Retry unsent message** restores an editable draft and its relay setting.
