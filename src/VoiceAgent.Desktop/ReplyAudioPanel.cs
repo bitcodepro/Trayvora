@@ -39,6 +39,9 @@ internal sealed class ReplyAudioPanel : StackPanel, IDisposable
     private WasapiPlayer? _cloudOutput;
     private bool _idle = true;
 
+    public Expander Preferences { get; }
+    public event Action? PreferencesRequested;
+
     public ReplyAudioPanel(string directory, Func<string?> text, Control auto, Func<string?> recognitionKey)
     {
         _text = text;
@@ -74,10 +77,13 @@ internal sealed class ReplyAudioPanel : StackPanel, IDisposable
         {
             Spacing = 5, Children = { Field("OpenAI voice", cloudVoice), Field("Speed multiplier", speed), Field("API key source", keySource), key, note },
         };
-        var settings = new Expander
+        var preferencesStatus = TrayvoraTheme.Hint("");
+        preferencesStatus.Bind(TextBlock.TextProperty, _status.GetObservable(TextBlock.TextProperty));
+        Preferences = new Expander
         {
             Header = "Playback settings",
-            Content = new StackPanel { Spacing = 8, Children = { provider, local, cloud, forget } },
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = new StackPanel { Spacing = 8, Children = { Field("Playback provider", provider), local, cloud, forget, preferencesStatus } },
         };
 
         void UpdateFields()
@@ -111,9 +117,9 @@ internal sealed class ReplyAudioPanel : StackPanel, IDisposable
         };
         _refreshKeyChoices();
 
-        settings.PropertyChanged += (_, args) =>
+        Preferences.PropertyChanged += (_, args) =>
         {
-            if (args.Property != Expander.IsExpandedProperty || !settings.IsExpanded) return;
+            if (args.Property != Expander.IsExpandedProperty || !Preferences.IsExpanded) return;
             IReadOnlyList<string> names = [];
             try { names = _windows.Voices(); }
             catch (Exception) { _status.Text = "Could not list Windows voices."; }
@@ -188,7 +194,10 @@ internal sealed class ReplyAudioPanel : StackPanel, IDisposable
         };
 
         Spacing = 8;
-        Children.AddRange([auto, TrayvoraTheme.Row(_play, _sample, _stop), settings, _status]);
+        var preferences = new Button { Content = "Playback settings…" };
+        TrayvoraTheme.Ghost(preferences);
+        preferences.Click += (_, _) => PreferencesRequested?.Invoke();
+        Children.AddRange([auto, TrayvoraTheme.Wrap(_play, _sample, _stop, preferences), _status]);
         _play.Click += async (_, _) => await ReadAsync(_text());
         _sample.Click += async (_, _) => await ReadAsync(string.IsNullOrWhiteSpace(_text()) ? Sample : _text());
         _stop.Click += (_, _) => Stop();
@@ -300,7 +309,7 @@ internal sealed class ReplyAudioPanel : StackPanel, IDisposable
     }
 
     private static string MissingKey(PlaybackKeySource? source) => source == PlaybackKeySource.Recognition
-        ? "Save a key in Speech recognition or choose Separate playback key."
+        ? "Save a key in Settings → API keys or choose Separate playback key."
         : "Enter a separate playback key or choose Use saved recognition key.";
 
     public void AdjustVolume(int steps)

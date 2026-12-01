@@ -122,7 +122,7 @@ internal sealed class SpeechSettings(string directory, string modelDirectory)
 
     /// <summary>A transcriber for the given engine with the models and key from these settings.</summary>
     public ISpeechTranscriber CreateTranscriber(bool cloud, int? localModel = null) => cloud
-        ? new OpenAiTranscriber(CloudModels[Current.Remote], UnprotectKey(Current.ProtectedKey ?? throw new InvalidOperationException("Save an OpenAI API key in Settings → OpenAI API key first.")))
+        ? new OpenAiTranscriber(CloudModels[Current.Remote], UnprotectKey(Current.ProtectedKey ?? throw new InvalidOperationException("Save an OpenAI API key in Settings → API keys first.")))
         : new WhisperTranscriber(ModelAt(localModel ?? Current.Local), Current.WhisperPrompt);
 
     public ISpeechTranscriber CreateTranscriber()

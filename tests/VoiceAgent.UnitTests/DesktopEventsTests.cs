@@ -15,7 +15,7 @@ using Xunit;
 
 namespace VoiceAgent.UnitTests;
 
-public sealed class DesktopEventsTests
+public sealed partial class DesktopEventsTests
 {
     [Fact]
     public async Task HiddenWindowReceivesPowerMessagesAndWindowsAcceptsNotification()
@@ -46,6 +46,7 @@ public sealed class DesktopEventsTests
                 VerifyOverlay();
                 VerifySessions();
                 VerifyWorkbenchPreview();
+                VerifySettingsCategories();
                 VerifyCommandMode();
                 VerifyCodexCommandMode();
                 VerifyTerminalReplacement();
@@ -387,11 +388,24 @@ public sealed class DesktopEventsTests
             Assert.Equal<Control>([chatMode, codexMode, mode], switches.Children);
             Assert.True(mode.IsEffectivelyVisible);
             Assert.True(voice.IsEffectivelyVisible);
+            var attach = controls.OfType<Button>().Single(b => AutomationProperties.GetName(b) == "Attach files");
+            var templates = controls.OfType<Button>().Single(b => AutomationProperties.GetName(b) == "Templates");
+            var mic = controls.OfType<Button>().Single(b => AutomationProperties.GetName(b) == "Dictate a message");
+            Assert.All(new[] { attach, templates, mic, send }, button =>
+            {
+                Assert.True(button.IsEffectivelyVisible);
+                Assert.IsType<TextBlock>(button.Content);
+                Assert.Equal(34, button.Width);
+                Assert.NotNull(ToolTip.GetTip(button));
+            });
+            Assert.DoesNotContain(controls.OfType<ComboBox>(), box => AutomationProperties.GetName(box) == "Recognition");
 
             editor.Text = "/version";
             mode.IsChecked = true;
             Assert.True(mode.IsEffectivelyVisible);
             Assert.False(voice.IsEffectivelyVisible);
+            Assert.False(attach.IsEffectivelyVisible);
+            Assert.False(mic.IsEffectivelyVisible);
             Assert.True(line.IsEffectivelyVisible);
             Assert.False(editor.IsEffectivelyVisible);
             var console = controls.OfType<Button>().Single(b => Equals(b.Content, "Claude console"));
@@ -1602,7 +1616,8 @@ public sealed class DesktopEventsTests
         try
         {
             var store = new DiscussionStore(folder.FullName);
-            var chat = new ClaudeChat(Guid.NewGuid(), folder.FullName, "Claude test chat");
+            // This fixture tests message routing. Its history directory is not an agent workspace.
+            var chat = new ClaudeChat(Guid.NewGuid(), Path.Combine(folder.FullName, "unopened-workspace"), "Claude test chat");
             var ordinary = CreateRoom("Ordinary draft", null);
             var routed = CreateRoom("Routed draft", DiscussionMember.Claude);
             var sent = new List<DiscussionMember>();
@@ -1659,6 +1674,7 @@ public sealed class DesktopEventsTests
         }
         finally
         {
+            (window.Content as DiscussionWindow)?.DisposeWorkbench();
             window.Close();
             folder.Delete(recursive: true);
         }

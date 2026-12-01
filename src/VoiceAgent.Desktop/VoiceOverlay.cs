@@ -130,6 +130,12 @@ internal sealed class VoiceOverlay : Window
             _sharedChat = new DesktopChatPanel(settingsDirectory);
             _replyAudio = new ReplyAudioPanel(settingsDirectory, () => _answer.Text, _sharedChat.AutoPlaybackControl,
                 () => OperatingSystem.IsWindows() ? _speech?.Current.ProtectedKey : null);
+            _replyAudio.PreferencesRequested += () =>
+            {
+                SettingsRequested?.Invoke(SettingsCategory.Audio);
+                _replyAudio.Preferences.IsExpanded = true;
+                _replyAudio.Preferences.BringIntoView();
+            };
             _answer.TextChanged += (_, _) => _replyAudio.Refresh(_operation is null && !_suspended);
             _sharedChat.TargetChanged += () =>
             {
@@ -510,7 +516,7 @@ internal sealed class VoiceOverlay : Window
         var startButton = TrayvoraTheme.NavItem("\uE897", "Get started", "Readiness · shortcuts");
         var settingsButton = TrayvoraTheme.NavItem("\uE713", "Settings", "Speech, voices, keys");
         startButton.Click += (_, _) => ShowReadiness();
-        settingsButton.Click += (_, _) => SettingsRequested?.Invoke();
+        settingsButton.Click += (_, _) => SettingsRequested?.Invoke(null);
         startButton.IsVisible = settingsButton.IsVisible = settingsDirectory is not null;
         var sidebarBottom = new StackPanel { Spacing = 4, Children = { startButton, settingsButton, new Border { Height = 4 }, TrayvoraTheme.Pill(_stateText, _stateDot) } };
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(ShowReadinessOnFirstRun, Avalonia.Threading.DispatcherPriority.Background);
@@ -750,12 +756,11 @@ internal sealed class VoiceOverlay : Window
             _discussion.RunningChanged += RefreshControls;
             _discussion.ExplorerSettingsDirectory = _settingsDirectory;
             _discussion.ShowAudioTools = ShowDiscussionAudioTools;
-            _discussion.WorkbenchSettingsRequested += () => SettingsRequested?.Invoke();
+            _discussion.WorkbenchSettingsRequested += () => SettingsRequested?.Invoke(null);
             _discussion.WorkbenchSetupRequested += ShowReadiness;
             _discussion.Initialize();
             _discussion.BackRequested += CloseDiscussion;
             if (_replyAudio is not null) _discussion.Speak = text => _replyAudio.ReadAsync(text);
-            _discussion.UseRecognition(RecognitionChoice(RecognitionPlace.Sessions), choice => SetRecognitionChoice(RecognitionPlace.Sessions, choice));
             // Tell the user when a session finishes while they are in another app.
             _discussion.RunFinished += (_, outcome) =>
             {
@@ -968,7 +973,8 @@ internal sealed class VoiceOverlay : Window
     private IReadOnlyList<(string Name, string Keys)> _shortcutList = [];
 
     /// <summary>Asks the app to open the Settings window.</summary>
-    public event Action? SettingsRequested;
+    public event Action<SettingsCategory?>? SettingsRequested;
+    internal Expander? PlaybackPreferences => _replyAudio?.Preferences;
 
     private void NoteAccount(string name, AccountStatus status)
     {
@@ -1014,7 +1020,7 @@ internal sealed class VoiceOverlay : Window
         items.Add(new("Speech recognition", ModelAvailable ? (cloud ? "OpenAI transcription is set up." : "Local Whisper model is ready.")
             : cloud ? "Add an OpenAI API key in Settings, or switch to local Whisper." : "The Whisper model is not downloaded yet.",
             ModelAvailable, FixLabel: cloud ? "Open Settings" : "Download model",
-            Fix: cloud ? () => { SettingsRequested?.Invoke(); return Task.CompletedTask; } : DownloadAsync));
+            Fix: cloud ? () => { SettingsRequested?.Invoke(SettingsCategory.Audio); return Task.CompletedTask; } : DownloadAsync));
         foreach (var provider in new[] { AccountProviders.ChatGpt(), AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", ClaudeProfile) })
         {
             var status = await ReadAccountAsync(provider);
@@ -1026,7 +1032,7 @@ internal sealed class VoiceOverlay : Window
         var key = (OperatingSystem.IsWindows() ? _speech?.Current.ProtectedKey : null) ?? _replyAudio?.SavedSeparateKey;
         items.Add(new("OpenAI API key (optional)", key is not null ? "Saved. Quick and deep questions and OpenAI voices work."
             : "Only needed for Quick/Deep questions, OpenAI transcription and OpenAI voices.",
-            key is not null, Optional: true, FixLabel: "Open Settings", Fix: () => { SettingsRequested?.Invoke(); return Task.CompletedTask; }));
+            key is not null, Optional: true, FixLabel: "Open Settings", Fix: () => { SettingsRequested?.Invoke(SettingsCategory.ApiKeys); return Task.CompletedTask; }));
         return items;
     }
 
@@ -1747,7 +1753,7 @@ internal sealed class VoiceOverlay : Window
         var key = _speech?.Current.ProtectedKey ?? _replyAudio?.SavedSeparateKey;
         if (key is null)
         {
-            _status.Text = "Save an OpenAI API key in Settings → OpenAI API key first.";
+            _status.Text = "Save an OpenAI API key in Settings → API keys first.";
             Activity.Add("OpenAI", "Not sent: no API key saved.");
             if (!silent && !IsVisible) GetPreview().ShowStatus(_status.Text);
             return;
@@ -2307,10 +2313,10 @@ internal sealed class VoiceOverlay : Window
 
     private string NotReadyMessage(RecognitionPlace place) =>
         OperatingSystem.IsWindows() && _speech is not null && _speech.CloudFor(place)
-            ? "OpenAI recognition needs an API key. Add it in Settings → OpenAI API key."
+            ? "OpenAI recognition needs an API key. Add it in Settings → API keys."
             : "Speech recognition is unavailable. Download the Whisper model in Settings.";
 
-    /// <summary>The recognizer chosen for a place (null = default), for the choosers in sessions and questions.</summary>
+    /// <summary>The recognizer chosen for a place (null = default), for the questions chooser.</summary>
     public bool? RecognitionChoice(RecognitionPlace place) => OperatingSystem.IsWindows() ? _speech?.ChoiceFor(place) : null;
 
     public void SetRecognitionChoice(RecognitionPlace place, bool? cloud)

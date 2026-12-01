@@ -67,7 +67,7 @@ internal sealed partial class DiscussionWindow(
         public Task<bool> Saved { get; } = saved;
     }
 
-    /// <summary>How many times the lead may hand the plan to the partner (Settings → Sessions, default 5).</summary>
+    /// <summary>How many times the lead may hand the plan to the partner (Settings → Agents, default 5).</summary>
     private int DiscussExchanges => Math.Clamp(discussRounds?.Invoke() ?? DiscussionOptions.DefaultRounds, DiscussionOptions.MinRounds, DiscussionOptions.MaxRounds);
 
     private sealed class RoomRun(CancellationTokenSource cancel)
@@ -152,8 +152,8 @@ internal sealed partial class DiscussionWindow(
         AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 44, MaxHeight = 160,
         VerticalContentAlignment = VerticalAlignment.Top,
     };
-    private readonly Button _send = new() { Content = "Send" };
-    private readonly Button _attachButton = new() { Content = "Attach" };
+    private readonly Button _send = new() { Content = ComposerIcon(TrayvoraTheme.IconSend) };
+    private readonly Button _attachButton = new() { Content = ComposerIcon("\uE723") };
     private ComposerAttachments? _attachments;
     private ComposerAttachments Attachments => _attachments ??= new ComposerAttachments(
         () => _room is { } room ? AttachmentsFolder(room) : null, () =>
@@ -166,19 +166,8 @@ internal sealed partial class DiscussionWindow(
     internal const double EditorMinHeight = 44, EditorDefaultMaxHeight = 160;
     private readonly Button _pause = new() { Content = "Stop session", IsVisible = false };
     private readonly Button _queuePause = new() { Content = "Pause queue", IsVisible = false };
-    private readonly Button _mic = new();
-    private readonly Button _cancelDictation = new() { Content = "Cancel dictation", IsVisible = false };
-    private readonly ComboBox _recognizer = new() { ItemsSource = new[] { "Recognition: default", "Recognition: Whisper", "Recognition: OpenAI" }, SelectedIndex = 0, IsVisible = false };
-    private Action<bool?>? _recognitionChanged;
-
-    /// <summary>Shows the dictation recognizer chooser (default / local Whisper / OpenAI) and saves changes through <paramref name="changed"/>.</summary>
-    public void UseRecognition(bool? current, Action<bool?> changed)
-    {
-        _recognitionChanged = null;
-        _recognizer.SelectedIndex = Recognizers.Index(current);
-        _recognitionChanged = changed;
-        _recognizer.IsVisible = _mic.IsVisible;
-    }
+    private readonly Button _mic = new() { Content = ComposerIcon(TrayvoraTheme.IconMic) };
+    private readonly Button _cancelDictation = new() { Content = ComposerIcon("\uE711"), IsVisible = false };
     private readonly ProgressBar _level = new() { Minimum = 0, Maximum = 100, IsVisible = false, Margin = new Thickness(4, 0) };
     private CancellationTokenSource? _dictationStop;
     private CancellationTokenSource? _dictationCancel;
@@ -230,9 +219,12 @@ internal sealed partial class DiscussionWindow(
         _mic.BorderBrush = TrayvoraTheme.Accent;
         _mic.IsVisible = dictate is not null;
         _mic.Click += async (_, _) => await ToggleDictationAsync();
-        TrayvoraTheme.Ghost(_cancelDictation);
+        TrayvoraTheme.DangerButton(_cancelDictation);
+        ToolTip.SetTip(_cancelDictation, "Cancel dictation");
+        Avalonia.Automation.AutomationProperties.SetName(_cancelDictation, "Cancel dictation");
         _cancelDictation.Click += (_, _) => _dictationCancel?.Cancel();
         UpdateMic();
+        ToolTip.SetTip(_send, "Send");
         Avalonia.Automation.AutomationProperties.SetName(_send, "Send");
         TrayvoraTheme.Primary(_newRoom);
         TrayvoraTheme.StyleControls(_pause, _delete, _loadClaude, _loadDesktop, _codexChat, _claudeChat, _codexSearch, _claudeSearch);
@@ -839,7 +831,6 @@ internal sealed partial class DiscussionWindow(
             audioTools);
 
         var templates = Templates.Button(() => _editor.Text, text => PromptTemplates.InsertInto(_editor, text));
-        templates.Content = "Templates";
         templates.Classes.Remove("round");
         TrayvoraTheme.Ghost(templates);
         TrayvoraTheme.Ghost(_attachButton);
@@ -858,29 +849,24 @@ internal sealed partial class DiscussionWindow(
         Attachments.HandlePaste(_editor);
 
         _voiceMode.IsVisible = dictate is not null;
+        _voiceMode.Classes.Add("voice-mode");
+        _voiceMode.VerticalAlignment = VerticalAlignment.Center;
         _voiceMode.FontSize = 11.5;
         _voiceMode.Padding = new Thickness(10, 3);
-        _recognizer.FontSize = 11.5;
-        _recognizer.MinHeight = 26;
-        _recognizer.Padding = new Thickness(10, 2);
-        ToolTip.SetTip(_recognizer, "Choose local Whisper or OpenAI for dictation in sessions.");
-        Avalonia.Automation.AutomationProperties.SetName(_recognizer, "Recognition");
-        _recognizer.SelectionChanged += (_, _) =>
+        foreach (var button in new[] { _attachButton, _mic, _cancelDictation, templates, _send })
         {
-            try { _recognitionChanged?.Invoke(Recognizers.Value(_recognizer.SelectedIndex)); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        };
-        TrayvoraTheme.StyleControls(_recognizer);
+            button.Width = button.Height = button.MinHeight = 34;
+            button.Padding = new Thickness(0);
+            button.CornerRadius = new CornerRadius(8);
+        }
 
         var submit = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _counter, _send } };
         DockPanel.SetDock(submit, Dock.Right);
         var actions = new DockPanel
         {
             Margin = new Thickness(12, 0, 12, 0),
-            Children = { submit, Wrap(_attachButton, _mic, _cancelDictation, _recognizer, _voiceMode, templates) },
+            Children = { submit, Wrap(_attachButton, templates, _mic, _cancelDictation, _voiceMode) },
         };
-        _attachButton.Classes.Remove("ghost");
-        _attachButton.MinHeight = _mic.MinHeight = _send.MinHeight = 30;
         _editor.Margin = new Thickness(12, 0);
         var routingBar = new Border
         {
@@ -1584,7 +1570,7 @@ internal sealed partial class DiscussionWindow(
         _queuePause.Content = CurrentRun?.QueueResume is null ? "Pause queue" : "Resume queue";
         _delete.IsEnabled = idle && open;
         var messageMode = !InCommandMode;
-        _voiceMode.IsEnabled = _recognizer.IsEnabled = messageMode;
+        _voiceMode.IsEnabled = messageMode;
         var canAddress = messageMode && _commandCancel is null;
         _toCodex.IsEnabled = _toClaude.IsEnabled = _toBoth.IsEnabled = _relayCodex.IsEnabled = _relayClaude.IsEnabled = canAddress;
         _noRelay.IsEnabled = canAddress && _target != DiscussionTarget.Both;
@@ -1640,24 +1626,22 @@ internal sealed partial class DiscussionWindow(
         });
     }
 
+    private static TextBlock ComposerIcon(string glyph) => new()
+    {
+        Text = glyph, FontFamily = IconFont, FontSize = 15,
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+    };
+
     private void UpdateMic()
     {
         UpdateInputModes();
         var recording = _dictationStop is not null && !_dictationTranscribing;
-        _mic.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal, Spacing = 6,
-            Children =
-            {
-                new TextBlock { Text = recording ? TrayvoraTheme.IconStop : TrayvoraTheme.IconMic, FontFamily = IconFont, VerticalAlignment = VerticalAlignment.Center },
-                new TextBlock { Text = _dictationTranscribing ? "Transcribing…" : recording ? "Stop dictation" : "Dictate" },
-            },
-        };
+        ((TextBlock)_mic.Content!).Text = recording ? TrayvoraTheme.IconStop : TrayvoraTheme.IconMic;
         if (recording && !_mic.Classes.Contains("recording")) _mic.Classes.Add("recording");
         if (!recording) _mic.Classes.Remove("recording");
         _mic.IsEnabled = !_dictationTranscribing;
         _cancelDictation.IsVisible = _dictationCancel is not null;
-        var tip = _dictationTranscribing ? "Transcribing…" : recording ? "Stop and insert the transcript" : "Dictate a message";
+        var tip = _dictationTranscribing ? "Transcribing…" : recording ? "Stop dictation" : "Dictate a message";
         ToolTip.SetTip(_mic, tip);
         Avalonia.Automation.AutomationProperties.SetName(_mic, tip);
     }

@@ -198,6 +198,28 @@ internal static class TrayvoraTheme
             },
         });
 
+        styles.Add(new Style(s => s.OfType<ToggleButton>().Class("voice-mode"))
+        {
+            Setters =
+            {
+                new Setter(ToggleButton.BackgroundProperty, Brushes.Transparent),
+                new Setter(ToggleButton.ForegroundProperty, Muted),
+                new Setter(ToggleButton.BorderBrushProperty, Border),
+                new Setter(ToggleButton.BorderThicknessProperty, new Thickness(1)),
+                new Setter(ToggleButton.CornerRadiusProperty, new CornerRadius(12)),
+                new Setter(ToggleButton.MinHeightProperty, 26d),
+            },
+        });
+        styles.Add(new Style(s => s.OfType<ToggleButton>().Class("voice-mode").Class(":checked"))
+        {
+            Setters =
+            {
+                new Setter(ToggleButton.BackgroundProperty, AccentSoft),
+                new Setter(ToggleButton.ForegroundProperty, Accent),
+                new Setter(ToggleButton.BorderBrushProperty, Accent),
+            },
+        });
+
         // Sidebar navigation item
         styles.Add(new Style(s => s.OfType<Button>().Class("nav"))
         {

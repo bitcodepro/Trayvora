@@ -192,7 +192,7 @@ internal sealed class App : Avalonia.Application
             ("Quick question (GPT, last six exchanges)", voiceKeys.ShortShortcut.ToString()), ("Computer sound → ask OpenAI, answer aloud", voiceKeys.LoopbackShortcut.ToString()), ("Stop reading aloud", voiceKeys.StopSpeechShortcut.ToString()), ("Dictate anywhere", voiceKeys.AnywhereShortcut.ToString()),
         ];
         overlay.SetShortcuts(ShortcutList());
-        EventHandler openSettings = (_, _) =>
+        void OpenSettings(SettingsCategory? category)
         {
             if (!OperatingSystem.IsWindows()) return;
             if (settingsWindow is null)
@@ -211,15 +211,16 @@ internal sealed class App : Avalonia.Application
                     }
 
                     return warning;
-                }, codex, speech, overlay.SpeechSettingsChanged, new DiscussionSettings(settingsFolder), settingsFolder);
+                }, codex, speech, overlay.SpeechSettingsChanged, new DiscussionSettings(settingsFolder), settingsFolder, overlay.PlaybackPreferences);
                 settingsWindow.Closed += (_, _) => settingsWindow = null;
             }
 
+            if (category is { } selectedCategory) settingsWindow.SelectCategory(selectedCategory);
             settingsWindow.Show();
             settingsWindow.Activate();
-        };
-        preferences.Click += openSettings;
-        overlay.SettingsRequested += () => openSettings(null, EventArgs.Empty);
+        }
+        preferences.Click += (_, _) => OpenSettings(null);
+        overlay.SettingsRequested += OpenSettings;
         var recent = new NativeMenuItem("History…");
         recent.Click += async (_, _) => await overlay.ShowHistoryAsync();
         var workspace = new NativeMenuItem("Local workspace…");

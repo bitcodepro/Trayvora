@@ -19,13 +19,7 @@ A Windows tray app for talking to coding agents by voice. Trayvora transcribes s
   - history of requests;
   - an activity log of shortcut presses;
   - an error log: every error of the last 7 days with where it happened and which chat or session.
-- **Settings:**
-  - shortcuts;
-  - speech engine;
-  - voices;
-  - key phrases;
-  - theme;
-  - ChatGPT and Claude sign-in.
+- **Settings.** Open **Settings** from the Discussions sidebar or tray. Use the left navigation to switch between **General**, **Shortcuts**, **Audio**, **API keys** and **Agents**. In **Audio → Discussion dictation**, choose the recognizer for chat dictation. **Playback settings** controls the voice and speed used to read replies. Agent sign-in is available through **Get started**.
 
 ## Install on Windows
 
@@ -52,7 +46,7 @@ For a portable copy, download `trayvora-win-x64.zip`, extract it to a writable f
 
 - Open **Claude console** in **Command Claude**, or **Manage MCP in console** below an MCP result. The terminal runs interactive Claude Code with the configured profile and workspace. Type `/mcp` in the terminal, select the server and choose **Reconnect** or **Authenticate** when offered. Run the original room’s `/mcp` again to refresh its status or after switching Claude profiles. Switching a running console to another workspace asks for confirmation. Its processes stay active until the replacement window is ready.
 - Trayvora checks the Claude Code account at startup and opens sign-in if the CLI reports that the session needs it. Claude uses the selected chat's workspace and CLI profile. When Claude asks permission to call an MCP tool, review its name, arguments and workspace, then choose **Allow once** or **Deny**.
-- Enable **Settings → Theme → Plain text replies (continuous mouse selection)** to drag across paragraphs in an answer. The reply's **Copy** action includes link addresses and file paths in plain text. If streamed formatting makes a selection ambiguous, clearing the selection shows the latest text.
+- Enable **Settings → General → Theme → Plain text replies (continuous mouse selection)** to drag across paragraphs in an answer. The reply's **Copy** action includes link addresses and file paths in plain text. If streamed formatting makes a selection ambiguous, clearing the selection shows the latest text.
 
 - Choose **Check for updates** in the tray or **Get started**. In the update window choose **Update** to download, verify and restart. **Cancel** closes the window during checking or downloading. A failed checksum leaves the installed copy running.
 - Click a source link in either conversation feed to open **File preview**. Paths are resolved in the author's workspace. Select lines and choose **Ask Claude** or **Ask Codex** to prepare a draft. **Changes** shows this file's working-tree diff against Git HEAD. For older messages without a known workspace, choose the file manually.
