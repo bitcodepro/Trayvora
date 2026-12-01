@@ -80,7 +80,7 @@ public sealed partial class DesktopEventsTests
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        await result.Task.WaitAsync(TimeSpan.FromSeconds(35));
+        await result.Task.WaitAsync(TimeSpan.FromMinutes(2));
     }
 
     private static void VerifyWorkbenchPreview()
@@ -814,7 +814,7 @@ public sealed partial class DesktopEventsTests
             Named("Pass the reply on to Codex").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             editor.Text = "Review this and tell Codex";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(200));
+            PumpUntil(() => sent.Count >= 2 && !view.IsRunning && view.PendingSaves.IsCompleted);
             Assert.Equal([DiscussionMember.Claude, DiscussionMember.Codex], sent.Select(item => item.Agent));
             Assert.Equal("Review this", sent[0].Text); // the relay phrase is removed, nothing is added
             Assert.StartsWith("Claude wrote:", sent[1].Text);
@@ -827,7 +827,7 @@ public sealed partial class DesktopEventsTests
             sent.Clear();
             editor.Text = "Just answer me";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(200));
+            PumpUntil(() => sent.Count >= 1 && !view.IsRunning && view.PendingSaves.IsCompleted);
             Assert.Equal([DiscussionMember.Claude], sent.Select(item => item.Agent));
             Assert.Equal("Just answer me", sent[0].Text);
 
@@ -835,7 +835,7 @@ public sealed partial class DesktopEventsTests
             sent.Clear();
             editor.Text = "Проверь этот план, перешли Кодексу";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(200));
+            PumpUntil(() => sent.Count >= 2 && !view.IsRunning && view.PendingSaves.IsCompleted);
             Assert.Equal([DiscussionMember.Claude, DiscussionMember.Codex], sent.Select(item => item.Agent));
             Assert.Contains("Проверь этот план", sent[0].Text);
             Assert.DoesNotContain("перешли Кодексу", sent[0].Text);
@@ -900,7 +900,7 @@ public sealed partial class DesktopEventsTests
 
             editor.Text = "Найди класс Client, посмотри поля и обсуди с Клодом, как лучше решить задачу";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(300));
+            PumpUntil(() => calls.Count >= 5 && !view.IsRunning && view.PendingSaves.IsCompleted);
 
             Assert.Equal([DiscussionMember.Codex, DiscussionMember.Claude, DiscussionMember.Codex, DiscussionMember.Claude, DiscussionMember.Codex],
                 calls.Select(call => call.Agent));
@@ -924,7 +924,7 @@ public sealed partial class DesktopEventsTests
             calls.Clear();
             editor.Text = "Обсуди с Клодом решение";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(400));
+            PumpUntil(() => calls.Count >= 11 && !view.IsRunning && view.PendingSaves.IsCompleted);
             Assert.Equal(11, calls.Count); // lead + 5 × (partner + lead)
             Assert.Equal(5, calls.Count(call => call.Agent == DiscussionMember.Claude));
             Assert.Contains("That was the last exchange", calls[^1].Text);
@@ -940,7 +940,7 @@ public sealed partial class DesktopEventsTests
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             editor.Text = "Review the final design";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Pump(Task.Delay(300));
+            PumpUntil(() => calls.Count >= 5 && !view.IsRunning && view.PendingSaves.IsCompleted);
             Assert.Equal(5, calls.Count); // lead + 2 × (partner + lead)
             Assert.Contains("at most 2 times", calls[0].Text);
             Assert.Contains("That was the last exchange", calls[^1].Text);

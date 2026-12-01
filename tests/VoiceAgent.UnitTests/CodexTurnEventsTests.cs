@@ -23,6 +23,12 @@ public sealed class CodexTurnEventsTests
         Observe("item/agentMessage/delta", new { itemId = "answer", delta = "Final" });
         Observe("item/completed", new { item = new { id = "answer", type = "agentMessage", phase = "final_answer", text = "Final answer." } });
 
+        Observe("item/started", new { item = new { id = "edit", type = "fileChange", changes = new[] { new { path = "src/sample.cs" } } } });
+        var changed = Assert.Single(steps, step => step.Id == "tool:edit");
+        Assert.Equal("src/sample.cs", changed.FileReference);
+        Assert.Equal("File change · sample.cs", changed.Label);
+        Assert.DoesNotContain("src/sample.cs", JsonSerializer.Serialize(changed));
+
         Assert.Equal("Final answer.", reducer.Answer);
         Assert.All(replies, reply => Assert.DoesNotContain("check", reply));
         Assert.Contains(steps, step => step.Label == "Commentary · I will check.");

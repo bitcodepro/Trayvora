@@ -143,6 +143,8 @@ public sealed class ReplyStreamingTests
         parser.Accept("""{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"file contents"}]}}""");
         Assert.Contains("Bash · failed", stream.WorkLog);
         Assert.Contains("Read · Example.cs · completed", stream.WorkLog);
+        Assert.Equal("E:/working/Example.cs", stream.CurrentStep?.FileReference);
+        Assert.DoesNotContain("E:/working", stream.WorkLog);
         Assert.DoesNotContain("secret", stream.WorkLog);
         Assert.DoesNotContain("thinking", stream.WorkLog);
         Assert.Equal("", stream.Text);

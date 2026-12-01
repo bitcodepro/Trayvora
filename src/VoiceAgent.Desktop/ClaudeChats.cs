@@ -451,13 +451,16 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         var type = Text(block, "type");
         if (type is "tool_use" or "server_tool_use")
         {
-            var label = ToolLabel(Text(block, "name"), block.TryGetProperty("input", out var input) ? input : default);
+            var name = Text(block, "name");
+            var label = ToolLabel(name, block.TryGetProperty("input", out var input) ? input : default);
+            var reference = input.ValueKind == JsonValueKind.Object && name is ("Read" or "Write" or "Edit" or "NotebookEdit")
+                ? Text(input, "file_path") ?? Text(input, "notebook_path") : null;
             if (Identifier(Text(block, "id")) is { } id)
             {
                 if (_tools.TryGetValue(id, out var previous) && (previous == label || previous.StartsWith(label + " ·", StringComparison.Ordinal))) return;
                 if (_tools.Count >= 512) _tools.Remove(_tools.Keys.First());
                 _tools[id] = label;
-                stream?.Observe(new("tool:" + id, label, "running"));
+                stream?.Observe(new("tool:" + id, label, "running", reference is { Length: > 0 and <= 4096 } ? reference : null));
             }
             else stream?.Activity(label);
         }

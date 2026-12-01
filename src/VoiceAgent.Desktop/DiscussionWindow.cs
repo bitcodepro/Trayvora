@@ -94,6 +94,7 @@ internal sealed partial class DiscussionWindow(
         public TextBlock Steps { get; } = steps;
         public Expander? Log { get; } = log;
         public Button? Steer { get; init; }
+        public Button? StepFile { get; init; }
         public TextBlock Waiting { get; } = waiting;
         public DateTime Started { get; } = DateTime.Now;
         public int Version { get; set; } = -1;
@@ -2326,6 +2327,16 @@ internal sealed partial class DiscussionWindow(
         var waiting = new TextBlock { Text = "•", FontSize = 18, Foreground = MemberColor(agent), LetterSpacing = 2 };
         var steps = new SelectableTextBlock { FontSize = 11.5, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, IsVisible = false, LineHeight = 17 };
         var log = WorkLogPanel(steps);
+        var stepFile = TrayvoraTheme.Chip("Open step file");
+        stepFile.IsVisible = false;
+        stepFile.Click += (_, _) =>
+        {
+            if (_room is not { } room || WorkspaceFor(room, agent) is not { } workspace ||
+                stream.CurrentStep?.FileReference is not { } reference) return;
+            try { OpenExplorerFile(FilePreview.ResolvePath(reference, false, workspace), workspace); }
+            catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException)
+            { _status.Text = error.Message; }
+        };
         var askStep = TrayvoraTheme.Chip("Ask about this step");
         askStep.Click += (_, _) =>
         {
@@ -2351,7 +2362,7 @@ internal sealed partial class DiscussionWindow(
             Orientation = Orientation.Horizontal, Spacing = 8,
             Children = { new TextBlock { Text = DisplayName(agent), FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = MemberColor(agent) }, stop },
         };
-        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep), log, waiting, view } };
+        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep, stepFile), log, waiting, view } };
         var row = TimelineRow(agent, column);
         Button? steer = null;
         if (SupportsLiveInput || agent == DiscussionMember.Codex || stream.Steer is not null)
@@ -2367,7 +2378,7 @@ internal sealed partial class DiscussionWindow(
             };
             meta.Children.Add(steer);
         }
-        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, steps, log) { Steer = steer };
+        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, steps, log) { Steer = steer, StepFile = stepFile };
         _messages.Children.Add(row);
         UpdateLive();
         ScrollToEnd();
@@ -2384,7 +2395,8 @@ internal sealed partial class DiscussionWindow(
             var seconds = (int)(DateTime.Now - bubble.Started).TotalSeconds;
             var doing = activity ?? (text.Length == 0 ? "is working" : "is writing");
             var current = bubble.Stream.CurrentStep;
-            bubble.Activity.Text = current is { } step
+            if (bubble.StepFile is { } file) file.IsVisible = current?.FileReference is not null;
+            bubble.Activity.Text = current is { } step && (step.State == "running" || activity is null && text.Length == 0)
                 ? step.State == "running" ? $"{step.Label} · {(int)(DateTimeOffset.Now - step.Started).TotalSeconds} s"
                     : $"{step.Label.ReplaceLineEndings(" ")} · {step.State ?? "reported"}"
                 : $"{doing}… · {seconds} s";
