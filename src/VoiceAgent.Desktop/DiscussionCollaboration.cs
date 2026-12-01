@@ -111,7 +111,15 @@ internal sealed partial class DiscussionWindow
             Files: ComposerAttachments.FilesIn(source.Text, AttachmentsFolder(room)), Post: post)]);
     }
 
-    private Control DecisionCard(DecisionRequest decision)
+    internal static DiscussionMember[] DecisionAgents(DiscussionMember author, DecisionRequest decision)
+    {
+        // Old saved requests have no audience. Their author is the only known recipient.
+        var recipients = decision.Recipients == DeliveryRecipients.None ? RecipientFlag(author) : decision.Recipients;
+        return new[] { DiscussionMember.Codex, DiscussionMember.Claude }
+            .Where(agent => recipients.HasFlag(RecipientFlag(agent))).ToArray();
+    }
+
+    private Control DecisionCard(DiscussionMessage request, DecisionRequest decision)
     {
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(TrayvoraTheme.Hint("Needs your decision"));
@@ -124,22 +132,29 @@ internal sealed partial class DiscussionWindow
         foreach (var option in decision.Options)
         {
             var choice = new Button { Content = new TextBlock { Text = option, TextWrapping = TextWrapping.Wrap }, HorizontalAlignment = HorizontalAlignment.Left };
-            choice.Click += async (_, _) => await ResolveDecisionAsync(room, decision, option);
+            choice.Click += async (_, _) => await ResolveDecisionAsync(room, request, decision, option);
             panel.Children.Add(choice);
         }
         return panel;
     }
 
-    private async Task ResolveDecisionAsync(DiscussionRoom room, DecisionRequest decision, string option)
+    private async Task ResolveDecisionAsync(DiscussionRoom room, DiscussionMessage request, DecisionRequest decision, string option)
     {
+        var targets = DecisionAgents(request.Sender, decision);
         if (!ReferenceEquals(room, _room) || room.Messages.Any(message => message.ResolvesDecision == decision.Id) ||
-            !Ready(room, [DiscussionMember.Codex, DiscussionMember.Claude])) return;
+            CurrentRun?.Cancel.IsCancellationRequested == true || targets.Length == 0 || !Ready(room, targets)) return;
+        if (request.ThreadId is { } original && original != BoundThread(room, request.Sender))
+        {
+            _status.Text = "Select the original chat before replying to this question.";
+            return;
+        }
         var text = $"Decision on “{decision.Question}”: {option}";
-        var message = new DiscussionMessage(DiscussionMember.Boss, null, text, DateTimeOffset.Now, ResolvesDecision: decision.Id,
-            PendingFor: DeliveryRecipients.Codex | DeliveryRecipients.Claude, PostId: Guid.NewGuid());
+        var pending = targets.Aggregate(DeliveryRecipients.None, (flags, agent) => flags | RecipientFlag(agent));
+        var message = new DiscussionMessage(DiscussionMember.Boss, targets.Length == 1 ? targets[0] : null, text, DateTimeOffset.Now,
+            ResolvesDecision: decision.Id, PendingFor: pending, PostId: Guid.NewGuid());
         var post = new UserPost(message, Append(room, message));
         RefreshTimeline(room);
-        await RunAsync(room, new[] { DiscussionMember.Codex, DiscussionMember.Claude }.Select(agent =>
+        await RunAsync(room, targets.Select(agent =>
             new Delivery(agent, DiscussionMember.Boss, text, null, Post: post)));
     }
 }

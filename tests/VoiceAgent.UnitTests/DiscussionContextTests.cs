@@ -14,6 +14,19 @@ public sealed class DiscussionContextTests
         Assert.Equal(expected, DecisionRequest.Parse(answer) is not null);
 
     [Fact]
+    public void DecisionAudienceSurvivesSavingAndLegacyRequestsDefaultToTheirAuthor()
+    {
+        const string reply = "Decision needed: Ship?\nOption: Today\nOption: Tomorrow";
+        var solo = Assert.IsType<DecisionRequest>(DecisionRequest.Parse(reply, DeliveryRecipients.Codex));
+        var joint = Assert.IsType<DecisionRequest>(DecisionRequest.Parse(reply, DeliveryRecipients.Codex | DeliveryRecipients.Claude));
+        var json = System.Text.Json.JsonSerializer.Serialize(solo);
+        var restored = Assert.IsType<DecisionRequest>(System.Text.Json.JsonSerializer.Deserialize<DecisionRequest>(json));
+        Assert.Equal([DiscussionMember.Codex], DiscussionWindow.DecisionAgents(DiscussionMember.Codex, restored));
+        Assert.Equal([DiscussionMember.Codex, DiscussionMember.Claude], DiscussionWindow.DecisionAgents(DiscussionMember.Claude, joint));
+        Assert.Equal([DiscussionMember.Claude], DiscussionWindow.DecisionAgents(DiscussionMember.Claude, new(Guid.NewGuid(), "Old request", ["A", "B"])));
+    }
+
+    [Fact]
     public void DiffSelectionRetainsSideRowsExcerptAndExactRevision()
     {
         var diff = FileDiff.Build("app.cs", "abc123", "one\nsame\n", "two\nsame\n");

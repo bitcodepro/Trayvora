@@ -2126,7 +2126,10 @@ internal sealed partial class DiscussionWindow(
                     Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog), completedDesktop);
                 return;
             }
-            if (DecisionRequest.Parse(body) is { } decision)
+            var decisionRecipients = delivery.Discuss is { } discussion
+                ? RecipientFlag(discussion.Lead) | RecipientFlag(discussion.Partner)
+                : RecipientFlag(agent);
+            if (DecisionRequest.Parse(body, decisionRecipients) is { } decision)
             {
                 stop = true;
                 outcome = "This discussion needs your decision.";
@@ -2181,7 +2184,7 @@ internal sealed partial class DiscussionWindow(
             void QueueHandoff(DiscussionMember target, DiscussionPlan? plan)
             {
                 var handoffMessage = new DiscussionMessage(agent, target, body, DateTimeOffset.Now, Note: note, WorkLog: workLog,
-                    PendingFor: RecipientFlag(target), PostId: Guid.NewGuid(), Diff: delivery.Post?.Message.Diff);
+                    DiscussWith: plan is null ? null : agent, PendingFor: RecipientFlag(target), PostId: Guid.NewGuid(), Diff: delivery.Post?.Message.Diff);
                 var savedHandoff = Append(room, handoffMessage, completedDesktop);
                 queue.Enqueue(new Delivery(target, agent, body, null, Discuss: plan, Post: new UserPost(handoffMessage, savedHandoff)));
             }
@@ -2588,7 +2591,7 @@ internal sealed partial class DiscussionWindow(
         body.MaxWidth = 704;
         var tools = LazyTools(alignRight: false);
         var column = new StackPanel { Spacing = 4, Children = { header, body } };
-        if (message.Decision is { } decision) column.Children.Add(DecisionCard(decision));
+        if (message.Decision is { } decision) column.Children.Add(DecisionCard(message, decision));
         if (message.Diff is { } diff) column.Children.Add(DiffCard(diff));
         if (message.WorkLog is { Length: > 0 } log)
         {
@@ -2874,7 +2877,10 @@ internal sealed partial class DiscussionWindow(
                 var work = new ReplyStream();
                 foreach (var entry in turn.Activity) work.Observe(entry);
                 work.FinishActivity(turn.Status == "interrupted");
-                var decision = turn.Status == "completed" && !string.IsNullOrEmpty(turn.Answer) ? DecisionRequest.Parse(StripAddress(turn.Answer)) : null;
+                var request = marker.DeliveryPostId is { } postId ? room.Messages.Find(message => message.PostId == postId) : null;
+                var recipients = request?.DiscussWith is null ? DeliveryRecipients.Codex : DeliveryRecipients.Codex | DeliveryRecipients.Claude;
+                var decision = turn.Status == "completed" && !string.IsNullOrEmpty(turn.Answer)
+                    ? DecisionRequest.Parse(StripAddress(turn.Answer), recipients) : null;
                 replacement = replacement with
                 {
                     Decision = decision, ActivityAt = DateTimeOffset.UtcNow, DeliveryId = null, Text = decision?.Question ?? (string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer),

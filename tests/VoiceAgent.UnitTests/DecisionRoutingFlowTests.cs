@@ -1,0 +1,63 @@
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using VoiceAgent.Desktop;
+using Xunit;
+
+namespace VoiceAgent.UnitTests;
+
+public sealed partial class DesktopEventsTests
+{
+    private static void VerifyDecisionRouting()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-decision-");
+        var window = new Window { Width = 1000, Height = 700 };
+        DiscussionWindow? view = null;
+        try
+        {
+            var store = new DiscussionStore(directory.FullName);
+            var room = store.Create(new ClaudeChat(Guid.NewGuid(), directory.FullName, "Claude fixture"));
+            room.Brief = "Keep this with the selected recipient.";
+            room.BriefVersion = 1;
+            store.Save(room);
+            var calls = new List<(DiscussionMember Agent, string Text)>();
+            view = new DiscussionWindow(store, (agent, prompt, _, _, _, _) =>
+            {
+                calls.Add((agent, prompt));
+                return Task.FromResult<string?>(prompt.EndsWith("Choose a solo option", StringComparison.Ordinal)
+                    ? "Boss: Decision needed: Proceed alone?\nOption: Yes, proceed\nOption: Wait"
+                    : "Recorded.");
+            }, () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null);
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            var active = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            var editor = view.GetLogicalDescendants().OfType<TextBox>().Single(box => box.PlaceholderText?.StartsWith("Message Codex", StringComparison.Ordinal) == true);
+            var send = view.GetLogicalDescendants().OfType<Button>().Single(b => AutomationProperties.GetName(b) == "Send");
+
+            foreach (var claudeConnected in new[] { true, false })
+            {
+                if (!claudeConnected) active.Claude = null;
+                var first = calls.Count;
+                editor.Text = "Codex: Choose a solo option";
+                send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                PumpUntil(() => calls.Count == first + 1 && !view.IsRunning);
+                var option = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => button.Content is TextBlock { Text: "Yes, proceed" });
+                option.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                PumpUntil(() => calls.Count >= first + 2 && !view.IsRunning);
+                Assert.Equal([DiscussionMember.Codex, DiscussionMember.Codex], calls.Skip(first).Select(call => call.Agent));
+                Assert.Contains("Decision on", calls[^1].Text);
+                Assert.Contains(room.Brief, calls[^1].Text);
+                Assert.Equal(DiscussionMember.Codex, active.Messages.Last(message => message.ResolvesDecision is not null).To);
+            }
+        }
+        finally
+        {
+            if (view is not null) { Pump(view.StopAndSaveAsync()); view.DisposeWorkbench(); }
+            window.Close();
+            DeleteClosedWorkspace(directory);
+        }
+    }
+}

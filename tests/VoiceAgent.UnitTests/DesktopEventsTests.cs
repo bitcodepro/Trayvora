@@ -54,6 +54,7 @@ public sealed partial class DesktopEventsTests
                 VerifyDiscussWith();
                 VerifyStreamingSession();
                 VerifyCollaborationFlow();
+                VerifyDecisionRouting();
                 VerifySessionQueues();
                 VerifyPausedRoomDoesNotBlockAnotherRoom();
                 VerifyDraftSurvivesVoiceModeChange();
