@@ -471,6 +471,7 @@ internal sealed partial class DiscussionWindow(
 
     private void RefreshTimeline(DiscussionRoom room)
     {
+        UpdateTimelineDate();
         _messages.Children.Clear();
         _rendered.Clear();
         _live.Clear();
@@ -684,11 +685,11 @@ internal sealed partial class DiscussionWindow(
 
     private Control BuildHeader()
     {
-        var participants = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        var participants = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
         foreach (var member in new[] { DiscussionMember.Boss, DiscussionMember.Codex, DiscussionMember.Claude })
         {
             var dot = TrayvoraTheme.Dot(TrayvoraTheme.Success, 7);
-            var state = new TextBlock { Text = member == DiscussionMember.Boss ? "You" : "ready", FontSize = 11, Foreground = TrayvoraTheme.Muted };
+            var state = TrayvoraTheme.Hint(member == DiscussionMember.Boss ? "You" : "ready");
             _presence[member] = (dot, state);
             if (member != DiscussionMember.Boss)
                 participants.Children.Add(new StackPanel
@@ -1165,8 +1166,10 @@ internal sealed partial class DiscussionWindow(
         _messages.Children.Clear();
         _rendered.Clear();
         _title.Text = room?.Title ?? "Discussions";
+        UpdateTimelineDate();
         UpdateHeader();
-        _title.IsEnabled = room is not null;
+        _title.IsReadOnly = room is null;
+        _title.Focusable = _title.IsHitTestVisible = room is not null;
         RefreshList();
         FillCodexChoices();
         FillClaudeChoices();
@@ -2170,6 +2173,7 @@ internal sealed partial class DiscussionWindow(
         if (ReferenceEquals(room, _room))
         {
             if (room.Messages.Count == 1) { _messages.Children.Clear(); _rendered.Clear(); }
+            UpdateTimelineDate();
             // Finished messages go above the replies that are still being written.
             foreach (var bubble in _live.Values) _messages.Children.Remove(bubble.Row);
             Render(message, scroll: false);
@@ -2811,6 +2815,7 @@ internal sealed partial class DiscussionWindow(
         if (index < 0) return;
         room.Messages.RemoveAt(index);
         if (index < _shownFrom) _shownFrom--;
+        UpdateTimelineDate();
         _ = Persist(room);
         if (_rendered.Remove(message, out var control)) _messages.Children.Remove(control);
         UpdateEarlier();

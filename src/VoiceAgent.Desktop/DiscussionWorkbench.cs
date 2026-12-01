@@ -26,6 +26,7 @@ internal sealed partial class DiscussionWindow
     private readonly TextBlock _workspaceCaption = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Foreground = TrayvoraTheme.Muted };
     private readonly TextBlock _workspaceFooter = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, Foreground = TrayvoraTheme.Muted };
     private readonly TextBlock _timelineDate = new() { FontFamily = new FontFamily("Consolas"), Foreground = TrayvoraTheme.Muted, FontSize = 11 };
+    private readonly Grid _dateRow = new() { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10, Margin = new Thickness(23, 12, 23, 2), IsVisible = false };
     private Control? _codexBindingEditor;
     private Control? _claudeBindingEditor;
     private Control? _sessionOptionsEditor;
@@ -142,14 +143,10 @@ internal sealed partial class DiscussionWindow
         Grid.SetRow(runActions, 1);
         var dateRule = new Border { Height = 1, VerticalAlignment = VerticalAlignment.Center, Background = TrayvoraTheme.Border };
         Grid.SetColumn(dateRule, 1);
-        var dateRow = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10, Margin = new Thickness(23, 12, 23, 2),
-            Children = { _timelineDate, dateRule },
-        };
+        _dateRow.Children.AddRange([_timelineDate, dateRule]);
         Grid.SetRow(timeline, 1);
         Grid.SetRow(runActions, 2);
-        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { dateRow, timeline, runActions } };
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { _dateRow, timeline, runActions } };
         var composer = BuildComposer();
         var chat = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), ClipToBounds = true };
         Grid.SetRow(composer, 1);
@@ -205,6 +202,7 @@ internal sealed partial class DiscussionWindow
             Padding = new Thickness(14, 4), Child = _workspaceFooter,
         };
         _workbenchShell = shell;
+        footer.Bind(IsVisibleProperty, _workspaceCaption.GetObservable(IsVisibleProperty));
         chat.SizeChanged += (_, _) => LayoutPreview();
         Grid.SetRowSpan(left, 3);
         Grid.SetColumn(header, 1);
@@ -283,12 +281,20 @@ internal sealed partial class DiscussionWindow
             : [];
         _explorer?.SetWorkspaces(folders);
         var folder = folders.LastOrDefault();
-        _workspaceCaption.Text = folder is null ? "Discussions" : Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
-        _workspaceFooter.Text = folder is null ? "Trayvora · Discussions" : _workspaceCaption.Text + "  ·  Local workspace";
-        _timelineDate.Text = _room?.Messages.LastOrDefault()?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US")) ?? "Discussion";
+        var name = folder is null ? null : Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
+        _workspaceCaption.Text = string.IsNullOrEmpty(name) ? folder : name;
+        _workspaceCaption.IsVisible = folder is not null;
+        _workspaceFooter.Text = folder is null ? null : _workspaceCaption.Text + "  ·  Local workspace";
         ToolTip.SetTip(_workspaceCaption, folder);
         ToolTip.SetTip(_workspaceFooter, folder);
         UpdateWorkbenchActivity();
+    }
+
+    private void UpdateTimelineDate()
+    {
+        var latest = _room?.Messages.LastOrDefault();
+        _dateRow.IsVisible = latest is not null;
+        _timelineDate.Text = latest?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
     }
 
     private static Border WorkbenchMark() => new()
