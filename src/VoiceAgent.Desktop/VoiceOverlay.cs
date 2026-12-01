@@ -964,6 +964,7 @@ internal sealed class VoiceOverlay : Window
 
     private readonly Dictionary<string, AccountStatus> _accountStatus = [];
     private ReadinessView? _readiness;
+    private bool _returnToDiscussionFromSetup;
     private IReadOnlyList<(string Name, string Keys)> _shortcutList = [];
 
     /// <summary>Asks the app to open the Settings window.</summary>
@@ -989,9 +990,16 @@ internal sealed class VoiceOverlay : Window
         if (_readiness is null)
         {
             _readiness = new ReadinessView(CheckReadinessAsync, OperatingSystem.IsWindows() ? UpdateFromZipAsync : null, ShowUpdateWindow);
-            _readiness.BackRequested += CloseDiscussion;
+            _readiness.BackRequested += () =>
+            {
+                if (_returnToDiscussionFromSetup && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+                else CloseDiscussion();
+                _returnToDiscussionFromSetup = false;
+            };
             _readiness.SetShortcuts(_shortcutList);
         }
+        if (!_readiness.IsVisible || !_root.Children.Contains(_readiness))
+            _returnToDiscussionFromSetup = _discussion?.IsVisible == true;
         ShowPage(_readiness, "Trayvora · Get started");
         _ = _readiness.RefreshAsync();
     }
@@ -1114,7 +1122,7 @@ internal sealed class VoiceOverlay : Window
     /// <summary>Opens "Get started" once, the first time the window is shown on this computer.</summary>
     private void ShowReadinessOnFirstRun()
     {
-        if (_settingsDirectory is null || _accounts?.IsVisible == true) return;
+        if (_settingsDirectory is null || _accounts?.IsVisible == true || _discussion?.IsVisible == true) return;
         var marker = Path.Combine(_settingsDirectory, "welcome-seen");
         if (File.Exists(marker)) return;
         try { Directory.CreateDirectory(_settingsDirectory); File.WriteAllText(marker, DateTimeOffset.Now.ToString("O")); }

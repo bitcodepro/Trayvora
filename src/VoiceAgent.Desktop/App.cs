@@ -105,24 +105,12 @@ internal sealed class App : Avalonia.Application
             }
         };
 
-        async Task ShowOverlayAsync(bool toggleRecording)
+        async Task RecordFromTrayAsync()
         {
-            if (exiting)
-            {
-                return;
-            }
-
-            var wasVisible = overlay.IsVisible;
+            if (exiting) return;
             overlay.Show();
             overlay.Activate();
-            if (toggleRecording)
-            {
-                await overlay.ToggleRecordingAsync();
-            }
-            else if (!wasVisible)
-            {
-                await overlay.RefreshDevicesAsync();
-            }
+            await overlay.ToggleRecordingAsync();
         }
 
         async void HotkeyPressed(VoiceAction action)
@@ -166,9 +154,9 @@ internal sealed class App : Avalonia.Application
 
         hotkeys.Pressed += HotkeyPressed;
         var open = new NativeMenuItem("Open Trayvora");
-        open.Click += async (_, _) => await ShowOverlayAsync(toggleRecording: false);
+        open.Click += (_, _) => { if (!exiting) overlay.ShowSessions(); };
         var record = new NativeMenuItem("Record / Stop");
-        record.Click += async (_, _) => await ShowOverlayAsync(toggleRecording: true);
+        record.Click += async (_, _) => await RecordFromTrayAsync();
         var exit = new NativeMenuItem("Exit");
         async Task ExitAsync()
         {
@@ -301,7 +289,7 @@ internal sealed class App : Avalonia.Application
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(emergency);
         menu.Items.Add(exit);
-        tray.Clicked += async (_, _) => await ShowOverlayAsync(toggleRecording: false);
+        tray.Clicked += (_, _) => { if (!exiting) overlay.ShowSessions(); };
         overlay.QuietNotice += text => tray.ToolTipText = "Trayvora · " + text;
         TrayIcon.SetIcons(this, new TrayIcons { tray });
         _ = overlay.CheckAccountsAsync();
@@ -312,7 +300,7 @@ internal sealed class App : Avalonia.Application
         var updateItem = new NativeMenuItem("Check for updates…");
         updateItem.Click += (_, _) => { if (!exiting) overlay.ShowUpdateWindow(); };
         if (desktop.Args?.Contains("--updated") == true)
-            Dispatcher.UIThread.Post(() => { overlay.Show(); overlay.Activate(); });
+            Dispatcher.UIThread.Post(overlay.ShowSessions);
         menu.Items.Insert(menu.Items.IndexOf(exit), updateItem);
         var updates = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         updates.Tick += async (_, _) =>

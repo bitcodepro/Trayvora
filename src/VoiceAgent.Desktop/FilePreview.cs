@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -142,14 +143,23 @@ internal sealed class FilePreview : Border, IDisposable
     private static bool IsReadError(Exception error) =>
         error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or Win32Exception;
 
-    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply, bool literalPath = false)
+    internal Panel HeaderActions { get; }
+    internal Panel FooterActions { get; }
+
+    public FilePreview(string reference, string? workspace, string? attachments, Action<DiscussionTarget, string> reply, bool literalPath = false, bool preferDiff = false)
     {
         Focusable = true;
         Padding = new Thickness(16);
         Background = TrayvoraTheme.Surface;
         var location = literalPath ? (Path: reference, Line: 1, End: 1) : Parse(reference);
-        var status = TrayvoraTheme.Hint(reference);
+        var title = TrayvoraTheme.Heading(Path.GetFileName(location.Path));
+        var status = TrayvoraTheme.Hint("");
+        status.TextTrimming = TextTrimming.CharacterEllipsis;
+        status.TextWrapping = TextWrapping.NoWrap;
         var text = new TextBox { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, FontFamily = Mono, FontSize = 12 };
+        text.Classes.Add("bare");
+        var diffText = SplitColumn();
+        var unifiedScroll = new ScrollViewer { Content = diffText };
         var image = new Image { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
         var before = SplitColumn();
         var after = SplitColumn();
@@ -159,7 +169,9 @@ internal sealed class FilePreview : Border, IDisposable
         comparison.Children.AddRange([DiffSide("Base", before), right]);
         var split = new ScrollViewer { Content = comparison, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         var body = new ContentControl() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
-        var close = new Button { Content = "Close" };
+        var close = new Button { Content = "✕" };
+        Avalonia.Automation.AutomationProperties.SetName(close, "Close file preview");
+        ToolTip.SetTip(close, "Close file preview");
         var choose = new Button { Content = "Choose file…", IsVisible = false };
         var toCodex = new Button { Content = "Ask Codex", IsEnabled = false };
         var toClaude = new Button { Content = "Ask Claude", IsEnabled = false };
@@ -167,14 +179,21 @@ internal sealed class FilePreview : Border, IDisposable
         var unified = new Button { Content = "Unified diff", IsEnabled = false };
         var sideBySide = new Button { Content = "Split diff", IsEnabled = false };
         var modes = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { source, unified, sideBySide, choose } };
-        var header = new StackPanel { Spacing = 6, Children = { TrayvoraTheme.Heading("File preview"), status, modes } };
-        var actions = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { toCodex, toClaude, close } };
+        HeaderActions = TrayvoraTheme.Row(close);
+        var identity = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6, Children =
+        {
+            new StackPanel { Spacing = 2, Children = { status, title } }, HeaderActions,
+        } };
+        Grid.SetColumn(HeaderActions, 1);
+        var header = new StackPanel { Spacing = 8, Children = { identity, modes, TrayvoraTheme.Divider() } };
+        FooterActions = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { toCodex, toClaude } };
         var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 10 };
         Grid.SetRow(body, 1);
-        Grid.SetRow(actions, 2);
-        grid.Children.AddRange([header, body, actions]);
+        Grid.SetRow(FooterActions, 2);
+        grid.Children.AddRange([header, body, FooterActions]);
         Child = grid;
         TrayvoraTheme.StyleControls(source, unified, sideBySide, toCodex, toClaude, close, choose);
+        foreach (var button in new[] { source, unified, sideBySide }) button.Classes.Add("chip");
 
         string? file = null;
         string? baseFolder = workspace;
@@ -189,7 +208,7 @@ internal sealed class FilePreview : Border, IDisposable
         {
             if (file is null || loading) return;
             var selected = ReferenceEquals(body.Content, split) ? before.SelectedText is { Length: > 0 } left ? left : after.SelectedText
-                : text.SelectedText;
+                : ReferenceEquals(body.Content, unifiedScroll) ? diffText.SelectedText : text.SelectedText;
             var value = string.IsNullOrEmpty(selected) ? excerpt : selected;
             reply(to, $"Review {file} ({version}):\n\n{value[..Math.Min(value.Length, 120_000)]}\n\n");
             CloseRequested?.Invoke();
@@ -217,6 +236,7 @@ internal sealed class FilePreview : Border, IDisposable
                     ? ResolvePath(location.Path, mustExist: false, workspace, attachments)
                     : ResolvePath(pickedFile, mustExist: true, baseFolder);
                 file = path;
+                title.Text = Path.GetFileName(path);
                 var isImage = ComposerAttachments.IsImage(path);
                 var line = pickedFile is null ? location.Line : 1;
                 var end = pickedFile is null ? location.End : 1;
@@ -239,9 +259,12 @@ internal sealed class FilePreview : Border, IDisposable
                     body.Content = text;
                     text.Text = page.Text;
                     excerpt = page.Text[page.Start..page.End];
-                    text.CaretIndex = page.End;
-                    text.SelectionStart = page.Start;
-                    text.SelectionEnd = page.End;
+                    if (!literalPath || line != 1)
+                    {
+                        text.CaretIndex = page.End;
+                        text.SelectionStart = page.Start;
+                        text.SelectionEnd = page.End;
+                    }
                     version = $"line {line} · current file on disk";
                 }
                 else
@@ -258,12 +281,14 @@ internal sealed class FilePreview : Border, IDisposable
                     }
                     else
                     {
-                        text.Text = excerpt;
-                        text.CaretIndex = text.SelectionStart = text.SelectionEnd = 0;
-                        body.Content = text;
+                        FormatDiff(diffText, excerpt);
+                        body.Content = unifiedScroll;
                     }
                 }
-                status.Text = $"{path}  ·  {version}";
+                var directory = Path.GetDirectoryName(path);
+                var display = workspace is null || directory is null ? directory : Path.GetRelativePath(workspace, directory);
+                status.Text = string.IsNullOrEmpty(display) || display == "." ? version : $"{display}  ·  {version}";
+                ToolTip.SetTip(status, path);
                 choose.IsVisible = false;
                 toCodex.IsEnabled = toClaude.IsEnabled = !isImage;
             }
@@ -289,6 +314,9 @@ internal sealed class FilePreview : Border, IDisposable
                     {
                         source.IsEnabled = File.Exists(file);
                         unified.IsEnabled = sideBySide.IsEnabled = !ComposerAttachments.IsImage(file);
+                        TrayvoraTheme.SetSelected(source, mode == PreviewMode.Source);
+                        TrayvoraTheme.SetSelected(unified, mode == PreviewMode.Unified);
+                        TrayvoraTheme.SetSelected(sideBySide, mode == PreviewMode.Split);
                     }
                 }
             }
@@ -311,7 +339,29 @@ internal sealed class FilePreview : Border, IDisposable
             }
             catch (Exception error) when (IsReadError(error)) { if (!ct.IsCancellationRequested) status.Text = error.Message; }
         };
-        _ = Load(PreviewMode.Source);
+        _ = Load(preferDiff && !ComposerAttachments.IsImage(location.Path) ? PreviewMode.Unified : PreviewMode.Source);
+    }
+
+    private static void FormatDiff(SelectableTextBlock target, string text)
+    {
+        target.Text = null;
+        target.Inlines?.Clear();
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Length > 2000 || target.Inlines is not { } inlines)
+        {
+            target.Text = text;
+            return;
+        }
+        for (var index = 0; index < lines.Length; index++)
+        {
+            var line = lines[index];
+            var run = new Run(line);
+            if (line.StartsWith('+')) run.Background = TrayvoraTheme.DiffAddition;
+            else if (line.StartsWith('-')) run.Background = TrayvoraTheme.DiffRemoval;
+            else if (line.StartsWith('@')) run.Foreground = TrayvoraTheme.Muted;
+            inlines.Add(run);
+            if (index + 1 < lines.Length) inlines.Add(new LineBreak());
+        }
     }
 
     private enum PreviewMode { Source, Unified, Split }

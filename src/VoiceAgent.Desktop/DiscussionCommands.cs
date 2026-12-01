@@ -78,16 +78,22 @@ internal sealed partial class DiscussionWindow
     {
         foreach (var mode in new[] { _chatMode, _commandCodex, _commandClaude })
         {
+            mode.Classes.Add("workbench-mode");
             mode.FontSize = 12;
             mode.Padding = new Thickness(10, 4);
             mode.CornerRadius = new CornerRadius(7);
             mode.BorderThickness = new Thickness(1);
         }
         SetInputModeSelection();
-        return new StackPanel
+        return new Border
         {
-            Orientation = Orientation.Horizontal, Spacing = 6,
-            Children = { _chatMode, _commandCodex, _commandClaude },
+            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(3), Background = TrayvoraTheme.Elevated, Margin = new Thickness(12, 0, 12, 0),
+            Child = new StackPanel
+            {
+                Orientation = Orientation.Horizontal, Spacing = 3,
+                Children = { _chatMode, _commandCodex, _commandClaude },
+            },
         };
     }
 
@@ -131,7 +137,7 @@ internal sealed partial class DiscussionWindow
         DockPanel.SetDock(_runCommand, Dock.Right);
         var actions = new DockPanel { Children = { _runCommand, console } };
         console.HorizontalAlignment = HorizontalAlignment.Left;
-        var panel = new StackPanel { IsVisible = false, Spacing = 8, Children = { _commandInput, _commandChoices, actions } };
+        var panel = new StackPanel { IsVisible = false, Spacing = 8, Margin = new Thickness(12, 0, 12, 10), Children = { _commandInput, _commandChoices, actions } };
 
         void SetMode(DiscussionMember? next)
         {

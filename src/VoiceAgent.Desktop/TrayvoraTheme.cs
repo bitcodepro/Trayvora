@@ -29,6 +29,8 @@ internal static class TrayvoraTheme
         ["#151924"] = ("#222B26", "#F1F5F1"), ["#141720"] = ("#1C2520", "#F4F7F3"),
         ["#3D4785"] = ("#3C6352", "#9ED6B7"), ["#919FFF"] = ("#B2EFCB", "#076344"),
         ["#6B7AF0"] = ("#81CCA0", "#055337"), ["#0E1130"] = ("#102A20", "#FFFFFF"),
+        ["#F6DECE"] = ("#4B352B", "#F6DECE"),
+        ["#E7F4EB"] = ("#233D31", "#E7F4EB"), ["#F9E6E0"] = ("#402C29", "#F9E6E0"),
     };
     private static string? _themeFile;
     public static bool IsLight { get; private set; }
@@ -84,6 +86,9 @@ internal static class TrayvoraTheme
 
     public static readonly IBrush CodexColor = Color("#6EA8FF");
     public static readonly IBrush ClaudeColor = Color("#F19A6B");
+    public static readonly IBrush ClaudeTint = Color("#F6DECE");
+    public static readonly IBrush DiffAddition = Color("#E7F4EB");
+    public static readonly IBrush DiffRemoval = Color("#F9E6E0");
     public static readonly IBrush BossColor = Color("#4FD1A1");
 
     private static Selector Presenter(Func<Selector?, Selector> button) =>

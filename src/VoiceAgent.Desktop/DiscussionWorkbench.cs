@@ -1,10 +1,12 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Presenters;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Styling;
 
 namespace VoiceAgent.Desktop;
 
@@ -18,6 +20,27 @@ internal sealed partial class DiscussionWindow
     private readonly Button _darkTheme = new() { Content = "Dark" };
     private readonly Button _workbenchSettings = new() { Content = "Settings" };
     private readonly Button _workbenchSetup = new() { Content = "Get started" };
+    private readonly Button _codexBinding = new() { Content = "Codex" };
+    private readonly Button _claudeBinding = new() { Content = "Claude" };
+    private readonly Button _sessionOptions = new() { Content = "Session options" };
+    private readonly TextBlock _workspaceCaption = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Foreground = TrayvoraTheme.Muted };
+    private readonly TextBlock _workspaceFooter = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, Foreground = TrayvoraTheme.Muted };
+    private readonly TextBlock _timelineDate = new() { FontFamily = new FontFamily("Consolas"), Foreground = TrayvoraTheme.Muted, FontSize = 11 };
+    private Control? _codexBindingEditor;
+    private Control? _claudeBindingEditor;
+    private Control? _sessionOptionsEditor;
+    private static readonly IBrush Rail = Brush.Parse("#192D29");
+    private static readonly IBrush RailText = Brush.Parse("#EAF5EC");
+    private static readonly IBrush RailMuted = Brush.Parse("#ADBCB2");
+    private static readonly IBrush RailSelected = Brush.Parse("#30473B");
+    private static readonly IBrush RailAccent = Brush.Parse("#C4F29E");
+
+    private static void RailButton(Button button, bool primary = false)
+    {
+        button.Classes.Clear();
+        button.Classes.Add(primary ? "workbench-rail-primary" : "workbench-rail");
+        button.HorizontalAlignment = HorizontalAlignment.Stretch;
+    }
     private Action<Control>? _showAudioTools;
     private WorkspaceExplorer? _explorer;
     private Grid? _workbenchShell;
@@ -41,15 +64,66 @@ internal sealed partial class DiscussionWindow
 
     private Control BuildWorkbench()
     {
+        Styles.Add(new Style(selector => selector.OfType<Button>().Class("workbench-rail"))
+        {
+            Setters =
+            {
+                new Setter(Button.BackgroundProperty, Brushes.Transparent), new Setter(Button.ForegroundProperty, RailText),
+                new Setter(Button.BorderThicknessProperty, new Thickness(0)), new Setter(Button.CornerRadiusProperty, new CornerRadius(7)),
+                new Setter(Button.PaddingProperty, new Thickness(9, 6)), new Setter(Button.HorizontalContentAlignmentProperty, HorizontalAlignment.Left),
+            },
+        });
+        Styles.Add(new Style(selector => selector.OfType<Button>().Class("workbench-rail-primary"))
+        {
+            Setters =
+            {
+                new Setter(Button.BackgroundProperty, RailAccent), new Setter(Button.ForegroundProperty, Rail),
+                new Setter(Button.BorderThicknessProperty, new Thickness(0)), new Setter(Button.CornerRadiusProperty, new CornerRadius(7)),
+                new Setter(Button.PaddingProperty, new Thickness(12, 9)), new Setter(Button.FontWeightProperty, FontWeight.SemiBold),
+                new Setter(Button.HorizontalContentAlignmentProperty, HorizontalAlignment.Left),
+            },
+        });
+        foreach (var state in new[] { ":pointerover", "selected" })
+        {
+            Styles.Add(new Style(selector => selector.OfType<Button>().Class("workbench-rail").Class(state)
+                .Template().OfType<ContentPresenter>())
+            {
+                Setters = { new Setter(ContentPresenter.BackgroundProperty, RailSelected), new Setter(ContentPresenter.ForegroundProperty, RailText) },
+            });
+        }
+        Styles.Add(new Style(selector => selector.OfType<ToggleButton>().Class("workbench-mode")
+            .Template().OfType<ContentPresenter>())
+        {
+            Setters =
+            {
+                new Setter(ContentPresenter.BackgroundProperty, Brushes.Transparent),
+                new Setter(ContentPresenter.ForegroundProperty, TrayvoraTheme.Muted),
+                new Setter(ContentPresenter.BorderThicknessProperty, new Thickness(0)),
+            },
+        });
+        Styles.Add(new Style(selector => selector.OfType<ToggleButton>().Class("workbench-mode").Class(":checked")
+            .Template().OfType<ContentPresenter>())
+        {
+            Setters =
+            {
+                new Setter(ContentPresenter.BackgroundProperty, TrayvoraTheme.Surface),
+                new Setter(ContentPresenter.ForegroundProperty, TrayvoraTheme.Text),
+            },
+        });
         TrayvoraTheme.StyleControls(_foldDiscussions, _expandDiscussions, _foldExplorer, _expandExplorer,
             _lightTheme, _darkTheme, _workbenchSettings, _workbenchSetup);
+        RailButton(_foldDiscussions);
+        RailButton(_expandDiscussions);
+        RailButton(_workbenchSettings);
+        RailButton(_workbenchSetup);
+        RailButton(_newRoom, primary: true);
         foreach (var (button, name) in new[]
         {
             (_foldDiscussions, "Collapse discussions"), (_expandDiscussions, "Expand discussions"),
             (_foldExplorer, "Collapse file explorer"), (_expandExplorer, "Expand file explorer"),
         })
         {
-            TrayvoraTheme.Ghost(button);
+            if (!ReferenceEquals(button, _foldDiscussions) && !ReferenceEquals(button, _expandDiscussions)) TrayvoraTheme.Ghost(button);
             Avalonia.Automation.AutomationProperties.SetName(button, name);
             ToolTip.SetTip(button, name);
         }
@@ -66,16 +140,28 @@ internal sealed partial class DiscussionWindow
         var runActions = TrayvoraTheme.Row(_queuePause, _pause);
         runActions.Margin = new Thickness(12, 0);
         Grid.SetRow(runActions, 1);
-        var body = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Children = { timeline, runActions } };
+        var dateRule = new Border { Height = 1, VerticalAlignment = VerticalAlignment.Center, Background = TrayvoraTheme.Border };
+        Grid.SetColumn(dateRule, 1);
+        var dateRow = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10, Margin = new Thickness(23, 12, 23, 2),
+            Children = { _timelineDate, dateRule },
+        };
+        Grid.SetRow(timeline, 1);
+        Grid.SetRow(runActions, 2);
+        var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { dateRow, timeline, runActions } };
         var composer = BuildComposer();
-        var chat = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), ClipToBounds = true };
-        Grid.SetRow(body, 1);
-        Grid.SetRow(composer, 2);
-        chat.Children.AddRange([BuildHeader(), body, composer]);
+        var chat = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), ClipToBounds = true };
+        Grid.SetRow(composer, 1);
+        chat.Children.AddRange([body, composer]);
         _conversation = chat;
 
         var sidebar = BuildSidebar();
-        var collapsedSidebar = new Border { Background = TrayvoraTheme.Sidebar, Child = new StackPanel { Children = { _expandDiscussions } } };
+        var collapsedSidebar = new Border
+        {
+            Background = Rail, Width = 44, Padding = new Thickness(4, 12),
+            Child = new StackPanel { Spacing = 8, Children = { WorkbenchMark(), _expandDiscussions } },
+        };
         var left = new Grid { Children = { sidebar, collapsedSidebar } };
         collapsedSidebar.IsVisible = false;
         var explorerTab = TrayvoraTheme.Chip("Explorer");
@@ -107,12 +193,30 @@ internal sealed partial class DiscussionWindow
                 Children = { explorerBody, new StackPanel { Children = { _expandExplorer } } },
             },
         };
-        var shell = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), Background = TrayvoraTheme.Background };
+        var shell = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), RowDefinitions = new RowDefinitions("Auto,*,Auto"),
+            Background = TrayvoraTheme.Background,
+        };
+        var header = BuildHeader();
+        var footer = new Border
+        {
+            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(14, 4), Child = _workspaceFooter,
+        };
         _workbenchShell = shell;
         chat.SizeChanged += (_, _) => LayoutPreview();
+        Grid.SetRowSpan(left, 3);
+        Grid.SetColumn(header, 1);
+        Grid.SetColumnSpan(header, 2);
         Grid.SetColumn(chat, 1);
+        Grid.SetRow(chat, 1);
         Grid.SetColumn(right, 2);
-        shell.Children.AddRange([left, chat, right]);
+        Grid.SetRow(right, 1);
+        Grid.SetColumn(footer, 1);
+        Grid.SetColumnSpan(footer, 2);
+        Grid.SetRow(footer, 2);
+        shell.Children.AddRange([left, header, chat, right, footer]);
 
         void ToggleDiscussions(bool visible)
         {
@@ -173,10 +277,29 @@ internal sealed partial class DiscussionWindow
 
     private void UpdateExplorerWorkspace()
     {
-        _explorer?.SetWorkspaces(_room is { } room
-            ? [WorkspaceFor(room, DiscussionMember.Codex), WorkspaceFor(room, DiscussionMember.Claude)] : []);
+        var folders = _room is { } room
+            ? new[] { WorkspaceFor(room, DiscussionMember.Codex), WorkspaceFor(room, DiscussionMember.Claude) }
+                .OfType<string>().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            : [];
+        _explorer?.SetWorkspaces(folders);
+        var folder = folders.LastOrDefault();
+        _workspaceCaption.Text = folder is null ? "Discussions" : Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
+        _workspaceFooter.Text = folder is null ? "Trayvora · Discussions" : _workspaceCaption.Text + "  ·  Local workspace";
+        _timelineDate.Text = _room?.Messages.LastOrDefault()?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US")) ?? "Discussion";
+        ToolTip.SetTip(_workspaceCaption, folder);
+        ToolTip.SetTip(_workspaceFooter, folder);
         UpdateWorkbenchActivity();
     }
+
+    private static Border WorkbenchMark() => new()
+    {
+        Width = 30, Height = 30, Background = RailAccent, CornerRadius = new CornerRadius(8),
+        Child = new TextBlock
+        {
+            Text = "T", Foreground = Rail, FontSize = 19, FontWeight = FontWeight.Bold,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        },
+    };
 
     private void UpdateWorkbenchActivity()
     {
@@ -235,11 +358,12 @@ internal sealed partial class DiscussionWindow
         _previewTrigger = originalFocus;
         _previewMaximized = stayMaximized;
         _previewPath = literalPath ? reference : null;
+        var changed = literalPath && _explorer?.ChangedFiles.Any(file => string.Equals(file.Path, reference, StringComparison.OrdinalIgnoreCase)) == true;
         var preview = new FilePreview(reference, workspace, attachments, (target, quote) =>
         {
             CloseWorkbenchPreview(restoreFocus: false);
             reply(target, quote);
-        }, literalPath);
+        }, literalPath, preferDiff: changed);
         preview.CloseRequested += () => { if (ReferenceEquals(preview, _workbenchPreview)) CloseWorkbenchPreview(); };
         _workbenchPreview = preview;
 
@@ -264,6 +388,15 @@ internal sealed partial class DiscussionWindow
         {
             Width = 8, Background = TrayvoraTheme.Accent, Focusable = true,
             Cursor = new Cursor(StandardCursorType.SizeWestEast),
+            Template = new Avalonia.Controls.Templates.FuncControlTemplate<Thumb>((_, _) => new Border
+            {
+                Background = Brushes.Transparent,
+                Child = new Border
+                {
+                    Width = 3, Height = 34, Background = TrayvoraTheme.Accent, CornerRadius = new CornerRadius(2),
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                },
+            }),
         };
         Avalonia.Automation.AutomationProperties.SetName(handle, "Resize file preview");
         ToolTip.SetTip(handle, "Drag to resize, or use Left and Right arrow keys");
@@ -274,15 +407,15 @@ internal sealed partial class DiscussionWindow
             args.Handled = true;
             ResizePreview(args.Key == Key.Left ? 40 : -40);
         };
-        var content = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Background = TrayvoraTheme.Surface };
-        Grid.SetRow(preview, 1);
-        content.Children.AddRange([new Border
+        preview.HeaderActions.Children.Insert(0, maximize);
+        preview.FooterActions.Children.Insert(0, next);
+        preview.FooterActions.Children.Insert(0, previous);
+        _previewHost = new Grid
         {
-            BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(8, 4), Child = TrayvoraTheme.Row(previous, next, maximize),
-        }, preview]);
-        _previewHost = new Grid { ColumnDefinitions = new ColumnDefinitions("8,*"), ClipToBounds = true, Children = { handle, content } };
-        Grid.SetColumn(content, 1);
+            ColumnDefinitions = new ColumnDefinitions("8,*"), ClipToBounds = true, Background = TrayvoraTheme.Border,
+            Children = { handle, preview },
+        };
+        Grid.SetColumn(preview, 1);
         PlacePreview();
         SyncExplorerActivity();
         RefreshChangeNavigation();
@@ -319,8 +452,8 @@ internal sealed partial class DiscussionWindow
         host.ColumnDefinitions[0].Width = new GridLength(_previewMaximized ? 0 : 8);
         host.Children[0].IsVisible = !_previewMaximized;
         Grid.SetColumnSpan(host, _previewMaximized ? 3 : 1);
-        Grid.SetRow(host, _previewMaximized ? 0 : 1);
-        Grid.SetRowSpan(host, _previewMaximized ? 1 : 2);
+        Grid.SetRow(host, 0);
+        Grid.SetRowSpan(host, _previewMaximized ? 3 : 2);
         (_previewMaximized ? _workbenchShell : _conversation).Children.Add(host);
         LayoutPreview();
     }

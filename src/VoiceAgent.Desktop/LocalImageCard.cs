@@ -17,20 +17,21 @@ internal static class LocalImageCard
         };
         var image = new Image
         {
-            Width = compact ? 38 : 240, Height = compact ? 30 : 140, Stretch = Stretch.Uniform,
+            Width = compact ? 38 : 106, Height = compact ? 30 : 52, Stretch = Stretch.UniformToFill,
             HorizontalAlignment = HorizontalAlignment.Left, IsVisible = false,
         };
         var button = new Button
         {
-            Padding = new Thickness(compact ? 4 : 8),
+            Padding = new Thickness(4),
             HorizontalAlignment = HorizontalAlignment.Left,
             Content = new StackPanel
             {
-                Orientation = compact ? Orientation.Horizontal : Orientation.Vertical,
+                Orientation = Orientation.Horizontal,
                 Spacing = 6, Children = { image, caption },
             },
         };
-        TrayvoraTheme.Ghost(button);
+        TrayvoraTheme.StyleControls(button);
+        button.CornerRadius = new CornerRadius(6);
         ToolTip.SetTip(button, open is null ? label : $"Open {label}");
         Avalonia.Automation.AutomationProperties.SetName(button, label);
         if (open is not null) button.Click += (_, _) => open();

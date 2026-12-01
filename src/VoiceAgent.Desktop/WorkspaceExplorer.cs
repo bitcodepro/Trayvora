@@ -17,7 +17,8 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private const int MaxAddedFolders = 12;
     private const int MaxFolderEntries = 400;
     private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-    private static readonly FontFamily Icons = new("Segoe MDL2 Assets");
+    private static readonly Geometry FolderIcon = Geometry.Parse("M0,3 L5,3 7,5 15,5 15,13 0,13 Z");
+    private static readonly Geometry FileIcon = Geometry.Parse("M3,1 L10,1 13,4 13,14 3,14 Z M5,7 L11,7 11,8 5,8 Z M5,10 L10,10 10,11 5,11 Z");
     private readonly Action<string, string> _openFile;
     private readonly string _settingsFile;
     private readonly CancellationTokenSource _lifetime = new();
@@ -91,23 +92,36 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         _settingsFile = Path.Combine(settingsDirectory ?? Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR")
             ?? Path.Combine(AppContext.BaseDirectory, "settings"), "explorer-roots.json");
 
-        var title = new TextBlock { Text = "Files", FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var title = new TextBlock
+        {
+            Text = "WORKSPACE FOLDERS", FontSize = 10, LetterSpacing = 1.2,
+            Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center,
+        };
         var toolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 3, Margin = new Thickness(10, 7, 7, 3) };
         toolbar.Children.Add(title);
         Grid.SetColumn(_add, 1);
         toolbar.Children.Add(_add);
         Grid.SetColumn(_refresh, 2);
         toolbar.Children.Add(_refresh);
-        _changes.Margin = new Thickness(9, 0, 7, 4);
+        var count = new TextBlock { Foreground = TrayvoraTheme.Muted, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        ChangedFilesUpdated += () => count.Text = $"{ChangedFiles.Count} changed";
+        count.Text = "0 changed";
+        var filter = new DockPanel { LastChildFill = true, Children = { count, _changes } };
+        DockPanel.SetDock(count, Dock.Right);
+        var filterFrame = new Border
+        {
+            BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 1),
+            Margin = new Thickness(10, 6), Padding = new Thickness(0, 3), Child = filter,
+        };
 
         var outer = new DockPanel();
-        var header = new StackPanel { Children = { toolbar, _changes } };
+        var header = new StackPanel { Children = { toolbar, filterFrame } };
         DockPanel.SetDock(header, Dock.Top);
         outer.Children.Add(header);
         DockPanel.SetDock(_notice, Dock.Bottom);
         outer.Children.Add(_notice);
         outer.Children.Add(_tree);
-        Content = new Border { Background = TrayvoraTheme.Sidebar, Child = outer, ClipToBounds = true };
+        Content = new Border { Background = TrayvoraTheme.Surface, Child = outer, ClipToBounds = true };
 
         _add.IsEnabled = false;
         _add.Click += async (_, _) => await AddFoldersAsync();
@@ -307,9 +321,9 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
             FontWeight = Paths.Equals(root.Path, entry.Path) ? FontWeight.SemiBold : FontWeight.Normal,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var icon = new TextBlock
+        var icon = new PathIcon
         {
-            Text = entry.Directory ? "\uE8B7" : "\uE7C3", FontFamily = Icons, FontSize = 13,
+            Data = entry.Directory ? FolderIcon : FileIcon, Width = 13, Height = 13,
             Foreground = entry.Directory ? TrayvoraTheme.Warning : TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center,
         };
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 6, MinHeight = 24 };

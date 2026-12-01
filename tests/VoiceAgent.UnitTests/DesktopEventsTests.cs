@@ -107,6 +107,13 @@ public sealed class DesktopEventsTests
             Click("Collapse file explorer");
             Click("Expand discussions");
             Click("Expand file explorer");
+            var codexSearch = view.GetLogicalDescendants().OfType<TextBox>()
+                .Single(box => AutomationProperties.GetName(box) == "Search Codex chats");
+            Assert.False(codexSearch.IsEffectivelyVisible);
+            Click("Configure Codex chat");
+            Assert.True(codexSearch.IsEffectivelyVisible);
+            Click("Configure Codex chat");
+            Assert.False(codexSearch.IsEffectivelyVisible);
             Click("Collapse header");
             Click("Expand header");
             var explorer = view.GetLogicalDescendants().OfType<WorkspaceExplorer>().Single();
@@ -756,7 +763,7 @@ public sealed class DesktopEventsTests
             Assert.DoesNotContain("Noted.", sent[1].Text);
 
             // A second session, then switch back through the session list.
-            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "+  New session"))
+            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "+  New discussion"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             editor.Text = "Other topic";
             send.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -1966,7 +1973,7 @@ public sealed class DesktopEventsTests
     private static Control HoverMessage(Control view, Window window, string text)
     {
         Control row = view.GetLogicalDescendants().OfType<SelectableTextBlock>().Single(block => block.Text == text);
-        while (row.GetLogicalParent() is Control parent && parent is not StackPanel { Spacing: 14 }) row = parent;
+        while (row.GetLogicalParent() is Control parent && parent.Name != "DiscussionTimeline") row = parent;
         row.RaiseEvent(new PointerEventArgs(InputElement.PointerEnteredEvent, row, new Pointer(0, PointerType.Mouse, true),
             window, default, 0, new PointerPointProperties(), KeyModifiers.None));
         return row;
