@@ -82,14 +82,17 @@ internal sealed partial class DiscussionWindow
             mode.Classes.Add("workbench-mode");
             mode.FontSize = 12;
             mode.Padding = new Thickness(10, 4);
-            mode.CornerRadius = new CornerRadius(7);
+            mode.CornerRadius = new CornerRadius(8);
             mode.BorderThickness = new Thickness(1);
         }
+        WithWorkbenchIcon(_chatMode, TrayvoraTheme.IconChat, TrayvoraTheme.CodexColor);
+        WithWorkbenchIcon(_commandCodex, "\uE756");
+        WithWorkbenchIcon(_commandClaude, "\uE756");
         SetInputModeSelection();
         return new Border
         {
             HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(3), Background = TrayvoraTheme.Elevated, Margin = new Thickness(12, 0, 12, 0),
+            Padding = new Thickness(3), Background = TrayvoraTheme.PanelFill, Margin = new Thickness(12, 0, 12, 0),
             Child = new StackPanel
             {
                 Orientation = Orientation.Horizontal, Spacing = 3,
@@ -112,7 +115,7 @@ internal sealed partial class DiscussionWindow
         static void Select(ToggleButton toggle, bool selected)
         {
             toggle.IsChecked = selected;
-            toggle.Background = selected ? TrayvoraTheme.AccentSoft : TrayvoraTheme.Elevated;
+            toggle.Background = selected ? TrayvoraTheme.SelectedFill : TrayvoraTheme.Elevated;
             toggle.BorderBrush = selected ? TrayvoraTheme.Accent : TrayvoraTheme.Border;
             toggle.Foreground = selected ? TrayvoraTheme.Text : TrayvoraTheme.Muted;
         }

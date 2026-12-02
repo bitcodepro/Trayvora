@@ -295,6 +295,7 @@ internal sealed partial class DiscussionWindow
                 },
             },
         };
+        TrayvoraTheme.Apply(dialog);
         cancel.Click += (_, _) => dialog.Close(false);
         delete.Click += (_, _) => dialog.Close(true);
         dialog.Opened += (_, _) => cancel.Focus();

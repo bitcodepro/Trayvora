@@ -17,7 +17,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private const int MaxAddedFolders = 12;
     private const int MaxFolderEntries = 400;
     private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-    private static readonly Geometry FolderIcon = Geometry.Parse("M0,3 L5,3 7,5 15,5 15,13 0,13 Z");
+    private static readonly Geometry FolderIcon = Geometry.Parse("F0 M0,3 L5,3 7,5 15,5 15,13 0,13 Z M1,4 L4.6,4 6.6,6 14,6 14,12 1,12 Z");
     private static readonly Geometry FileIcon = Geometry.Parse("M3,1 L10,1 13,4 13,14 3,14 Z M5,7 L11,7 11,8 5,8 Z M5,10 L10,10 10,11 5,11 Z");
     private readonly Action<string, string> _openFile;
     private readonly string _settingsFile;
@@ -32,6 +32,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private readonly TextBlock _notice = new() { FontSize = 12, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(10, 4) };
     private readonly Button _add = SmallButton("+ Add folder", "Add folder");
     private readonly Button _refresh = SmallButton("↻", "Refresh folders and Git status");
+    private readonly Border _emptyContext;
     private readonly DispatcherTimer _watchTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private CancellationTokenSource? _activation;
     private bool _active = true;
@@ -120,9 +121,15 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         outer.Children.Add(header);
         DockPanel.SetDock(_notice, Dock.Bottom);
         outer.Children.Add(_notice);
-        outer.Children.Add(_tree);
-        Content = new Border { Background = TrayvoraTheme.Surface, Child = outer, ClipToBounds = true };
+        _emptyContext = TrayvoraTheme.Card(TrayvoraTheme.Heading("No project context"),
+            TrayvoraTheme.Hint("Add a workspace folder above to browse files and review Git changes."));
+        _emptyContext.VerticalAlignment = VerticalAlignment.Top;
+        _emptyContext.Margin = new Thickness(12, 18, 12, 8);
+        outer.Children.Add(new Grid { Children = { _tree, _emptyContext } });
+        Content = new Border { Child = outer, ClipToBounds = true };
 
+        _add.FontSize = 12;
+        _add.Padding = new Thickness(5, 1);
         _add.IsEnabled = false;
         _add.Click += async (_, _) => await AddFoldersAsync();
         _refresh.Click += (_, _) => RefreshAll();
@@ -207,6 +214,8 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private async Task AddFoldersAsync()
     {
         if (TopLevel.GetTopLevel(this)?.StorageProvider is not { CanPickFolder: true } storage) return;
+        _add.FontSize = 12;
+        _add.Padding = new Thickness(5, 1);
         _add.IsEnabled = false;
         try
         {
@@ -324,7 +333,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         var icon = new PathIcon
         {
             Data = entry.Directory ? FolderIcon : FileIcon, Width = 13, Height = 13,
-            Foreground = entry.Directory ? TrayvoraTheme.Warning : TrayvoraTheme.Muted,
+            Foreground = entry.Directory ? TrayvoraTheme.CodexColor : TrayvoraTheme.Muted,
             VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0),
         };
         var header = new Grid
@@ -404,8 +413,8 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
     private void UpdateNotice()
     {
-        if (_roots.Count == 0) SetNotice("Add a folder to browse project files.");
-        else SetNotice("");
+        _emptyContext.IsVisible = _roots.Count == 0;
+        SetNotice("");
     }
 
     private void SetNotice(string message)

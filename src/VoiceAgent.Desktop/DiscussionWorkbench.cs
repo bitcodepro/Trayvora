@@ -36,6 +36,19 @@ internal sealed partial class DiscussionWindow
     private static IBrush RailSelected => TrayvoraTheme.RoleBrush("rail-selected");
     private static IBrush RailAccent => TrayvoraTheme.RoleBrush("rail-accent");
 
+    private static void WithWorkbenchIcon(ContentControl control, string glyph, IBrush? color = null)
+    {
+        control.ContentTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>((label, _) => new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 7,
+            Children =
+            {
+                new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = 13, Foreground = color ?? TrayvoraTheme.Text, VerticalAlignment = VerticalAlignment.Center },
+                new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center },
+            },
+        });
+    }
+
     private static void RailButton(Button button, bool primary = false)
     {
         button.Classes.Clear();
@@ -82,43 +95,53 @@ internal sealed partial class DiscussionWindow
             Setters = { new Setter(Border.CornerRadiusProperty, new CornerRadius(12)) },
         });
 
-        Selector Graphite(Selector? s) => s.OfType<Grid>().Class("graphite").Descendant();
-        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-sidebar"))
+        Selector Night(Selector? s) => s.OfType<Grid>().Class("night").Descendant();
+        Styles.Add(new Style(s => Night(s).OfType<Border>().Class("discussion-sidebar"))
         {
             Setters =
             {
-                new Setter(WidthProperty, 235.0),
-                new Setter(Border.PaddingProperty, new Thickness(10, 13, 10, 11)),
+                new Setter(WidthProperty, 250.0),
+                new Setter(Border.PaddingProperty, new Thickness(14, 16, 14, 13)),
                 new Setter(Border.BorderThicknessProperty, new Thickness(0, 0, 1, 0)),
             },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<StackPanel>().Class("discussion-sidebar-top"))
+        Styles.Add(new Style(s => Night(s).OfType<StackPanel>().Class("discussion-sidebar-top"))
         {
-            Setters = { new Setter(StackPanel.SpacingProperty, 8.0) },
+            Setters = { new Setter(StackPanel.SpacingProperty, 12.0) },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-header"))
+        Styles.Add(new Style(s => Night(s).OfType<Border>().Class("discussion-header"))
         {
-            Setters = { new Setter(Border.PaddingProperty, new Thickness(14, 5, 14, 6)) },
+            Setters = { new Setter(Border.PaddingProperty, new Thickness(19, 10, 16, 10)) },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-composer"))
+        Styles.Add(new Style(s => Night(s).OfType<Border>().Class("discussion-composer"))
         {
-            Setters = { new Setter(Border.CornerRadiusProperty, new CornerRadius(9)) },
+            Setters = { new Setter(Border.CornerRadiusProperty, new CornerRadius(15)) },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail"))
+        Styles.Add(new Style(s => Night(s).OfType<Button>().Class("workbench-rail"))
         {
-            Setters = { new Setter(Button.PaddingProperty, new Thickness(8, 4)), new Setter(Button.CornerRadiusProperty, new CornerRadius(5)) },
+            Setters = { new Setter(Button.PaddingProperty, new Thickness(9, 5)), new Setter(Button.CornerRadiusProperty, new CornerRadius(8)) },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail-primary"))
+        Styles.Add(new Style(s => Night(s).OfType<Button>().Class("workbench-rail-primary"))
         {
             Setters =
             {
-                new Setter(Button.BackgroundProperty, TrayvoraTheme.AccentSoft), new Setter(Button.ForegroundProperty, RailText),
-                new Setter(Button.BorderBrushProperty, TrayvoraTheme.RoleBrush("accent-pressed")),
-                new Setter(Button.BorderThicknessProperty, new Thickness(1)),
-                new Setter(Button.PaddingProperty, new Thickness(10, 5)), new Setter(Button.CornerRadiusProperty, new CornerRadius(5)),
+                new Setter(Button.BackgroundProperty, TrayvoraTheme.PrimaryFill), new Setter(Button.ForegroundProperty, TrayvoraTheme.OnPrimary),
+                new Setter(Button.BorderBrushProperty, TrayvoraTheme.WorkspaceOutline),
+                new Setter(Button.BorderThicknessProperty, new Thickness(1)), new Setter(Button.MinHeightProperty, 39d),
+                new Setter(Button.PaddingProperty, new Thickness(14, 8)), new Setter(Button.CornerRadiusProperty, new CornerRadius(10)),
             },
         });
-        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail").Class(":pointerover")
+        Styles.Add(new Style(s => Night(s).OfType<Button>().Class("workbench-setup"))
+        {
+            Setters =
+            {
+                new Setter(Button.BackgroundProperty, TrayvoraTheme.PanelFill),
+                new Setter(Button.BorderBrushProperty, TrayvoraTheme.WorkspaceOutline),
+                new Setter(Button.BorderThicknessProperty, new Thickness(1)),
+                new Setter(Button.MinHeightProperty, 37d),
+            },
+        });
+        Styles.Add(new Style(s => Night(s).OfType<Button>().Class("workbench-rail").Class(":pointerover")
             .Not(s => s.Class("selected")).Template().OfType<ContentPresenter>())
         {
             Setters = { new Setter(ContentPresenter.BackgroundProperty, TrayvoraTheme.Hover) },
@@ -169,7 +192,9 @@ internal sealed partial class DiscussionWindow
         {
             Setters =
             {
-                new Setter(ContentPresenter.BackgroundProperty, TrayvoraTheme.Surface),
+                new Setter(ContentPresenter.BackgroundProperty, TrayvoraTheme.SelectedFill),
+                new Setter(ContentPresenter.BorderBrushProperty, TrayvoraTheme.Accent),
+                new Setter(ContentPresenter.BorderThicknessProperty, new Thickness(1)),
                 new Setter(ContentPresenter.ForegroundProperty, TrayvoraTheme.Text),
             },
         });
@@ -180,6 +205,11 @@ internal sealed partial class DiscussionWindow
         RailButton(_workbenchSettings);
         RailButton(_workbenchSetup);
         RailButton(_newRoom, primary: true);
+        _workbenchSetup.Classes.Add("workbench-setup");
+        WithWorkbenchIcon(_workbenchSettings, TrayvoraTheme.IconSettings);
+        WithWorkbenchIcon(_workbenchSetup, TrayvoraTheme.IconSpark);
+        WithWorkbenchIcon(_lightTheme, "\uE706");
+        WithWorkbenchIcon(_darkTheme, "\uE708");
         foreach (var (button, name) in new[]
         {
             (_foldDiscussions, "Collapse discussions"), (_expandDiscussions, "Expand discussions"),
@@ -199,7 +229,8 @@ internal sealed partial class DiscussionWindow
         _explorer = new WorkspaceExplorer(OpenExplorerFile, ExplorerSettingsDirectory);
         _explorer.ChangedFilesUpdated += RefreshChangeNavigation;
 
-        var timeline = new Grid { Children = { _scroll, _jump } };
+        var canvasGlow = new DiscussionBackdrop { IsHitTestVisible = false };
+        var timeline = new Grid { ClipToBounds = true, Children = { canvasGlow, _scroll, _jump } };
         var runActions = TrayvoraTheme.Row(_queuePause, _pause);
         runActions.Margin = new Thickness(12, 0);
         Grid.SetRow(runActions, 1);
@@ -226,11 +257,13 @@ internal sealed partial class DiscussionWindow
         collapsedSidebar.IsVisible = false;
         var explorerTab = TrayvoraTheme.Chip("Explorer");
         var activityTab = TrayvoraTheme.Chip("Activity");
+        WithWorkbenchIcon(explorerTab, "\uE81E", TrayvoraTheme.CodexColor);
+        WithWorkbenchIcon(activityTab, "\uE9D9", TrayvoraTheme.Muted);
         var activity = new StackPanel { Spacing = 8, Margin = new Thickness(10) };
         _workbenchActivity = activity;
         var activityScroll = new ScrollViewer { Content = activity, IsVisible = false };
         var inspectorContent = new Grid { Children = { _explorer, activityScroll } };
-        var explorerHeader = new DockPanel { Children = { _foldExplorer, TrayvoraTheme.Row(explorerTab, activityTab) } };
+        var explorerHeader = new DockPanel { Margin = new Thickness(12, 11, 8, 5), Children = { _foldExplorer, TrayvoraTheme.Row(explorerTab, activityTab) } };
         DockPanel.SetDock(_foldExplorer, Dock.Right);
         var explorerBody = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Children = { explorerHeader, inspectorContent } };
         Grid.SetRow(inspectorContent, 1);
@@ -247,7 +280,7 @@ internal sealed partial class DiscussionWindow
         ShowActivity(false);
         var right = new Border
         {
-            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border,
+            Background = TrayvoraTheme.PanelFill, BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(1, 0, 0, 0), Child = new Grid
             {
                 Children = { explorerBody, new StackPanel { Children = { _expandExplorer } } },
@@ -256,7 +289,7 @@ internal sealed partial class DiscussionWindow
         var shell = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), RowDefinitions = new RowDefinitions("Auto,*,Auto"),
-            Background = TrayvoraTheme.Background,
+            Background = TrayvoraTheme.WindowFill,
         };
         var header = BuildHeader();
         var footer = new Border
@@ -265,7 +298,7 @@ internal sealed partial class DiscussionWindow
             Padding = new Thickness(14, 4), Child = _workspaceFooter,
         };
         AddWorkbenchThemeStyles();
-        void RefreshWorkbenchTheme() => shell.Classes.Set("graphite", !TrayvoraTheme.IsLight);
+        void RefreshWorkbenchTheme() => shell.Classes.Set("night", !TrayvoraTheme.IsLight);
         RefreshWorkbenchTheme();
         ActualThemeVariantChanged += (_, _) => RefreshWorkbenchTheme();
         _workbenchShell = shell;
@@ -367,10 +400,10 @@ internal sealed partial class DiscussionWindow
 
     private static Border WorkbenchMark() => new()
     {
-        Width = 30, Height = 30, Background = RailAccent, CornerRadius = new CornerRadius(8),
+        Width = 32, Height = 32, Background = TrayvoraTheme.PrimaryFill, CornerRadius = new CornerRadius(9),
         Child = new TextBlock
         {
-            Text = "T", Foreground = Rail, FontSize = 19, FontWeight = FontWeight.Bold,
+            Text = "T", Foreground = TrayvoraTheme.OnPrimary, FontSize = 19, FontWeight = FontWeight.Bold,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         },
     };

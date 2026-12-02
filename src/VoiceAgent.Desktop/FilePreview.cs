@@ -159,7 +159,7 @@ internal sealed class FilePreview : Border, IDisposable
     {
         Focusable = true;
         Padding = new Thickness(16);
-        Background = TrayvoraTheme.Surface;
+        Background = TrayvoraTheme.PanelFill;
         var location = literalPath ? (Path: reference, Line: 1, End: 1) : Parse(reference);
         var title = TrayvoraTheme.Heading(Path.GetFileName(location.Path));
         var status = TrayvoraTheme.Hint("");
@@ -204,7 +204,7 @@ internal sealed class FilePreview : Border, IDisposable
         var selectedQuestions = Questions("SelectionQuestions");
         var selectionMenu = new Border
         {
-            Child = selectedQuestions, Background = TrayvoraTheme.Elevated, BorderBrush = TrayvoraTheme.Border,
+            Child = selectedQuestions, Background = TrayvoraTheme.CardFill, BorderBrush = TrayvoraTheme.WorkspaceOutline,
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(9), Padding = new Thickness(5),
             IsVisible = false,
         };

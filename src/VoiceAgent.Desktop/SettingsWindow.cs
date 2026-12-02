@@ -185,7 +185,7 @@ internal sealed class SettingsWindow : Window
 
         var sidebar = new Border
         {
-            Background = TrayvoraTheme.Sidebar, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 1, 0),
+            Background = TrayvoraTheme.SidebarFill, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 1, 0),
             Padding = new Thickness(12, 18),
             Child = new ScrollViewer { Content = new StackPanel { Spacing = 18, Children =
             {
@@ -196,12 +196,12 @@ internal sealed class SettingsWindow : Window
         var header = new Border
         {
             BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(22, 14), Child = _pageTitle,
+            Background = TrayvoraTheme.PanelFill, Padding = new Thickness(22, 14), Child = _pageTitle,
         };
         var detail = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
         Grid.SetRow(pages, 1);
         detail.Children.AddRange([header, pages]);
-        var layout = new Grid { ColumnDefinitions = new ColumnDefinitions("157,*"), Background = TrayvoraTheme.Background };
+        var layout = new Grid { ColumnDefinitions = new ColumnDefinitions("157,*"), Background = TrayvoraTheme.WindowFill };
         Grid.SetColumn(detail, 1);
         layout.Children.AddRange([sidebar, detail]);
         Content = layout;

@@ -130,9 +130,14 @@ public sealed partial class DesktopEventsTests
             window.Show();
             var rail = workbench.GetLogicalDescendants().OfType<Border>().Single(panel => panel.Classes.Contains("discussion-sidebar"));
             TrayvoraTheme.Select(false);
-            PumpUntil(() => rail.Width == 235);
-            Assert.Equal(235, rail.Width);
-            Assert.Equal(Avalonia.Media.Color.Parse("#181B21"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(rail.Background).Color);
+            PumpUntil(() => rail.Width == 250);
+            Assert.Equal(250, rail.Width);
+            var railFill = Assert.IsType<Avalonia.Media.LinearGradientBrush>(rail.Background);
+            Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.GradientStops[0].Color);
+            Assert.NotEqual(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
+            var decoration = workbench.GetLogicalDescendants().OfType<DiscussionBackdrop>().ToArray();
+            Assert.Equal(2, decoration.Length);
+            Assert.All(decoration, layer => Assert.False(layer.IsHitTestVisible));
 
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
@@ -147,10 +152,13 @@ public sealed partial class DesktopEventsTests
             Assert.True(TrayvoraTheme.IsLight);
             Assert.Equal("Georgia", combo.FontFamily.Name);
             Assert.Equal(206, rail.Width);
+            Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", true)), railFill.GradientStops[0].Color);
+            Assert.Equal(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
             Assert.Equal(18, combo.FontSize);
             Assert.Equal(Avalonia.Media.Color.Parse("#FFF4E9"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
             TrayvoraTheme.Select(false);
             Assert.Equal(Avalonia.Media.Color.Parse("#171128"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), railFill.GradientStops[1].Color);
             Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
         }
         finally

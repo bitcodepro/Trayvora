@@ -678,17 +678,21 @@ internal sealed partial class DiscussionWindow(
                 _newRoom,
                 _roomSearch,
                 BuildDiscussionHeading(),
-                _roomsEmpty,
+                new Border
+                {
+                    Background = RailSelected, BorderBrush = TrayvoraTheme.WorkspaceOutline, BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(9), Padding = new Thickness(6, 3), Child = _roomsEmpty,
+                    [!IsVisibleProperty] = _roomsEmpty.GetObservable(IsVisibleProperty).ToBinding(),
+                },
             },
         };
         var footer = new StackPanel
         {
-            Spacing = 4,
+            Spacing = 7,
             Children =
             {
-                _workbenchSettings, new Border { Height = 1, Margin = new Thickness(4, 7), Background = RailSelected },
-                new TextBlock { Text = "CONNECTIONS", FontSize = 10, LetterSpacing = 1.2, Foreground = RailMuted, Margin = new Thickness(7, 2) },
-                _workbenchSetup,
+                new Border { Height = 1, Margin = new Thickness(4, 4), Background = TrayvoraTheme.Border },
+                _workbenchSettings, _workbenchSetup,
             },
         };
         var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 4 };
@@ -698,9 +702,10 @@ internal sealed partial class DiscussionWindow(
         return new Border
         {
             Classes = { "discussion-sidebar" },
-            Background = Rail,
+            Background = TrayvoraTheme.RailFill,
             BorderBrush = TrayvoraTheme.Border,
-            Child = grid,
+            ClipToBounds = true,
+            Child = new Grid { Children = { new DiscussionBackdrop(rail: true) { IsHitTestVisible = false }, grid } },
         };
     }
 
@@ -738,8 +743,13 @@ internal sealed partial class DiscussionWindow(
         _title.FontSize = 19;
         _back.Padding = new Thickness(5, 2);
         _back.MinHeight = 26;
-        Grid.SetColumn(_title, 1);
-        top.Children.AddRange([_back, _title, appearance]);
+        var titleIcon = ComposerIcon(TrayvoraTheme.IconChat);
+        titleIcon.Foreground = TrayvoraTheme.RoleBrush("ambient-cyan");
+        var titleBar = new DockPanel { Children = { titleIcon, _title } };
+        DockPanel.SetDock(titleIcon, Dock.Left);
+        titleIcon.Margin = new Thickness(2, 0, 8, 0);
+        Grid.SetColumn(titleBar, 1);
+        top.Children.AddRange([_back, titleBar, appearance]);
 
         static Control Binding(Control picker, Control load, Control search, Control create) => new WrapPanel
         {
@@ -754,13 +764,14 @@ internal sealed partial class DiscussionWindow(
         };
         _claudeBindingEditor = new StackPanel { Spacing = 6, Children = { Binding(_claudeChat, _loadClaude, _claudeSearch, _newClaude), claudePermissions } };
         _sessionOptionsEditor = openTerminal is null ? TrayvoraTheme.Row(_export, _delete) : TrayvoraTheme.Row(_terminal, _export, _delete);
-        var summary = TrayvoraTheme.Row(_workspaceCaption, _codexBinding, _claudeBinding, _sessionOptions, participants);
+        var summary = TrayvoraTheme.Wrap(_workspaceCaption, _codexBinding, _claudeBinding, _sessionOptions, participants);
+        WithWorkbenchIcon(_sessionOptions, "\uE9E9");
         foreach (var button in new[] { _codexBinding, _claudeBinding, _sessionOptions, _lightTheme, _darkTheme, _collapse })
         {
             button.Classes.Add("chip");
-            button.MinHeight = 24;
-            button.Padding = new Thickness(8, 3);
-            button.CornerRadius = new CornerRadius(6);
+            button.MinHeight = 31;
+            button.Padding = new Thickness(11, 4);
+            button.CornerRadius = new CornerRadius(9);
         }
         _codexBinding.MaxWidth = _claudeBinding.MaxWidth = 222;
         _workspaceCaption.MaxWidth = 172;
@@ -803,7 +814,7 @@ internal sealed partial class DiscussionWindow(
         return new Border
         {
             Classes = { "discussion-header" },
-            Background = TrayvoraTheme.Surface,
+            Background = TrayvoraTheme.PanelFill,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 0, 1),
             Child = new StackPanel { Spacing = 5, Children = { top, _details, _confirm } },
@@ -829,7 +840,13 @@ internal sealed partial class DiscussionWindow(
     private static void UpdateBindingChip(Button button, string agent, string? title)
     {
         var label = string.IsNullOrWhiteSpace(title) ? $"Choose {agent} chat" : $"{agent} · {title}";
-        button.Content = new TextBlock { Text = label + " ⌄", TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11.5 };
+        var logo = ComposerIcon(agent == "Codex" ? TrayvoraTheme.IconSpark : "\uE945");
+        logo.Foreground = agent == "Codex" ? TrayvoraTheme.CodexColor : TrayvoraTheme.ClaudeColor;
+        var caption = new TextBlock { Text = label + " ⌄", TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12 };
+        var layout = new DockPanel { Children = { logo, caption } };
+        DockPanel.SetDock(logo, Dock.Left);
+        logo.Margin = new Thickness(0, 0, 6, 0);
+        button.Content = layout;
         ToolTip.SetTip(button, label);
         Avalonia.Automation.AutomationProperties.SetName(button, $"Configure {agent} chat");
     }
@@ -857,6 +874,12 @@ internal sealed partial class DiscussionWindow(
         var audioTools = new Button { Content = "Audio tools", IsVisible = _showAudioTools is not null };
         TrayvoraTheme.Ghost(audioTools);
         audioTools.Click += (_, _) => _showAudioTools?.Invoke(audioTools);
+        WithWorkbenchIcon(_toCodex, TrayvoraTheme.IconSpark, TrayvoraTheme.CodexColor);
+        WithWorkbenchIcon(_toClaude, "\uE945", TrayvoraTheme.ClaudeColor);
+        WithWorkbenchIcon(_toBoth, TrayvoraTheme.IconGroup);
+        WithWorkbenchIcon(_noRelay, "\uE97A");
+        WithWorkbenchIcon(_discuss, TrayvoraTheme.IconGroup);
+        WithWorkbenchIcon(audioTools, "\uE9D9");
         var routing = Wrap(
             RouteGroup("Send to", _toCodex, _toClaude, _toBoth),
             RouteGroup("Then", _noRelay, _relayCodex, _relayClaude, _discuss, RelayHint()),
@@ -902,8 +925,8 @@ internal sealed partial class DiscussionWindow(
         _editor.Margin = new Thickness(12, 0);
         var routingBar = new Border
         {
-            Background = TrayvoraTheme.Elevated, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 0),
-            CornerRadius = new CornerRadius(0, 0, 11, 11), Padding = new Thickness(12, 6), Child = routing,
+            Background = TrayvoraTheme.PanelFill, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 0),
+            CornerRadius = new CornerRadius(0, 0, 14, 14), Padding = new Thickness(12, 7), Child = routing,
         };
         var messageInput = new StackPanel
         {
@@ -913,19 +936,20 @@ internal sealed partial class DiscussionWindow(
         var commandInput = BuildCommandInput(messageInput);
         var box = new Border
         {
-            Background = TrayvoraTheme.Surface,
-            BorderBrush = TrayvoraTheme.Border,
+            Background = TrayvoraTheme.ComposerFill,
+            BorderBrush = TrayvoraTheme.WorkspaceOutline,
             BorderThickness = new Thickness(1),
+            ClipToBounds = true,
             Classes = { "discussion-composer" },
             Padding = new Thickness(0, 8, 0, 0),
             Child = new StackPanel { Spacing = 6, Children = { BuildInputModes(), messageInput, commandInput } },
         };
         _editor.GotFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Accent;
-        _editor.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Border;
+        _editor.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.WorkspaceOutline;
         _commandInput.GotFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Accent;
-        _commandInput.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.Border;
+        _commandInput.LostFocus += (_, _) => box.BorderBrush = TrayvoraTheme.WorkspaceOutline;
         Attachments.AcceptDrops(this, on => box.BorderBrush = on || _editor.IsFocused || _commandInput.IsFocused
-            ? TrayvoraTheme.Accent : TrayvoraTheme.Border);
+            ? TrayvoraTheme.Accent : TrayvoraTheme.WorkspaceOutline);
         return new Border
         {
             Padding = new Thickness(20, 6, 20, 16),
@@ -1271,7 +1295,8 @@ internal sealed partial class DiscussionWindow(
         if (room is null || room.Messages.Count == 0) ShowEmptyState(room is null);
         else RenderLatest(room);
         ShowRunState();
-        ScrollToEnd(force: true);
+        if (room?.Messages.Count > 0) ScrollToEnd(force: true);
+        else _scroll.Offset = default;
         if (room is not null) _ = RecoverSavedDesktopRepliesAsync(room);
     }
 
@@ -1705,44 +1730,56 @@ internal sealed partial class DiscussionWindow(
 
     private void ShowEmptyState(bool noRooms)
     {
-        Control Tip(string glyph, string title, string text) => new Border
+        Control Tip(string glyph, string title, string text, IBrush fill, IBrush ink, IBrush outline) => new Border
         {
-            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12), Padding = new Thickness(14, 12), Width = 220,
+            Background = fill, BorderBrush = outline, BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(15), Padding = new Thickness(15, 14), MinHeight = 119,
             Child = new StackPanel
             {
                 Spacing = 6,
                 Children =
                 {
-                    new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = 18, Foreground = TrayvoraTheme.Accent },
-                    new TextBlock { Text = title, FontWeight = FontWeight.SemiBold, FontSize = 13 },
+                    new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = 24, Foreground = ink },
+                    new TextBlock { Text = title, FontWeight = FontWeight.SemiBold, FontSize = 14, TextWrapping = TextWrapping.Wrap },
                     new TextBlock { Text = text, FontSize = 12, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap },
                 },
             },
         };
         var avatars = new StackPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = -8, HorizontalAlignment = HorizontalAlignment.Center,
+            Orientation = Orientation.Horizontal, Spacing = 5, HorizontalAlignment = HorizontalAlignment.Center,
             Children =
             {
-                TrayvoraTheme.Avatar("Y", TrayvoraTheme.BossColor, 44),
-                TrayvoraTheme.Avatar("Cx", TrayvoraTheme.CodexColor, 44),
-                TrayvoraTheme.Avatar("Cl", TrayvoraTheme.ClaudeColor, 44),
+                Participant("Y", TrayvoraTheme.TealCardFill, TrayvoraTheme.RoleBrush("ambient-cyan")),
+                Participant("Cx", TrayvoraTheme.SelectedFill, TrayvoraTheme.CodexColor),
+                Participant("Cl", TrayvoraTheme.RoleBrush("claude-tint"), TrayvoraTheme.ClaudeColor),
             },
         };
-        var tips = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center, ItemSpacing = 10, LineSpacing = 10 };
+        static Border Participant(string initials, IBrush fill, IBrush stroke) => new()
+        {
+            Width = 46, Height = 46, CornerRadius = new CornerRadius(15), Background = fill,
+            BorderBrush = stroke, BorderThickness = new Thickness(1),
+            Child = new TextBlock
+            {
+                Text = initials, FontSize = 22, FontWeight = FontWeight.SemiBold, Foreground = TrayvoraTheme.Text,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        var tips = new Avalonia.Controls.Primitives.UniformGrid { Columns = 3, MaxWidth = 796, ColumnSpacing = 12, RowSpacing = 12, Margin = new Thickness(0, 8, 0, 0) };
+        tips.SizeChanged += (_, args) =>
+            tips.Columns = args.NewSize.Width < 335 ? 1 : args.NewSize.Width < 485 ? 2 : 3;
         tips.Children.AddRange([
-            Tip(TrayvoraTheme.IconChat, "One view of everything", "The session shows every message to and from Codex and Claude, saved until you delete it."),
-            Tip(TrayvoraTheme.IconCode, "Separate context", "Each agent works in its own chat and only sees what is sent to it. Hover a message to forward it."),
-            Tip(TrayvoraTheme.IconGroup, "Parallel sessions", "Pick different Codex and Claude chats in another session and talk in both at once."),
+            Tip("\uE81E", "One view of everything", "Every message to and from Codex and Claude is saved in this discussion.", TrayvoraTheme.BlueCardFill, TrayvoraTheme.CodexColor, TrayvoraTheme.WorkspaceOutline),
+            Tip(TrayvoraTheme.IconSpark, "Separate context", "Each agent works in its own chat. Hover a message to forward it.", TrayvoraTheme.VioletCardFill, TrayvoraTheme.RoleBrush("ambient-violet"), TrayvoraTheme.VioletOutline),
+            Tip(TrayvoraTheme.IconGroup, "Parallel sessions", "Pick different Codex and Claude chats in another session and talk in both at once.", TrayvoraTheme.TealCardFill, TrayvoraTheme.RoleBrush("ambient-cyan"), TrayvoraTheme.CyanOutline),
         ]);
         _messages.Children.Add(new StackPanel
         {
-            Spacing = 14, Margin = new Thickness(0, 50, 0, 0), HorizontalAlignment = HorizontalAlignment.Center,
+            Spacing = 13, Margin = new Thickness(0, 45, 0, 24),
             Children =
             {
                 avatars,
-                new TextBlock { Text = noRooms ? "Start your first session" : "Start the conversation", FontSize = 18, FontWeight = FontWeight.SemiBold, HorizontalAlignment = HorizontalAlignment.Center },
+                new TextBlock { Text = noRooms ? "Start your first session" : "Start the conversation", FontSize = 30, FontWeight = FontWeight.SemiBold, Foreground = TrayvoraTheme.WelcomeTitle, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap },
                 new TextBlock { Text = noRooms ? "Type a message below — a new saved session is created automatically." : "Choose the Codex and Claude chats above, then write a message.", Foreground = TrayvoraTheme.Muted, HorizontalAlignment = HorizontalAlignment.Center, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center },
                 tips,
             },
@@ -3115,7 +3152,10 @@ internal sealed partial class DiscussionWindow(
         }
         _stick = true;
         _jump.IsVisible = false;
-        Dispatcher.UIThread.Post(() => _scroll.ScrollToEnd(), DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_room?.Messages.Count > 0 || _live.Count > 0) _scroll.ScrollToEnd();
+        }, DispatcherPriority.Background);
     }
 
     private static string DisplayName(DiscussionMember member) => member == DiscussionMember.Boss ? "You" : member.ToString();
