@@ -141,6 +141,13 @@ internal sealed partial class DiscussionWindow(
     private readonly TextBox _claudeSearch = new() { PlaceholderText = "Search Claude chats", Width = 170 };
     private readonly Button _delete = new() { Content = "Delete" };
     private readonly Border _confirm = new() { IsVisible = false };
+    private readonly Border _agentToolbar = new() { Classes = { "discussion-header" } };
+    private readonly TextBlock _deletePrompt = new()
+    {
+        TextWrapping = TextWrapping.Wrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center,
+        Foreground = TrayvoraTheme.RoleBrush("error-text"),
+    };
+    private Guid? _pendingRoomDeletion;
     private IReadOnlyList<DesktopChat> _desktopItems = [];
     private IReadOnlyList<ClaudeChat> _claudeItems = [];
 
@@ -299,7 +306,7 @@ internal sealed partial class DiscussionWindow(
             else run.QueueResume = new(TaskCreationOptions.RunContinuationsAsynchronously);
             UpdateComposer();
         };
-        _delete.Click += (_, _) => _confirm.IsVisible = true;
+        _delete.Click += (_, _) => { if (_room is { } room) RequestRoomDeletion(room.Id); };
         _toCodex.Click += (_, _) => SetTarget(DiscussionTarget.Codex);
         _toClaude.Click += (_, _) => SetTarget(DiscussionTarget.Claude);
         _toBoth.Click += (_, _) => SetTarget(DiscussionTarget.Both);
@@ -657,19 +664,16 @@ internal sealed partial class DiscussionWindow(
 
     private Control BuildSidebar()
     {
-        var brand = new TextBlock { Text = "Trayvora", FontSize = 23, Foreground = RailText, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var brandRow = new DockPanel { Children = { _foldDiscussions, new StackPanel
-        {
-            Orientation = Orientation.Horizontal, Spacing = 8, Children = { WorkbenchMark(), brand },
-        } } };
+        var actions = new DockPanel { Children = { _foldDiscussions, _newRoom } };
         DockPanel.SetDock(_foldDiscussions, Dock.Right);
+        _foldDiscussions.Margin = new Thickness(5, 0, 0, 0);
+        _foldDiscussions.VerticalAlignment = VerticalAlignment.Center;
         var top = new StackPanel
         {
             Classes = { "discussion-sidebar-top" },
             Children =
             {
-                brandRow,
-                _newRoom,
+                actions,
                 BuildSessionSearch(),
                 BuildDiscussionHeading(),
                 new Border
@@ -769,36 +773,29 @@ internal sealed partial class DiscussionWindow(
         TrayvoraTheme.DangerButton(yes);
         TrayvoraTheme.StyleControls(no);
         yes.Click += (_, _) => DeleteRoom();
-        no.Click += (_, _) => _confirm.IsVisible = false;
+        no.Click += (_, _) => DismissRoomDeletion();
         var confirmGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
-        var confirmText = new TextBlock
-        {
-            Text = "Delete this session and its saved messages? The Codex and Claude chats themselves are kept.",
-            TextWrapping = TextWrapping.Wrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = TrayvoraTheme.RoleBrush("error-text"),
-        };
         var confirmButtons = TrayvoraTheme.Row(no, yes);
         Grid.SetColumn(confirmButtons, 1);
-        confirmGrid.Children.AddRange([confirmText, confirmButtons]);
+        confirmGrid.Children.AddRange([_deletePrompt, confirmButtons]);
         _confirm.Background = TrayvoraTheme.RoleBrush("error-bg");
         _confirm.BorderBrush = TrayvoraTheme.RoleBrush("error-border");
         _confirm.BorderThickness = new Thickness(1);
         _confirm.CornerRadius = new CornerRadius(10);
         _confirm.Padding = new Thickness(12, 8);
+        _confirm.Margin = new Thickness(14, 4);
         _confirm.Child = confirmGrid;
 
-        return new Border
-        {
-            Classes = { "discussion-header" },
-            Background = TrayvoraTheme.Sidebar,
-            BorderBrush = TrayvoraTheme.Border,
-            BorderThickness = new Thickness(0, 0, 0, 1),
-            Child = new StackPanel { Spacing = 5, Children = { BuildAgentToolbar(_details), _confirm } },
-        };
+        _agentToolbar.Background = TrayvoraTheme.Sidebar;
+        _agentToolbar.BorderBrush = TrayvoraTheme.Border;
+        _agentToolbar.BorderThickness = new Thickness(0, 0, 0, 1);
+        _agentToolbar.Child = _details;
+        return new StackPanel { Children = { _agentToolbar, _confirm } };
     }
 
     private void UpdateHeader()
     {
-        _details.IsVisible = !_headerCollapsed;
+        _agentToolbar.IsVisible = !_headerCollapsed;
         var tip = _headerCollapsed ? "Expand header" : "Collapse header";
         _collapse.Content = ComposerIcon(_headerCollapsed ? "\uE70D" : "\uE70E");
         _openSessionTab.IsVisible = _room is not null;
@@ -1117,11 +1114,11 @@ internal sealed partial class DiscussionWindow(
         var visibleKeys = ordered.Select(entry => entry.Key).ToHashSet();
         _selectedDiscussionRows?.IntersectWith(visibleKeys);
         var rows = _roomRows.Children;
-        foreach (var row in rows.OfType<Button>().Where(row => row.Tag is DiscussionRowKey key && !visibleKeys.Contains(key)).ToArray())
+        foreach (var row in rows.OfType<DiscussionSidebarRow>().Where(row => !visibleKeys.Contains(row.Key)).ToArray())
             rows.Remove(row);
 
         // Retain the rows during updates so menus, keyboard focus and drag targets keep working.
-        var existing = rows.OfType<Button>().ToDictionary(row => (DiscussionRowKey)row.Tag!);
+        var existing = rows.OfType<DiscussionSidebarRow>().ToDictionary(row => row.Key);
         var folderCounts = _items.ToLookup(room => _folderLayout.FolderOf(room.Id));
         for (var i = 0; i < ordered.Length; i++)
         {
@@ -1137,8 +1134,8 @@ internal sealed partial class DiscussionWindow(
             }
 
             row.Margin = new Thickness(Math.Min(depth, 6) * 12, 0, 0, 0);
-            if (room is not null) UpdateRoomRow(row, room);
-            else UpdateFolderRow(row, key.Id, query.Length > 0, folderCounts[key.Id].Count());
+            if (room is not null) UpdateRoomRow(row.Primary, room);
+            else UpdateFolderRow(row.Primary, key.Id, query.Length > 0, folderCounts[key.Id].Count());
         }
         _roomsEmpty.IsVisible = _items.Count == 0 && _folderLayout.Folders.Count == 0;
     }
@@ -1154,12 +1151,15 @@ internal sealed partial class DiscussionWindow(
         Avalonia.Automation.AutomationProperties.SetName(row, room.Title);
     }
 
+    private IEnumerable<Button> DiscussionRowButtons() =>
+        _roomRows.Children.OfType<DiscussionSidebarRow>().Select(row => row.Primary);
+
     private Button? FindDiscussionRow(DiscussionRowKey key) =>
-        _roomRows.Children.OfType<Button>().FirstOrDefault(row => Equals(row.Tag, key));
+        _roomRows.Children.OfType<DiscussionSidebarRow>().FirstOrDefault(row => row.Key == key)?.Primary;
 
     private Button? FindRoomRow(Guid id) => FindDiscussionRow(new(id, IsFolder: false));
 
-    private Button CreateRoomRow(Guid id)
+    private DiscussionSidebarRow CreateRoomRow(Guid id)
     {
         var key = new DiscussionRowKey(id, IsFolder: false);
         var row = new Button { Tag = key, Content = RoomItem(), HorizontalContentAlignment = HorizontalAlignment.Stretch };
@@ -1174,6 +1174,9 @@ internal sealed partial class DiscussionWindow(
         rename.Click += (_, _) => StartRename(id, row);
         var menu = new MenuFlyout { Items = { rename } };
         AddMoveMenu(menu, key);
+        var delete = new MenuItem { Header = "Delete discussion", Foreground = TrayvoraTheme.Danger };
+        delete.Click += (_, _) => RequestRoomDeletion(id);
+        menu.Items.Add(delete);
         row.ContextFlyout = menu;
         ConfigureDiscussionRowInput(row, key);
         row.KeyDown += (_, args) =>
@@ -1182,7 +1185,9 @@ internal sealed partial class DiscussionWindow(
             args.Handled = true;
             StartRename(id, row);
         };
-        return row;
+        var container = new DiscussionSidebarRow(row, "Delete discussion");
+        container.Delete.Click += (_, _) => RequestRoomDeletion(id);
+        return container;
     }
 
     private void NewRoom(Guid folder = default)
@@ -1269,7 +1274,7 @@ internal sealed partial class DiscussionWindow(
             SetTarget(draft?.To ?? DiscussionTarget.Codex);
         }
         finally { _restoringDraft = false; }
-        _confirm.IsVisible = false;
+        DismissRoomDeletion();
         _status.Text = "";
         _live.Clear();
         _messages.Children.Clear();
@@ -1408,21 +1413,22 @@ internal sealed partial class DiscussionWindow(
     /// <summary>Turns a session row into a text box: Enter or leaving it saves the name, Escape keeps the old one.</summary>
     private async void StartRename(Guid id, Button row)
     {
-        if (_folderEdit is not null || _roomRenameEditor is not null || _items.Find(item => item.Id == id) is not { } room) return;
+        if (row.Parent is not DiscussionSidebarRow container || _folderEdit is not null || _roomRenameEditor is not null ||
+            _items.Find(item => item.Id == id) is not { } room) return;
         if (room.IndexedPreview is not null)
         {
             try
             {
                 var full = await Task.Run(() => store.ReadRoom(room.Id));
                 var i = _items.IndexOf(room);
-                if (i < 0 || _folderEdit is not null || _roomRenameEditor is not null || !_roomRows.Children.Contains(row)) return;
+                if (i < 0 || _folderEdit is not null || _roomRenameEditor is not null || !_roomRows.Children.Contains(container)) return;
                 _items[i] = room = full;
             }
             catch (Exception error) { _status.Text = error.Message; return; }
         }
-        var index = _roomRows.Children.IndexOf(row);
+        var index = _roomRows.Children.IndexOf(container);
         if (index < 0) return;
-        var box = new TextBox { Text = room.Title, MaxLength = 120, MinWidth = 120, Margin = row.Margin };
+        var box = new TextBox { Text = room.Title, MaxLength = 120, MinWidth = 120, Margin = container.Margin };
         TrayvoraTheme.StyleControls(box);
         Avalonia.Automation.AutomationProperties.SetName(box, "Session name");
         var done = false;
@@ -1439,9 +1445,9 @@ internal sealed partial class DiscussionWindow(
                 if (ReferenceEquals(room, _room)) _title.Text = title;
             }
             var editorIndex = _roomRows.Children.IndexOf(box);
-            if (editorIndex >= 0) _roomRows.Children[editorIndex] = row;
+            if (editorIndex >= 0) _roomRows.Children[editorIndex] = container;
             RefreshListNow();
-            if (restoreFocus && _roomRows.Children.Contains(row)) row.Focus();
+            if (restoreFocus && _roomRows.Children.Contains(container)) row.Focus();
         }
         box.KeyDown += (_, args) =>
         {
@@ -1466,14 +1472,49 @@ internal sealed partial class DiscussionWindow(
         RefreshList();
     }
 
+    private bool CanDeleteRoom(DiscussionRoom room) =>
+        !room.IsDeleted && !_deletingDiscussionFolder && _folderEdit is null && _roomRenameEditor is null &&
+        !_runs.ContainsKey(room.Id) && _commandRoomId != room.Id && _dictationRoomId != room.Id &&
+        (!ReferenceEquals(room, _room) || !Attachments.Copying);
+
+    private void RequestRoomDeletion(Guid id)
+    {
+        if (_items.Find(item => item.Id == id) is not { } room) return;
+        if (!CanDeleteRoom(room))
+        {
+            _status.Text = "Finish or stop activity in this discussion before deleting it.";
+            return;
+        }
+
+        var folderId = _folderLayout.FolderOf(id);
+        var title = folderId == Guid.Empty ? room.Title : _folderLayout.FolderPath(folderId) + " / " + room.Title;
+        _pendingRoomDeletion = id;
+        _deletePrompt.Text = string.Format(UiLanguage.T("Delete “{0}” and its saved messages? The Codex and Claude chats themselves are kept."), title);
+        _confirm.IsVisible = true;
+    }
+
+    private void DismissRoomDeletion()
+    {
+        _pendingRoomDeletion = null;
+        _confirm.IsVisible = false;
+    }
+
     private void DeleteRoom()
     {
-        if (_room is not { IsDeleted: false } room || CurrentRun is not null) return;
+        var id = _pendingRoomDeletion;
+        DismissRoomDeletion();
+        if (_items.Find(item => item.Id == id) is not { } room) return;
+        if (!CanDeleteRoom(room))
+        {
+            _status.Text = "Finish or stop activity in this discussion before deleting it.";
+            return;
+        }
+
         room.IsDeleted = true;
         _items.Remove(room);
         _ = Enqueue(() => store.Delete(room.Id), "Could not delete this session.");
         RefreshList();
-        _ = OpenSavedAsync(_items.FirstOrDefault());
+        if (ReferenceEquals(_room, room)) _ = OpenSavedAsync(_items.FirstOrDefault());
     }
 
     // ── Bindings ─────────────────────────────────────────────────────────

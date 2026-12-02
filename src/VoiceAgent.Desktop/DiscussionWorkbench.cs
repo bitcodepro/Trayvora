@@ -12,13 +12,12 @@ namespace VoiceAgent.Desktop;
 
 internal sealed partial class DiscussionWindow
 {
-    private readonly Button _foldDiscussions = new() { Content = "‹" };
+    private readonly Button _foldDiscussions = new();
     private readonly Button _expandDiscussions = new()
     {
-        Content = "›", Width = 36, FontSize = 22,
-        HorizontalAlignment = HorizontalAlignment.Center, Padding = new Thickness(0),
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
     };
-    private readonly Button _foldExplorer = new() { Content = "›" };
+    private readonly Button _foldExplorer = new();
     private readonly Button _workbenchSettings = new() { Content = "Settings" };
     private readonly Button _codexBinding = new() { Content = "Codex" };
     private readonly Button _claudeBinding = new() { Content = "Claude" };
@@ -195,12 +194,16 @@ internal sealed partial class DiscussionWindow
         RailButton(_workbenchSettings);
         RailButton(_newRoom, primary: true);
         WithWorkbenchIcon(_workbenchSettings, TrayvoraTheme.IconSettings);
-        foreach (var (button, name) in new[]
+        foreach (var (button, name, pointsLeft) in new[]
         {
-            (_foldDiscussions, "Collapse discussions"), (_expandDiscussions, "Expand discussions"),
-            (_foldExplorer, "Collapse file explorer"),
+            (_foldDiscussions, "Collapse discussions", true), (_expandDiscussions, "Expand discussions", false),
+            (_foldExplorer, "Collapse file explorer", false),
         })
         {
+            button.Content = PanelChevron(pointsLeft);
+            button.Width = 34;
+            button.MinHeight = 30;
+            button.Padding = new Thickness(0);
             Avalonia.Automation.AutomationProperties.SetName(button, name);
             ToolTip.SetTip(button, name);
         }
@@ -231,7 +234,7 @@ internal sealed partial class DiscussionWindow
         var collapsedSidebar = new Border
         {
             Background = TrayvoraTheme.RailFill, Width = 46, Padding = new Thickness(5, 12),
-            Child = new StackPanel { Spacing = 8, Children = { WorkbenchMark(), _expandDiscussions } },
+            Child = _expandDiscussions,
         };
         var left = new Grid { Children = { sidebar, collapsedSidebar } };
         collapsedSidebar.IsVisible = false;
@@ -317,9 +320,7 @@ internal sealed partial class DiscussionWindow
             _explorerVisible = visible;
             right.IsVisible = visible;
             right.Width = ContextWidth();
-            var label = visible ? "Toggle context panel" : "Expand file explorer";
-            Avalonia.Automation.AutomationProperties.SetName(_toggleContext, label);
-            ToolTip.SetTip(_toggleContext, label);
+            _expandContext.IsVisible = !visible;
             SyncExplorerActivity();
         }
         double ContextWidth() => Math.Clamp(Bounds.Width * .20, 225, 300);
@@ -329,7 +330,7 @@ internal sealed partial class DiscussionWindow
         _showDiscussionsRail = () => ToggleDiscussions(true);
         _foldDiscussions.Click += (_, _) => ToggleDiscussions(false);
         _expandDiscussions.Click += (_, _) => ToggleDiscussions(true);
-        _foldExplorer.Click += (_, _) => { ToggleExplorer(false); _toggleContext.Focus(); };
+        _foldExplorer.Click += (_, _) => { ToggleExplorer(false); _expandContext.Focus(); };
         ToggleExplorer(true);
         PropertyChanged += (_, args) =>
         {
@@ -404,16 +405,6 @@ internal sealed partial class DiscussionWindow
         _contextBar.IsVisible = latest is not null || _room?.ParentRoom.HasValue == true;
         _timelineDate.Text = latest?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
     }
-
-    private static Border WorkbenchMark() => new()
-    {
-        Width = 32, Height = 32, Background = TrayvoraTheme.PrimaryFill, CornerRadius = new CornerRadius(9),
-        Child = new TextBlock
-        {
-            Text = "T", Foreground = TrayvoraTheme.OnPrimary, FontSize = 19, FontWeight = FontWeight.Bold,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-        },
-    };
 
     private void UpdateWorkbenchActivity()
     {

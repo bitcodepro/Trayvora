@@ -220,9 +220,12 @@ public sealed partial class DesktopEventsTests
             WaitForButton(view, "Codex ready");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "Ready to work with multiple agents");
             Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
+            var sidebar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-sidebar"));
+            Assert.DoesNotContain(sidebar.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text is "Trayvora" or "T");
             var heading = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => AutomationProperties.GetName(box) == "Discussion title");
             Assert.Equal(room.Title, heading.Text);
-            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Context"));
+            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Context") && button.IsEffectivelyVisible);
             var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
             var workspaceExplorer = Assert.Single(view.GetLogicalDescendants().OfType<WorkspaceExplorer>());
             activity.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -253,13 +256,29 @@ public sealed partial class DesktopEventsTests
 
             TogglePanel("Collapse discussions");
             TogglePanel("Collapse file explorer");
+            var toolbar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-header"));
+            var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline")
+                .GetLogicalAncestors().OfType<Grid>().First();
+            Pump(Task.Delay(50));
+            var chatHeight = timeline.Bounds.Height;
+            var toolbarHeight = toolbar.Bounds.Height;
+            Assert.True(toolbarHeight > 0);
+
             TogglePanel("Collapse header");
+            PumpUntil(() => timeline.Bounds.Height > chatHeight);
+            Assert.False(toolbar.IsEffectivelyVisible);
+            Assert.InRange(timeline.Bounds.Height - chatHeight, toolbarHeight - 1, toolbarHeight + 1);
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<Button>(), button => AutomationProperties.GetName(button) == "Open terminal");
             VisiblePanelControl("Expand discussions");
-            VisiblePanelControl("Expand file explorer");
+            var reopenContext = VisiblePanelControl("Expand file explorer");
+            var restoreIcon = Assert.Single(Assert.IsType<StackPanel>(reopenContext.Content).Children.OfType<PathIcon>());
+            Assert.Equal(17, restoreIcon.Height);
+            Assert.Equal(17, Assert.IsType<PathIcon>(VisiblePanelControl("Expand discussions").Content).Height);
             VisiblePanelControl("Expand header");
 
             TogglePanel("Expand discussions");
             TogglePanel("Expand file explorer");
+            Assert.False(reopenContext.IsEffectivelyVisible);
             TogglePanel("Expand header");
             VisiblePanelControl("Collapse discussions");
             VisiblePanelControl("Collapse file explorer");

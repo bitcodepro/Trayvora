@@ -10,7 +10,7 @@ namespace VoiceAgent.Desktop;
 internal sealed partial class DiscussionWindow
 {
     private readonly Border _openSessionTab = new();
-    private readonly Button _toggleContext = new();
+    private readonly Button _expandContext = new() { IsVisible = false };
     private Action? _toggleContextPanel;
     private Action? _showContextPanel;
     private Action? _toggleSessionsPanel;
@@ -19,6 +19,14 @@ internal sealed partial class DiscussionWindow
     {
         Data = TrayvoraTheme.ChevronDown, Width = 9, Height = 6,
         Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+    };
+
+    private static PathIcon PanelChevron(bool pointsLeft) => new()
+    {
+        Data = Geometry.Parse(pointsLeft ? "M 10,1 L 3,8 L 10,15 L 8,15 L 1,8 L 8,1 Z" : "M 1,1 L 3,1 L 10,8 L 3,15 L 1,15 L 8,8 Z"),
+        Width = 13, Height = 17, Foreground = TrayvoraTheme.Text,
+        VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+        IsHitTestVisible = false,
     };
 
     private static Button ChromeButton(string glyph, string label, Action action)
@@ -155,30 +163,31 @@ internal sealed partial class DiscussionWindow
         _openSessionTab.Child = name;
         var add = ChromeButton("\uE710", "New discussion tab", () => NewRoom(_selectedFolder));
         var tabs = TrayvoraTheme.Row(_openSessionTab, add);
+        var actions = BuildTabActions();
+        DockPanel.SetDock(actions, Dock.Right);
+        var strip = new DockPanel { Children = { actions, tabs } };
         return new Border
         {
             MinHeight = 35, Background = TrayvoraTheme.Background, BorderBrush = TrayvoraTheme.Border,
-            BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(8, 4, 8, 0), Child = tabs,
+            BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(8, 4, 8, 0), Child = strip,
         };
     }
 
     private void OpenSelectedAgentTerminal() =>
         OpenCommandConsole(_commandAgent ?? (_target == DiscussionTarget.Claude ? DiscussionMember.Claude : DiscussionMember.Codex));
 
-    private Control BuildAgentToolbar(Control details)
+    private Control BuildTabActions()
     {
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Top };
-        if (openTerminal is not null)
-            actions.Children.Add(ChromeButton("\uE756", "Open terminal", OpenSelectedAgentTerminal));
-        _toggleContext.Content = ComposerIcon("\uE8A9");
-        _toggleContext.Width = 29;
-        _toggleContext.MinHeight = 26;
-        _toggleContext.Padding = new Thickness(0);
-        TrayvoraTheme.Ghost(_toggleContext);
-        _toggleContext.Click += (_, _) => _toggleContextPanel?.Invoke();
-        actions.Children.AddRange([_toggleContext, _collapse]);
-        DockPanel.SetDock(actions, Dock.Right);
-        return new DockPanel { Children = { actions, details } };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        _expandContext.Content = TrayvoraTheme.Row(PanelChevron(pointsLeft: true), new TextBlock { Text = "Context", VerticalAlignment = VerticalAlignment.Center });
+        _expandContext.MinHeight = 30;
+        _expandContext.Padding = new Thickness(8, 2);
+        TrayvoraTheme.Ghost(_expandContext);
+        AutomationProperties.SetName(_expandContext, "Expand file explorer");
+        ToolTip.SetTip(_expandContext, "Show the Context panel");
+        _expandContext.Click += (_, _) => _showContextPanel?.Invoke();
+        actions.Children.AddRange([_collapse, _expandContext]);
+        return actions;
     }
 
 }
