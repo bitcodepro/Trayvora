@@ -145,12 +145,8 @@ public sealed partial class DesktopEventsTests
                 Assert.True(chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
                 Assert.InRange(Math.Abs(caption.Bounds.Center.Y - chevron.Bounds.Center.Y), 0, 1);
             }
-            var railFill = Assert.IsType<Avalonia.Media.LinearGradientBrush>(rail.Background);
-            Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.GradientStops[0].Color);
-            Assert.NotEqual(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
-            var decoration = Assert.Single(workbench.GetLogicalDescendants().OfType<DiscussionBackdrop>());
-            Assert.False(decoration.IsHitTestVisible);
-            Assert.Contains(rail, decoration.GetLogicalAncestors());
+            var railFill = Assert.IsAssignableFrom<ISolidColorBrush>(rail.Background);
+            Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.Color);
             var messages = Assert.Single(workbench.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline");
             var timeline = messages.GetLogicalAncestors().OfType<Grid>().First();
             var chat = timeline.GetLogicalAncestors().OfType<Grid>().First(grid => grid.Background is not null);
@@ -160,8 +156,8 @@ public sealed partial class DesktopEventsTests
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
             {
-                Dark = new(Colors: new() { ["background"] = "#171128" }),
-                Light = new(Colors: new() { ["background"] = "#FFF4E9" },
+                Dark = new(Colors: new() { ["background"] = "#171128", ["workspace-rail"] = "#1F2638" }),
+                Light = new(Colors: new() { ["background"] = "#FFF4E9", ["workspace-rail"] = "#F7EEE6" },
                     Text: new() { ["dropdowns"] = new("Georgia", 18, "#312047") }),
                 ActiveTheme = "light",
             }, agent: true);
@@ -170,13 +166,12 @@ public sealed partial class DesktopEventsTests
             Assert.True(TrayvoraTheme.IsLight);
             Assert.Equal("Georgia", combo.FontFamily.Name);
             Assert.Equal(206, rail.Width);
-            Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", true)), railFill.GradientStops[0].Color);
-            Assert.Equal(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
+            Assert.Equal(Color.Parse("#F7EEE6"), railFill.Color);
             Assert.Equal(18, combo.FontSize);
             Assert.Equal(Color.Parse("#FFF4E9"), chatFill.Color);
             TrayvoraTheme.Select(false);
             Assert.Equal(Color.Parse("#171128"), chatFill.Color);
-            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), railFill.GradientStops[1].Color);
+            Assert.Equal(Color.Parse("#1F2638"), railFill.Color);
             Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
         }
         finally

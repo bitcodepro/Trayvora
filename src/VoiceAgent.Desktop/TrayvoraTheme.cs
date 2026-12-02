@@ -89,7 +89,7 @@ internal static class TrayvoraTheme
     internal static readonly IBrush SidebarFill = SurfaceGradient("surface", "sidebar", "sidebar");
     internal static readonly IBrush CardFill = SurfaceGradient("elevated", "surface", "surface");
     internal static readonly IBrush ComposerFill = SurfaceGradient("elevated", "sidebar", "surface");
-    internal static readonly IBrush RailFill = SurfaceGradient("workspace-rail", "background", "workspace-rail");
+    internal static readonly IBrush RailFill = RoleBrush("workspace-rail");
     internal static readonly IBrush PrimaryFill = SurfaceGradient("accent-hover", "accent-strong", "accent");
     internal static readonly IBrush SelectedFill = SurfaceGradient("accent-pressed", "selection", "selection");
     internal static readonly IBrush WorkspaceOutline = SurfaceGradient("workspace-outline", "accent-pressed", "border");
