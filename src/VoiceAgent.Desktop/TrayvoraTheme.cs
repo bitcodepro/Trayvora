@@ -12,7 +12,48 @@ namespace VoiceAgent.Desktop;
 
 internal static class TrayvoraTheme
 {
-    private static IBrush Color(string value) => Brush.Parse(value);
+    private static readonly Dictionary<string, SolidColorBrush> BrushesByToken = new(StringComparer.Ordinal);
+    private static string? _themeFile;
+
+    internal static IBrush RoleBrush(string role) => Color(AppearanceProfile.ColorRoles[role]);
+    public static bool IsLight { get; private set; }
+
+    private static IBrush Color(string token)
+    {
+        if (!AppearanceProfile.Palette.TryGetValue(token, out var colors)) return Brush.Parse(token);
+        if (!BrushesByToken.TryGetValue(token, out var brush))
+            BrushesByToken[token] = brush = new SolidColorBrush(ResolveColor(token, colors));
+        return brush;
+    }
+
+    public static void Load(string settingsDirectory)
+    {
+        _themeFile = Path.Combine(settingsDirectory, "color-scheme.json");
+        try { ApplyScheme(SettingsFile.Read<string>(_themeFile) == "light"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { ApplyScheme(false); }
+    }
+
+    public static void Select(bool light) => Appearance.SelectTheme(light);
+
+    internal static void ApplyAppearance(bool light) => ApplyScheme(light);
+
+    private static Color ResolveColor(string token, (string Dark, string Light) defaults)
+    {
+        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Colors?.GetValueOrDefault(role) : null;
+        return Appearance.ParseColor(custom) ?? Avalonia.Media.Color.Parse(IsLight ? defaults.Light : defaults.Dark);
+    }
+
+    private static void ApplyScheme(bool light)
+    {
+        IsLight = light;
+        foreach (var (token, brush) in BrushesByToken)
+        {
+            brush.Color = ResolveColor(token, AppearanceProfile.Palette[token]);
+        }
+        if (Avalonia.Application.Current is { } app)
+            app.RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
+    }
 
     public static readonly IBrush Background = Color("#0E1016");
     public static readonly IBrush Sidebar = Color("#12141C");
@@ -31,6 +72,9 @@ internal static class TrayvoraTheme
 
     public static readonly IBrush CodexColor = Color("#6EA8FF");
     public static readonly IBrush ClaudeColor = Color("#F19A6B");
+    public static readonly IBrush ClaudeTint = Color("#F6DECE");
+    public static readonly IBrush DiffAddition = Color("#E7F4EB");
+    public static readonly IBrush DiffRemoval = Color("#F9E6E0");
     public static readonly IBrush BossColor = Color("#4FD1A1");
 
     private static Selector Presenter(Func<Selector?, Selector> button) =>
@@ -137,6 +181,28 @@ internal static class TrayvoraTheme
                 new Setter(Button.HeightProperty, 44d),
                 new Setter(Button.PaddingProperty, new Thickness(0)),
                 new Setter(Button.FontSizeProperty, 17d),
+            },
+        });
+
+        styles.Add(new Style(s => s.OfType<ToggleButton>().Class("voice-mode"))
+        {
+            Setters =
+            {
+                new Setter(ToggleButton.BackgroundProperty, Brushes.Transparent),
+                new Setter(ToggleButton.ForegroundProperty, Muted),
+                new Setter(ToggleButton.BorderBrushProperty, Border),
+                new Setter(ToggleButton.BorderThicknessProperty, new Thickness(1)),
+                new Setter(ToggleButton.CornerRadiusProperty, new CornerRadius(12)),
+                new Setter(ToggleButton.MinHeightProperty, 26d),
+            },
+        });
+        styles.Add(new Style(s => s.OfType<ToggleButton>().Class("voice-mode").Class(":checked"))
+        {
+            Setters =
+            {
+                new Setter(ToggleButton.BackgroundProperty, AccentSoft),
+                new Setter(ToggleButton.ForegroundProperty, Accent),
+                new Setter(ToggleButton.BorderBrushProperty, Accent),
             },
         });
 
@@ -407,7 +473,6 @@ internal static class TrayvoraTheme
 
     public static void Apply(Window window)
     {
-        window.RequestedThemeVariant = ThemeVariant.Dark;
         window.Background = Background;
         window.Foreground = Text;
         window.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Inter");
@@ -454,7 +519,7 @@ internal static class TrayvoraTheme
     }
 
     public static TextBlock Heading(string text) =>
-        new() { Text = text, FontWeight = FontWeight.SemiBold, FontSize = 15 };
+        new() { Text = text, FontWeight = FontWeight.SemiBold, Classes = { "heading" } };
 
     public static TextBlock Caption(string text) => new()
     {
@@ -507,7 +572,7 @@ internal static class TrayvoraTheme
         Child = new TextBlock
         {
             Text = initials, FontSize = size * .38, FontWeight = FontWeight.Bold,
-            Foreground = Color("#0E1016"),
+            Foreground = Color("#0E1130"),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         },
     };
@@ -519,6 +584,17 @@ internal static class TrayvoraTheme
     };
 
     public static Border Divider() => new() { Height = 1, Background = Border, Margin = new Thickness(0, 4) };
+
+    private static readonly Lazy<Geometry> RightChevron = new(() => Geometry.Parse("M 3,1 L 3.75,1 L 8.75,6 L 3.75,11 L 3,11 L 8,6 Z"));
+    private static readonly Lazy<Geometry> DownChevron = new(() => Geometry.Parse("M 1,3 L 1,3.75 L 6,8.75 L 11,3.75 L 11,3 L 6,8 Z"));
+
+    public static void SetTreeChevron(PathIcon icon, bool expanded)
+    {
+        var key = expanded ? "TreeViewItemExpandedChevronPathData" : "TreeViewItemCollapsedChevronPathData";
+        icon.Data = icon.TryFindResource(key, out var geometry) && geometry is Geometry standard
+            ? standard
+            : (expanded ? DownChevron : RightChevron).Value;
+    }
 
     /// <summary>Sidebar navigation button with an icon glyph and label.</summary>
     public static Button NavItem(string glyph, string label, string? hint = null)

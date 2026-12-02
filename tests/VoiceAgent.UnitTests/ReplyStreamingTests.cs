@@ -105,6 +105,22 @@ public sealed class ReplyStreamingTests
     }
 
     [Fact]
+    public void ClaudeKeepsRepeatedTextWhenItArrivesAfterAResult()
+    {
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        parser.Accept(Line(Delta("Same text.")));
+        parser.Accept(Line(new { type = "result", result = "Same text." }));
+        parser.PreserveInterruptedReply();
+        Assert.Equal("Same text.", stream.Text);
+
+        parser.Accept(Line(Delta("Same text.")));
+        Assert.Equal("Same text.", stream.Text);
+        parser.PreserveInterruptedReply();
+        Assert.Equal("Same text.\n\nSame text.", stream.Text);
+    }
+
+    [Fact]
     public void ToolUseIsShownAndANewMessageReplacesTheNarration()
     {
         var stream = new ReplyStream();
@@ -143,6 +159,8 @@ public sealed class ReplyStreamingTests
         parser.Accept("""{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"file contents"}]}}""");
         Assert.Contains("Bash · failed", stream.WorkLog);
         Assert.Contains("Read · Example.cs · completed", stream.WorkLog);
+        Assert.Equal("E:/working/Example.cs", stream.CurrentStep?.FileReference);
+        Assert.DoesNotContain("E:/working", stream.WorkLog);
         Assert.DoesNotContain("secret", stream.WorkLog);
         Assert.DoesNotContain("thinking", stream.WorkLog);
         Assert.Equal("", stream.Text);

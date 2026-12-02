@@ -19,10 +19,13 @@ internal sealed class ComposerAttachments
     public const long MaxFileBytes = 200L * 1024 * 1024;
     private readonly List<string> _files = [];
     private readonly Func<string?> _folder;
+    private readonly Func<bool>? _startSession;
+    private readonly HashSet<string> _ownedDraftFiles = new(StringComparer.OrdinalIgnoreCase);
 
-    public ComposerAttachments(Func<string?> folder)
+    public ComposerAttachments(Func<string?> folder, Func<bool>? startSession = null)
     {
         _folder = folder;
+        _startSession = startSession;
         Chips = new WrapPanel { ItemSpacing = 6, LineSpacing = 6, IsVisible = false };
     }
 
@@ -33,12 +36,16 @@ internal sealed class ComposerAttachments
 
     public event Action<string>? Problem;
     public event Action? Changed;
+    public event Action<string>? OpenPreview;
 
     /// <summary>Copies files into the session folder and adds them; returns how many were added.</summary>
     public int AddFiles(IEnumerable<string> paths)
     {
         var added = 0;
-        foreach (var path in paths)
+        var selected = paths.ToArray();
+        if (selected.Length == 0) return 0;
+        if (EnsureFolder() is null) return 0;
+        foreach (var path in selected)
         {
             try
             {
@@ -48,7 +55,7 @@ internal sealed class ComposerAttachments
                 if (info.Length > MaxFileBytes) { Problem?.Invoke($"{info.Name} is larger than 200 MB."); continue; }
                 var target = Target(info.Name);
                 File.Copy(path, target);
-                Add(target);
+                Remember(target);
                 added++;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
@@ -56,6 +63,7 @@ internal sealed class ComposerAttachments
                 Problem?.Invoke($"Could not attach {Path.GetFileName(path)}: {error.Message}");
             }
         }
+        if (added > 0) Redraw();
         return added;
     }
 
@@ -65,16 +73,19 @@ internal sealed class ComposerAttachments
     public async Task AddFilesAsync(IEnumerable<string> paths)
     {
         if (_copy is not null) return;
+        var selected = paths.ToArray();
+        if (selected.Length == 0) return;
+        var folder = EnsureFolder();
+        if (folder is null) return;
         using var stop = new CancellationTokenSource();
         _copy = stop;
-        var folder = _folder();
         Changed?.Invoke();
         try
         {
-            foreach (var path in paths.ToArray())
+            foreach (var path in selected)
             {
                 stop.Token.ThrowIfCancellationRequested();
-                if (folder is null || folder != _folder()) return;
+                if (folder != _folder()) return;
                 try
                 {
                     var info = new FileInfo(path);
@@ -87,9 +98,10 @@ internal sealed class ComposerAttachments
                     {
                         using (dest) await source.CopyToAsync(dest, stop.Token);
                         stop.Token.ThrowIfCancellationRequested();
+                        if (folder != _folder()) throw new OperationCanceledException();
                     }
-                    catch { File.Delete(target); throw; }
-                    Add(target);
+                    catch { TryDelete(target); throw; }
+                    Remember(target);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
                 {
@@ -97,9 +109,9 @@ internal sealed class ComposerAttachments
                 }
             }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested || folder != _folder()) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { Problem?.Invoke(error.Message); }
-        finally { _copy = null; Changed?.Invoke(); }
+        finally { _copy = null; Redraw(); }
     }
 
     public void CancelCopy() => _copy?.Cancel();
@@ -107,17 +119,28 @@ internal sealed class ComposerAttachments
     /// <summary>Saves a pasted or dropped picture as PNG and attaches it.</summary>
     public bool AddImage(Bitmap image)
     {
+        if (_copy is not null || EnsureFolder() is null) return false;
+        string? target = null;
+        var created = false;
         try
         {
-            var target = Target($"image-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png");
+            if ((long)image.PixelSize.Width * image.PixelSize.Height > 16_000_000)
+                throw new IOException("Pasted images can be up to 16 megapixels.");
+            target = Target($"image-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png");
 #pragma warning disable CS0618 // PNG by default; the options overload adds nothing here
-            image.Save(target);
+            using (var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write))
+            {
+                created = true;
+                image.Save(file);
+            }
 #pragma warning restore CS0618
-            Add(target);
+            Remember(target);
+            Redraw();
             return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
         {
+            if (created && target is not null) TryDelete(target);
             Problem?.Invoke("Could not save the pasted image: " + error.Message);
             return false;
         }
@@ -145,9 +168,17 @@ internal sealed class ComposerAttachments
         for (var i = 0; i < _files.Count; i++)
         {
             if (Inside(_files[i], root)) continue;
-            Directory.CreateDirectory(folder);
+            PrepareFolder(folder);
             var target = Free(folder, Path.GetFileName(_files[i]));
-            File.Move(_files[i], target);
+            var source = _files[i];
+            // Restoring a message for editing borrows its existing attachment.
+            if (_ownedDraftFiles.Contains(source))
+            {
+                File.Move(source, target);
+                _ownedDraftFiles.Remove(source);
+            }
+            else File.Copy(source, target);
+            _ownedDraftFiles.Add(target);
             _files[i] = target;
         }
         Redraw();
@@ -185,7 +216,10 @@ internal sealed class ComposerAttachments
             var full = Path.GetFullPath(file);
             if (!string.Equals(Path.GetDirectoryName(full) + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase)) return false;
             var info = new FileInfo(full);
-            return info.Exists && info.LinkTarget is null && !info.Attributes.HasFlag(FileAttributes.ReparsePoint);
+            if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            for (var directory = info.Directory; directory is not null; directory = directory.Parent)
+                if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            return true;
         }
         catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
         {
@@ -196,6 +230,7 @@ internal sealed class ComposerAttachments
     public void Restore(IEnumerable<string> files)
     {
         _files.Clear();
+        _ownedDraftFiles.Clear();
         CancelCopy();
         if (_folder() is { } folder)
         {
@@ -208,17 +243,42 @@ internal sealed class ComposerAttachments
     public void Clear()
     {
         _files.Clear();
+        _ownedDraftFiles.Clear();
         Redraw();
+    }
+
+    private string? EnsureFolder()
+    {
+        if (_folder() is { } folder) return folder;
+        if (_startSession?.Invoke() == true && _folder() is { } created) return created;
+        Problem?.Invoke("Open or start a session first.");
+        return null;
     }
 
     /// <summary>A free file name in the session's attachments folder.</summary>
     private string Target(string name)
     {
         var folder = _folder() ?? throw new IOException("Open or start a session first.");
-        Directory.CreateDirectory(folder);
+        PrepareFolder(folder);
         var safe = string.Concat(Path.GetFileName(name).Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
         if (safe.Length == 0) safe = "file";
         return Free(folder, safe);
+    }
+
+    private static void PrepareFolder(string folder)
+    {
+        var ancestor = new DirectoryInfo(folder);
+        // Validate the nearest existing ancestor before creating any directories.
+        while (!ancestor.Exists && ancestor.Parent is { } parent)
+        {
+            var attributes = ancestor.Attributes;
+            if (attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("The attachments folder points outside the session.");
+            ancestor = parent;
+        }
+        LocalActions.Workspace(ancestor.FullName);
+        Directory.CreateDirectory(folder);
+        LocalActions.Workspace(folder);
     }
 
     private static string Free(string folder, string safe)
@@ -230,15 +290,23 @@ internal sealed class ComposerAttachments
         return target;
     }
 
-    private void Add(string file)
+    private void Remember(string file)
     {
         _files.Add(file);
-        Redraw();
+        _ownedDraftFiles.Add(file);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
     private void Redraw()
     {
         Chips.Children.Clear();
+        var folder = _folder();
+        var thumbnailCount = 0;
         foreach (var file in _files)
         {
             var remove = new Button { Content = "×", Padding = new Thickness(6, 0), MinHeight = 0, FontSize = 13 };
@@ -249,10 +317,27 @@ internal sealed class ComposerAttachments
             remove.Click += (_, _) =>
             {
                 _files.Remove(path);
-                try { File.Delete(path); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                if (_ownedDraftFiles.Remove(path) && _folder() is { } current && Inside(path, Root(current)))
+                    TryDelete(path);
                 Redraw();
             };
-            var icon = IsImage(file) ? "🖼" : "📄";
+            var label = Path.GetFileName(file);
+            Control name;
+            if (folder is not null && IsImage(file) && thumbnailCount++ < 8)
+                name = LocalImageCard.Create(label, () => FilePreview.ReadThumbnailAsync(FilePreview.ReferenceForPath(path), null, folder),
+                    OpenPreview is { } open ? () => open(path) : null, compact: true);
+            else
+            {
+                var text = new TextBlock { Text = label, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis };
+                if (OpenPreview is { } view && FilePreview.IsSupportedPath(path))
+                {
+                    var preview = new Button { Content = text, Padding = new Thickness(4, 2) };
+                    TrayvoraTheme.Ghost(preview);
+                    preview.Click += (_, _) => view(path);
+                    name = preview;
+                }
+                else name = text;
+            }
             Chips.Children.Add(new Border
             {
                 Background = TrayvoraTheme.Elevated, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
@@ -262,7 +347,7 @@ internal sealed class ComposerAttachments
                     Orientation = Orientation.Horizontal, Spacing = 4,
                     Children =
                     {
-                        new TextBlock { Text = $"{icon} {Path.GetFileName(file)}", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis },
+                        name,
                         remove,
                     },
                 },
@@ -320,19 +405,30 @@ internal sealed class ComposerAttachments
                         (args.Key == Key.Insert && args.KeyModifiers.HasFlag(KeyModifiers.Shift));
             if (!paste || TopLevel.GetTopLevel(box)?.Clipboard is not { } clipboard) return;
             args.Handled = true;
+            var folder = _folder();
+            bool Current()
+            {
+                if (folder == _folder()) return true;
+                Problem?.Invoke("The active session changed. Paste again in the intended session.");
+                return false;
+            }
             try
             {
                 if (await clipboard.TryGetFilesAsync() is { Length: > 0 } files)
                 {
-                    await AddFilesAsync(files.Select(file => file.TryGetLocalPath()).OfType<string>());
+                    if (Current()) await AddFilesAsync(files.Select(file => file.TryGetLocalPath()).OfType<string>());
                     return;
                 }
                 if (await clipboard.TryGetTextAsync() is { Length: > 0 } text)
                 {
-                    InsertAtCaret(box, text);
+                    if (Current()) InsertAtCaret(box, text);
                     return;
                 }
-                if (await clipboard.TryGetBitmapAsync() is { } image) AddImage(image);
+                if (await clipboard.TryGetBitmapAsync() is { } image)
+                {
+                    using (image)
+                        if (Current()) AddImage(image);
+                }
             }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
             {

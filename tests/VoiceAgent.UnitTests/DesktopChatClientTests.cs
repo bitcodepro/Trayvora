@@ -80,6 +80,38 @@ public sealed class DesktopChatClientTests
     }
 
     [Fact]
+    public async Task DesktopEnablesFollowUpWhenTheSameObservedTurnBecomesActive()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var chat = Guid.NewGuid();
+        var delivery = Guid.NewGuid();
+        var ready = new TaskCompletionSource<Func<string, CancellationToken, Task>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var polls = 0;
+        var updates = 0;
+        await using var server = new ScriptConnection((method, args, _) =>
+        {
+            if (method == "thread/queue/add") return JsonSerializer.SerializeToElement(new { queuedSubmission = new { id = "q", clientUserMessageId = delivery } });
+            if (method == "turn/steer")
+            {
+                Assert.Equal(chat.ToString(), args.GetProperty("threadId").GetString());
+                Assert.Equal("target", args.GetProperty("expectedTurnId").GetString());
+                Assert.Equal("follow-up", args.GetProperty("input")[0].GetProperty("text").GetString());
+                Interlocked.Increment(ref updates);
+                return JsonSerializer.SerializeToElement(new { turnId = "target" });
+            }
+            Assert.Equal("thread/turns/list", method);
+            var status = ++polls == 1 ? "interrupted" : Volatile.Read(ref updates) == 0 ? "inProgress" : "completed";
+            return JsonSerializer.SerializeToElement(new { data = new[] { new { id = "target", status,
+                items = new[] { new { type = "userMessage", clientId = delivery, content = Array.Empty<object>() } } } } });
+        });
+        var run = DesktopChatClient.SubmitAsync(server, chat, "first", new Progress<string>(), limit.Token, delivery: delivery,
+            steer: callback => { if (callback is not null) ready.TrySetResult(callback); });
+        await (await ready.Task.WaitAsync(limit.Token))("follow-up", limit.Token);
+        Assert.Equal("completed", (await run)!.Status);
+        Assert.Equal(1, updates);
+    }
+
+    [Fact]
     public async Task FirstMessageCanWaitForTheNewChatsHistory()
     {
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));

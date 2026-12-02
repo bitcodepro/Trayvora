@@ -49,7 +49,7 @@ internal sealed class ErrorLogView : ToolPage
         {
             var details = new SelectableTextBlock
             {
-                Text = entry.Details, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), FontSize = 12,
+                Text = entry.Details, TextWrapping = TextWrapping.Wrap, Classes = { "code" }, FontSize = 12,
                 Foreground = TrayvoraTheme.Muted,
             };
             var copy = new Button { Content = "Copy", Padding = new Thickness(8, 2), MinHeight = 0 };

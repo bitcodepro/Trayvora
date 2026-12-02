@@ -13,6 +13,8 @@ internal enum ClaudePermissions { Ask, AllowEdits, AllowAll }
 
 internal static class ClaudeChats
 {
+    internal sealed class UnansweredUpdatesException(string message) : IOException(message);
+
     internal static string Mode(ClaudePermissions permissions) => permissions switch
     {
         ClaudePermissions.AllowEdits => "acceptEdits",
@@ -244,7 +246,7 @@ internal static class ClaudeChats
     /// </summary>
     public static async Task<string> SendAsync(string executable, string profile, ClaudeChat chat, string prompt, CancellationToken ct, ReplyStream? stream = null,
         ClaudePermissions permissions = ClaudePermissions.Ask, string? readableFolder = null, ClaudeToolPrompts.Confirm? confirm = null,
-        string? effort = null, string? model = null)
+        string? effort = null, string? model = null, Func<CancellationToken, Task>? waitForUpdateIdle = null)
     {
         executable = FindExecutable(executable);
 
@@ -276,6 +278,7 @@ internal static class ClaudeChats
         {
             start.ArgumentList.Add("--input-format");
             start.ArgumentList.Add("stream-json");
+            if (stream is not null) start.ArgumentList.Add("--replay-user-messages");
             start.ArgumentList.Add("--permission-prompt-tool");
             start.ArgumentList.Add("stdio");
         }
@@ -283,6 +286,7 @@ internal static class ClaudeChats
         using var process = Process.Start(start) ?? throw new IOException("Could not start Claude Code.");
         var parser = new ClaudeStreamParser(stream);
         var stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        var completion = ClaudeToolPrompts.Completion.Finished;
         try
         {
             if (stream?.BeforeDispatch is { } dispatch) await dispatch();
@@ -291,11 +295,15 @@ internal static class ClaudeChats
             {
                 using var hardStop = CancellationTokenSource.CreateLinkedTokenSource(stream.Emergency);
                 using var deadline = ct.Register(() => hardStop.CancelAfter(TimeSpan.FromSeconds(8)));
-                if (await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct))
+                completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser,
+                    confirm, hardStop.Token, ct, stream, waitForUpdateIdle);
+                if (completion == ClaudeToolPrompts.Completion.UpdateTimedOut)
+                    throw UnansweredUpdates("Claude did not report a result for the remaining task updates.");
+                if (completion == ClaudeToolPrompts.Completion.Interrupted)
                 {
                     stream.StopConfirmed = true;
                     stream.StopOutcome = "Claude confirmed the stop.";
-                    if (!parser.Failed && !string.IsNullOrWhiteSpace(parser.Result)) stream.Replace(parser.Result);
+                    if (!parser.Failed) parser.PreserveInterruptedReply();
                     await process.WaitForExitAsync(hardStop.Token);
                     throw new OperationCanceledException(ct);
                 }
@@ -311,6 +319,8 @@ internal static class ClaudeChats
             }
             if (!process.HasExited) await process.WaitForExitAsync(ct);
             var errors = await stderr;
+            if (completion == ClaudeToolPrompts.Completion.UpdatesUnanswered && process.ExitCode == 0 && !parser.Failed)
+                throw UnansweredUpdates("Claude Code exited before answering all task updates.");
             if (process.ExitCode != 0 || parser.Failed || parser.Result is null)
                 throw new IOException(ErrorLog.Redact(FailureMessage(parser.Result, errors, parser.Other)));
             return parser.Result;
@@ -324,7 +334,12 @@ internal static class ClaudeChats
                 if (ct.IsCancellationRequested && stream is not null && stream.StopOutcome is null)
                     stream.StopOutcome = "Claude process stopped. Remote work may still be running.";
             }
+        }
 
+        UnansweredUpdatesException UnansweredUpdates(string message)
+        {
+            parser.PreserveInterruptedReply();
+            return new UnansweredUpdatesException(message);
         }
     }
 }
@@ -337,11 +352,25 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
 {
     private readonly System.Text.StringBuilder _other = new();
     private bool _partial;
+    private bool _liveTextPrecedesResult;
     private string? _messageId;
     private readonly Dictionary<string, string> _tools = new(StringComparer.Ordinal);
 
     /// <summary>The final answer, once the result event has arrived.</summary>
     public string? Result { get; private set; }
+    internal void IncludePreviousResults(IReadOnlyList<string> earlier)
+    {
+        if (earlier.Count == 0 || Result is null) return;
+        Result = string.Join("\n\n", earlier.Append(Result));
+    }
+    internal void PreserveInterruptedReply()
+    {
+        if (stream is null || string.IsNullOrWhiteSpace(Result)) return;
+        // The live bubble can still contain text from the result that just finished.
+        var unfinished = _liveTextPrecedesResult ? null : stream.Text;
+        stream.Replace(string.IsNullOrWhiteSpace(unfinished) ? Result : Result + "\n\n" + unfinished);
+    }
+
     public bool Failed { get; private set; }
 
     /// <summary>Output that was not a JSON event; shown when Claude Code exits without a result.</summary>
@@ -395,6 +424,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
                 SystemEvent(root);
                 break;
             case "result":
+                _liveTextPrecedesResult = true;
                 Result = Text(root, "result");
                 Failed = root.TryGetProperty("is_error", out var flag) && flag.ValueKind == JsonValueKind.True;
                 Denials(root);
@@ -418,7 +448,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
             case "content_block_delta" when main && item.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object
                 && Text(delta, "type") == "text_delta":
                 stream?.Activity(null, record: false);
-                stream?.Append(Text(delta, "text"));
+                AppendText(Text(delta, "text"));
                 break;
         }
     }
@@ -434,9 +464,20 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         foreach (var block in content.EnumerateArray())
         {
             if (block.ValueKind != JsonValueKind.Object) continue;
-            if (main && !_partial && Text(block, "type") == "text") stream?.Append(Text(block, "text"), confirmReceipt: agentReply);
+            if (main && !_partial && Text(block, "type") == "text") AppendText(Text(block, "text"), confirmReceipt: agentReply);
             else ObserveBlock(block, main);
         }
+    }
+
+    private void AppendText(string? text, bool confirmReceipt = true)
+    {
+        if (stream is null || string.IsNullOrEmpty(text)) return;
+        if (_liveTextPrecedesResult)
+        {
+            stream.Restart();
+            _liveTextPrecedesResult = false;
+        }
+        stream.Append(text, confirmReceipt);
     }
 
     private void ObserveBlock(JsonElement block, bool main)
@@ -444,13 +485,16 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         var type = Text(block, "type");
         if (type is "tool_use" or "server_tool_use")
         {
-            var label = ToolLabel(Text(block, "name"), block.TryGetProperty("input", out var input) ? input : default);
+            var name = Text(block, "name");
+            var label = ToolLabel(name, block.TryGetProperty("input", out var input) ? input : default);
+            var reference = input.ValueKind == JsonValueKind.Object && name is ("Read" or "Write" or "Edit" or "NotebookEdit")
+                ? Text(input, "file_path") ?? Text(input, "notebook_path") : null;
             if (Identifier(Text(block, "id")) is { } id)
             {
                 if (_tools.TryGetValue(id, out var previous) && (previous == label || previous.StartsWith(label + " ·", StringComparison.Ordinal))) return;
                 if (_tools.Count >= 512) _tools.Remove(_tools.Keys.First());
                 _tools[id] = label;
-                stream?.Observe(new("tool:" + id, label, "running"));
+                stream?.Observe(new("tool:" + id, label, "running", reference is { Length: > 0 and <= 4096 } ? reference : null));
             }
             else stream?.Activity(label);
         }

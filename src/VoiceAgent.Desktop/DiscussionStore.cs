@@ -18,9 +18,15 @@ internal sealed record DiscussionMessage(DiscussionMember Sender, DiscussionMemb
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? WorkLog = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PostId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RemoteTurnId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DeliveryPostId = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? DeliveryPostId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TaskUpdate = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ActivityAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DecisionRequest? Decision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ResolvesDecision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DiffComment? Diff = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DecisionAudience? DecisionAudience = null);
 
-internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude);
+internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude, bool Discuss = false, DiffComment? Diff = null);
 
 /// <summary>A "discuss with …" exchange: the lead works with the partner and reports the decision to Boss.</summary>
 internal sealed record DiscussionPlan(DiscussionMember Lead, DiscussionMember Partner, int ExchangesLeft);
@@ -50,9 +56,21 @@ internal sealed class DiscussionRoom
     /// <summary>Folder for a Codex Desktop chat that is created with the next message (CodexChatId is empty until then).</summary>
     public string? CodexWorkspace { get; set; }
     public string? NewCodexFolder { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? NewCodexBindingId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DecisionRoute? CodexBindingOrigin { get; set; }
 
     public string? ClaudeEffort { get; set; }
     public string? ClaudeModel { get; set; }
+
+    public string? Brief { get; set; }
+    public int BriefVersion { get; set; }
+    public BriefReceipt? CodexBrief { get; set; }
+    public BriefReceipt? ClaudeBrief { get; set; }
+    public Guid? ParentRoom { get; set; }
+    public DiscussionMember? AsideAgent { get; set; }
+    public DateTimeOffset? LastViewed { get; set; }
 
     public List<DiscussionMessage> Messages { get; set; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -78,6 +96,25 @@ internal sealed class DiscussionStore(string directory)
     internal const int Attempts = 8;
 
     public string Directory { get; } = directory;
+
+    private const int FolderLayoutLimit = 2 * 1024 * 1024;
+    private string FolderLayoutFile => Path.Combine(Directory, "folders.json");
+
+    public DiscussionFolderLayout ReadFolders()
+    {
+        lock (Gate)
+        {
+            var saved = SettingsFile.Read<DiscussionFolderLayout>(FolderLayoutFile, FolderLayoutLimit);
+            if (saved is null && File.Exists(FolderLayoutFile))
+                throw new InvalidDataException("Invalid discussion folder layout.");
+            return saved is null ? DiscussionFolderLayout.Empty() : DiscussionFolderLayout.Normalize(saved);
+        }
+    }
+
+    public void SaveFolders(DiscussionFolderLayout layout)
+    {
+        lock (Gate) SettingsFile.Write(FolderLayoutFile, layout, FolderLayoutLimit);
+    }
 
     public DiscussionRoom Create(ClaudeChat? claude)
     {
@@ -112,6 +149,8 @@ internal sealed class DiscussionStore(string directory)
             room.Messages ??= [];
             if (room.CodexDesktop && room.NewCodexFolder is not null && room.CodexChatId == room.Id) room.CodexChatId = Guid.Empty;
             else if (room.CodexChatId == Guid.Empty && !room.CodexDesktop) room.CodexChatId = room.Id;
+            if (room.CodexDesktop && room.CodexChatId == Guid.Empty && room.NewCodexFolder is not null)
+                room.NewCodexBindingId ??= Guid.NewGuid();
             var primary = FileFor(id);
             if (saved != primary && TryRestorePrimary(saved, primary)) Index(room, new FileInfo(primary));
             return room;
@@ -218,24 +257,94 @@ internal sealed class DiscussionStore(string directory)
 
     public void Delete(Guid id)
     {
-        var file = FileFor(id);
         lock (Gate)
         {
-            Retry(() => { File.Delete(file); return true; });
-            Retry(() => { File.Delete(RecoveryFileFor(id)); return true; });
+            DeleteHistory(id);
             if (File.Exists(HeaderFile(id))) File.Delete(HeaderFile(id));
-            var root = Path.Combine(Directory, "attachments");
-            var folder = Path.Combine(root, id.ToString("N"));
-            if (!System.IO.Directory.Exists(folder) || new DirectoryInfo(root).Attributes.HasFlag(FileAttributes.ReparsePoint)
-                || new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
-            var otherRooms = LoadLocked();
-            foreach (var copy in System.IO.Directory.EnumerateFiles(folder))
+            if (!System.IO.Directory.Exists(AttachmentFolder(id))) return;
+            try
             {
-                if (!otherRooms.Any(room => room.Messages.Any(message => message.Text.Contains(copy, StringComparison.OrdinalIgnoreCase))))
-                    File.Delete(copy);
+                var otherRooms = LoadLocked();
+                if (otherRooms.Count == SavedRoomIds().Count()) DeleteAttachments(id, otherRooms);
             }
-            if (!System.IO.Directory.EnumerateFileSystemEntries(folder).Any()) System.IO.Directory.Delete(folder);
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { ErrorLog.Write(error, "Cleaning session attachments"); }
         }
+    }
+
+    internal sealed record DeletionResult(HashSet<Guid> Removed, bool Complete);
+
+    public DeletionResult DeleteFolderRooms(IEnumerable<Guid> roomIds)
+    {
+        lock (Gate)
+        {
+            var removed = new HashSet<Guid>();
+            var complete = true;
+            foreach (var id in roomIds)
+            {
+                try
+                {
+                    DeleteHistory(id);
+                    removed.Add(id);
+                    if (File.Exists(HeaderFile(id))) File.Delete(HeaderFile(id));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    ErrorLog.Write(error, "Deleting folder discussions");
+                }
+            }
+
+            var withAttachments = removed.Where(id => System.IO.Directory.Exists(AttachmentFolder(id))).ToArray();
+            if (withAttachments.Length == 0) return new(removed, complete);
+
+            // Load surviving messages once and keep copies that are still referenced by a surviving chat.
+            IReadOnlyList<DiscussionRoom> survivors;
+            try
+            {
+                survivors = LoadLocked();
+                if (survivors.Count != SavedRoomIds().Count()) return new(removed, false);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                ErrorLog.Write(error, "Checking surviving discussion attachments");
+                return new(removed, false);
+            }
+            foreach (var id in withAttachments)
+            {
+                try { DeleteAttachments(id, survivors); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    ErrorLog.Write(error, "Cleaning folder discussion attachments");
+                }
+            }
+            return new(removed, complete);
+        }
+    }
+
+    private void DeleteHistory(Guid id)
+    {
+        Retry(() => { File.Delete(FileFor(id)); return true; });
+        Retry(() => { File.Delete(RecoveryFileFor(id)); return true; });
+    }
+
+    private string AttachmentFolder(Guid id) => Path.GetFullPath(Path.Combine(Directory, "attachments", id.ToString("N")));
+
+    private void DeleteAttachments(Guid id, IReadOnlyList<DiscussionRoom> otherRooms)
+    {
+        var folder = AttachmentFolder(id);
+        if (!System.IO.Directory.Exists(folder)) return;
+        LocalActions.Workspace(folder);
+        var root = folder + Path.DirectorySeparatorChar;
+        foreach (var copy in System.IO.Directory.EnumerateFiles(folder))
+        {
+            if (!ComposerAttachments.Inside(copy, root)) continue;
+            if (otherRooms.Any(room => room.Draft?.Files?.Contains(copy, StringComparer.OrdinalIgnoreCase) == true
+                || room.Messages.Any(message => message.Text.Contains(copy, StringComparison.OrdinalIgnoreCase)))) continue;
+            File.Delete(copy);
+        }
+        if (!System.IO.Directory.EnumerateFileSystemEntries(folder).Any()) System.IO.Directory.Delete(folder);
     }
 
     /// <summary>Runs <paramref name="action"/> again while the file is briefly locked by someone else.</summary>

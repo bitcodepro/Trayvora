@@ -112,7 +112,7 @@ internal sealed class TextToAudioView : ToolPage, IDisposable
             _speed.Minimum = 0.25m; _speed.Maximum = 4m; _speed.Increment = 0.05m; _speed.FormatString = "F2";
             _speed.Value = (decimal)Math.Clamp(_options.OpenAiSpeed, 0.25, 4);
             _engineNote.Text = _options.ResolveKey(_recognitionKey()) is null
-                ? "OpenAI voice needs an API key. Save one in Speech recognition or in Playback settings."
+                ? "OpenAI voice needs a key in Settings → API keys or a separate playback key."
                 : "AI-generated voice. OpenAI receives the text and bills Audio API usage separately.";
         }
         else
@@ -173,7 +173,7 @@ internal sealed class TextToAudioView : ToolPage, IDisposable
             if (cloud)
             {
                 var key = _options.ResolveKey(_recognitionKey())
-                    ?? throw new InvalidOperationException("Save an OpenAI key in Speech recognition or Playback settings first.");
+                    ?? throw new InvalidOperationException("Save an OpenAI key in Settings → API keys or choose a separate playback key.");
                 var speech = new OpenAiSpeechOutput(SpeechSettings.UnprotectKey(key));
                 var pieces = SpeechFiles.Split(text, OpenAiSpeechOutput.MaxInputLength - 96);
                 var clips = new List<Stream>();

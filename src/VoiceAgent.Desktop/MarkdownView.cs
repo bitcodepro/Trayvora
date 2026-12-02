@@ -5,6 +5,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Markdig;
 using Markdig.Extensions.Tables;
 using Markdig.Extensions.TaskLists;
@@ -29,14 +30,17 @@ internal sealed class MarkdownView : StackPanel
         .DisableHtml()
         .Build();
 
-    private static readonly FontFamily Mono = new("Cascadia Mono, Consolas, Courier New");
+    private static FontFamily Mono => Appearance.CodeFont;
     private static readonly FontFamily IconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
-    private static readonly IBrush CodeBackground = Brush.Parse("#0B0D13");
-    private static readonly IBrush CodeText = Brush.Parse("#D7DCEB");
-    private static readonly IBrush InlineCodeText = Brush.Parse("#F2C79A");
+    private static IBrush CodeBackground => TrayvoraTheme.RoleBrush("code-bg");
+    private static IBrush CodeText => TrayvoraTheme.RoleBrush("code-text");
+    private static IBrush InlineCodeText => TrayvoraTheme.RoleBrush("inline-code");
     private static readonly Cursor Hand = new(StandardCursorType.Hand);
 
-    private readonly List<(string Source, Control Control)> _blocks = [];
+    private const int MaxImages = 8;
+    private readonly List<(string Source, Control Control, int Images)> _blocks = [];
+    private readonly StackPanel _attachedImages = new() { Spacing = 6, IsVisible = false };
+    private int _imageCount;
     private readonly double _baseSize;
     private double _size;
     private string? _text;
@@ -55,6 +59,8 @@ internal sealed class MarkdownView : StackPanel
 
     /// <summary>Redraws with the new chat text size.</summary>
     private bool _plainByDefault;
+    private TextLook? _chatLook;
+    private TextLook? _codeLook;
     private void Restyle()
     {
         if (_plainByDefault != Appearance.Current.PlainReplies)
@@ -63,8 +69,18 @@ internal sealed class MarkdownView : StackPanel
             if (Selecting != _plainByDefault) ToggleSelecting(focus: false);
         }
         var size = ThemedSize();
-        if (size == _size) return;
+        var chat = Appearance.Look("chat");
+        var code = Appearance.Look("code");
+        if (size == _size && _chatLook == chat && _codeLook == code) return;
+        _chatLook = chat;
+        _codeLook = code;
         _size = size;
+        if (_selectBox is { } selected)
+        {
+            selected.FontFamily = Appearance.Font(chat);
+            selected.Foreground = Appearance.Brush(chat);
+            selected.FontSize = size;
+        }
         var text = _text;
         _text = null;
         Truncate(0);
@@ -141,7 +157,8 @@ internal sealed class MarkdownView : StackPanel
             Children.Remove(open);
             _selectBox = null;
             _selectionSource = null;
-            foreach (var (_, control) in _blocks) control.IsVisible = true;
+            foreach (var (_, control, _) in _blocks) control.IsVisible = true;
+            _attachedImages.IsVisible = _attachedImages.Children.Count > 0;
             SelectingChanged?.Invoke();
             return;
         }
@@ -151,7 +168,7 @@ internal sealed class MarkdownView : StackPanel
             Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
             FontSize = _size, MinHeight = 0, CaretBrush = Brushes.Transparent,
             // Set here so the Theme setting for typed text does not restyle a message.
-            FontFamily = Appearance.Font(Appearance.Current.ChatLook), Foreground = Appearance.Brush(Appearance.Current.ChatLook),
+            FontFamily = Appearance.Font(Appearance.Look("chat")), Foreground = Appearance.Brush(Appearance.Look("chat")),
             LineHeight = LineHeight(_size),
         };
         _selectionSource = _text;
@@ -175,7 +192,8 @@ internal sealed class MarkdownView : StackPanel
             args.Handled = true;
             ToggleSelecting();
         };
-        foreach (var (_, control) in _blocks) control.IsVisible = false;
+        foreach (var (_, control, _) in _blocks) control.IsVisible = false;
+        _attachedImages.IsVisible = false;
         _selectBox = box;
         Children.Add(box);
         SelectingChanged?.Invoke();
@@ -196,20 +214,23 @@ internal sealed class MarkdownView : StackPanel
         if (_selectBox is { } selecting)
             UpdateSelection(selecting, _plain = ReadableText(document));
         var index = 0;
+        _imageCount = 0;
         foreach (var block in document)
         {
             if (block is LinkReferenceDefinitionGroup) continue;
             var source = Slice(text, block);
             if (index < _blocks.Count && _blocks[index].Source == source)
             {
+                _imageCount += _blocks[index].Images;
                 index++;
                 continue;
             }
             Truncate(index);
+            var startImages = _imageCount;
             var control = Render(block);
-            _blocks.Add((source, control));
+            _blocks.Add((source, control, _imageCount - startImages));
             control.IsVisible = _selectBox is null;
-            Children.Insert(_selectBox is { } box ? Children.IndexOf(box) : Children.Count, control);
+            Children.Insert(index, control);
             Rebuilt++;
             index++;
         }
@@ -270,7 +291,7 @@ internal sealed class MarkdownView : StackPanel
     private Control Render(Block block) => block switch
     {
         HeadingBlock heading => Heading(heading),
-        ParagraphBlock paragraph => TextOf(paragraph.Inline),
+        ParagraphBlock paragraph => Paragraph(paragraph),
         FencedCodeBlock fenced => Code(fenced.Lines.ToString(), fenced.Info),
         CodeBlock code => Code(code.Lines.ToString(), null),
         QuoteBlock quote => Quote(quote),
@@ -282,6 +303,52 @@ internal sealed class MarkdownView : StackPanel
         LeafBlock leaf => Plain(leaf.Lines.ToString()),
         _ => Plain(""),
     };
+
+    private Control Paragraph(ParagraphBlock paragraph)
+    {
+        var inline = paragraph.Inline;
+        if (PreviewImage is null || inline is null || _imageCount == MaxImages) return TextOf(inline);
+        var images = LocalImages(inline).DistinctBy(item => item.Url, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxImages - _imageCount).ToArray();
+        if (images.Length == 0) return TextOf(inline);
+        _imageCount += images.Length;
+        var stack = new StackPanel { Spacing = 6 };
+        if (inline.FirstChild is not LinkInline { IsImage: true, NextSibling: null }) stack.Children.Add(TextOf(inline));
+        foreach (var (url, label) in images) stack.Children.Add(ImageCard(url, label));
+        return stack;
+    }
+
+    private static IEnumerable<(string Url, string Label)> LocalImages(ContainerInline container)
+    {
+        foreach (var inline in container)
+        {
+            if (inline is LinkInline { IsImage: true } image)
+            {
+                var path = image.GetDynamicUrl?.Invoke() ?? image.Url;
+                if (path is not null && FilePreview.IsReference(path) && ComposerAttachments.IsImage(FilePreview.Parse(path).Path))
+                    yield return (path, PlainText(image) is { Length: > 0 } alt ? alt : Path.GetFileName(FilePreview.Parse(path).Path));
+            }
+            else if (inline is ContainerInline nested)
+            {
+                foreach (var item in LocalImages(nested)) yield return item;
+            }
+        }
+    }
+
+    private Button ImageCard(string path, string label) => LocalImageCard.Create(label, () => PreviewImage!(path),
+        OpenFile is { } open ? () => open(path) : null);
+
+    /// <summary>Uses canonical attachment paths supplied by the message owner.</summary>
+    internal void ShowAttachedImages(IEnumerable<string> paths)
+    {
+        _attachedImages.Children.Clear();
+        if (PreviewImage is not null)
+            foreach (var path in paths.Where(ComposerAttachments.IsImage).Take(MaxImages))
+                _attachedImages.Children.Add(ImageCard(FilePreview.ReferenceForPath(path), Path.GetFileName(path)));
+        if (_attachedImages.Children.Count == 0) Children.Remove(_attachedImages);
+        else if (!Children.Contains(_attachedImages)) Children.Insert(_blocks.Count, _attachedImages);
+        _attachedImages.IsVisible = _selectBox is null;
+    }
 
     private StackPanel Container(ContainerBlock container, double spacing)
     {
@@ -344,8 +411,9 @@ internal sealed class MarkdownView : StackPanel
         code = code.TrimEnd('\r', '\n');
         var text = new SelectableTextBlock
         {
-            Text = code, FontFamily = Mono, FontSize = _size - 0.5, LineHeight = Math.Round(_size * 1.42),
-            TextWrapping = TextWrapping.NoWrap, Foreground = CodeText,
+            Text = code, Classes = { "code" }, FontFamily = Mono, FontSize = Appearance.Look("code").Size ?? _size - 0.5,
+            LineHeight = Math.Round((Appearance.Look("code").Size ?? _size) * 1.42),
+            TextWrapping = TextWrapping.NoWrap, Foreground = Appearance.Look("code").Color is null ? CodeText : Appearance.Brush(Appearance.Look("code")),
         };
         var label = new TextBlock { Text = "Copy", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
         var copy = new Button
@@ -578,6 +646,7 @@ internal sealed class MarkdownView : StackPanel
             ? uri.AbsoluteUri : null;
 
     internal Action<string>? OpenFile { get; init; }
+    internal Func<string, Task<Bitmap?>>? PreviewImage { get; init; }
 
     private void AttachLinks(SelectableTextBlock block, List<(int Start, int End, string Url)> links)
     {

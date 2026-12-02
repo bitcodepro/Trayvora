@@ -76,7 +76,7 @@ internal sealed class ReadinessView : ToolPage
             {
                 Background = TrayvoraTheme.Elevated, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 2),
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Child = new TextBlock { Text = keys, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12 },
+                Child = new TextBlock { Text = keys, Classes = { "code" }, FontSize = 12 },
             };
             Grid.SetColumn(keyText, 1);
             grid.Children.AddRange([new TextBlock { Text = name, Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center }, keyText]);

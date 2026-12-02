@@ -1,0 +1,180 @@
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using VoiceAgent.Codex;
+using VoiceAgent.Desktop;
+using Xunit;
+
+namespace VoiceAgent.UnitTests;
+
+public sealed partial class DesktopEventsTests
+{
+    private static void VerifySettingsCategories()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var directory = Directory.CreateTempSubdirectory("trayvora-settings-");
+        const string originalKey = "sk-settings-fixture-original-5401";
+        const string replacementKey = "sk-settings-fixture-replacement-9062";
+        try
+        {
+            var speech = new SpeechSettings(directory.FullName, directory.FullName);
+            speech.SaveKey(originalKey);
+            var playback = new Expander { Header = "Playback fixture", Content = new CheckBox { Content = "Read replies" } };
+            var window = CreateSettingsWindow(speech, directory.FullName, playback);
+            try
+            {
+                window.Show();
+                Assert.Contains(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Interface language");
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBox>(), box => box.PasswordChar != '\0');
+
+                SelectSettingsCategory(window, "Shortcuts");
+                Assert.Contains(VisibleSettingsControls(window).OfType<Button>(),
+                    button => AutomationProperties.GetName(button) == "Record shortcut: Record with preview");
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Interface language");
+
+                SelectSettingsCategory(window, "Audio");
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<Button>(),
+                    button => AutomationProperties.GetName(button) == "Record shortcut: Record with preview");
+                Assert.True(SettingsButton(window, "Download selected Whisper model").IsEnabled);
+                Assert.Contains(playback, VisibleSettingsControls(window));
+                playback.IsExpanded = true;
+                var sessions = SessionsRecognition(window);
+                Assert.Equal(Recognizers.Index(null), sessions.SelectedIndex);
+                sessions.SelectedIndex = Recognizers.Index(true);
+                Assert.True(speech.ChoiceFor(RecognitionPlace.Sessions));
+                Assert.False(speech.Current.Cloud);
+
+                SelectSettingsCategory(window, "API keys");
+                Assert.DoesNotContain(playback, VisibleSettingsControls(window));
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<ComboBox>(),
+                    box => AutomationProperties.GetName(box) == "Discussion dictation");
+                var key = Assert.Single(VisibleSettingsControls(window).OfType<TextBox>(), box => box.PasswordChar != '\0');
+                Assert.Empty(key.Text ?? "");
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBlock>(),
+                    label => label.Text?.Contains(originalKey, StringComparison.Ordinal) == true);
+                key.Text = replacementKey;
+                SettingsButton(window, "Save key").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Empty(key.Text ?? "");
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBlock>(),
+                    label => label.Text?.Contains(replacementKey, StringComparison.Ordinal) == true);
+                Assert.Equal(SpeechSettings.Hint(replacementKey), speech.Current.KeyHint);
+                Assert.DoesNotContain(replacementKey, File.ReadAllText(Path.Combine(directory.FullName, "speech.json")));
+
+                SelectSettingsCategory(window, "Appearance");
+                Assert.Contains(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Typography");
+
+                SelectSettingsCategory(window, "MCP");
+                Assert.True(SettingsButton(window, "Read MCP configuration").IsEnabled);
+                var config = Assert.Single(VisibleSettingsControls(window).OfType<TextBox>(),
+                    box => box.Text?.Contains("[mcp_servers.trayvora_appearance]", StringComparison.Ordinal) == true);
+                Assert.True(config.IsReadOnly);
+                Assert.Contains("--appearance-mcp", config.Text);
+                Assert.Contains(directory.FullName.Replace("\\", "\\\\", StringComparison.Ordinal), config.Text);
+                var permit = Assert.Single(VisibleSettingsControls(window).OfType<CheckBox>(),
+                    box => Equals(box.Content, "Allow appearance changes from MCP"));
+                Assert.False(permit.IsChecked == true);
+                permit.IsChecked = true;
+                Assert.True(AppearanceProfile.CanWrite(directory.FullName));
+                permit.IsChecked = false;
+                Assert.False(AppearanceProfile.CanWrite(directory.FullName));
+                Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBox>(), box => box.PasswordChar != '\0');
+
+                SelectSettingsCategory(window, "General");
+                Assert.Contains(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Interface language");
+            }
+            finally { window.Close(); }
+
+            var reloaded = new SpeechSettings(directory.FullName, directory.FullName);
+            Assert.Null(playback.GetLogicalParent());
+            var reopened = CreateSettingsWindow(reloaded, directory.FullName, playback);
+            try
+            {
+                reopened.Show();
+                SelectSettingsCategory(reopened, "Audio");
+                Assert.Equal(Recognizers.Index(true), SessionsRecognition(reopened).SelectedIndex);
+                Assert.True(SettingsButton(reopened, "Download selected Whisper model").IsEnabled);
+                Assert.Contains(playback, VisibleSettingsControls(reopened));
+                Assert.True(playback.IsExpanded);
+                Assert.Equal(SpeechSettings.Hint(replacementKey), reloaded.Current.KeyHint);
+                Assert.False(reloaded.Current.Cloud);
+            }
+            finally { reopened.Close(); }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static SettingsWindow CreateSettingsWindow(SpeechSettings speech, string directory, Expander playback) =>
+        new(VoiceHotkeys.Default(HotkeyShortcut.Default), _ => null, new CodexSession(directory), speech, () => { },
+            new DiscussionSettings(directory), directory, playback);
+
+    private static void VerifyAppearanceReload()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-live-theme-");
+        var window = new Window();
+        var wasLight = TrayvoraTheme.IsLight;
+        try
+        {
+            Appearance.Load(directory.FullName);
+            Appearance.Install(Avalonia.Application.Current!.Styles);
+            var combo = new ComboBox { ItemsSource = new[] { "One", "Two" }, SelectedIndex = 0 };
+            TrayvoraTheme.StyleControls(combo);
+            var workbench = new DiscussionWindow(new DiscussionStore(Path.Combine(directory.FullName, "discussions")),
+                (_, _, _, _, _, _) => throw new InvalidOperationException("Theme test sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null);
+            workbench.Initialize();
+            DockPanel.SetDock(combo, Dock.Top);
+            window.Content = new DockPanel { Children = { combo, workbench } };
+            window.Show();
+            var rail = workbench.GetLogicalDescendants().OfType<Border>().Single(panel => panel.Classes.Contains("discussion-sidebar"));
+            TrayvoraTheme.Select(false);
+            PumpUntil(() => rail.Width == 235);
+            Assert.Equal(235, rail.Width);
+            Assert.Equal(Avalonia.Media.Color.Parse("#181B21"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(rail.Background).Color);
+
+            AppearanceProfile.SetAccess(directory.FullName, true);
+            AppearanceProfile.Update(directory.FullName, current => current with
+            {
+                Dark = new(Colors: new() { ["background"] = "#171128" }),
+                Light = new(Colors: new() { ["background"] = "#FFF4E9" },
+                    Text: new() { ["dropdowns"] = new("Georgia", 18, "#312047") }),
+                ActiveTheme = "light",
+            }, agent: true);
+
+            PumpUntil(() => TrayvoraTheme.IsLight && combo.FontSize == 18);
+            Assert.True(TrayvoraTheme.IsLight);
+            Assert.Equal("Georgia", combo.FontFamily.Name);
+            Assert.Equal(206, rail.Width);
+            Assert.Equal(18, combo.FontSize);
+            Assert.Equal(Avalonia.Media.Color.Parse("#FFF4E9"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            TrayvoraTheme.Select(false);
+            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
+        }
+        finally
+        {
+            window.Close();
+            Appearance.Load(null);
+            TrayvoraTheme.Select(wasLight);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static IEnumerable<Control> VisibleSettingsControls(Window window) =>
+        // This fixture has no control templates. ScrollViewer content has logical parents even if it has no visual parent.
+        window.GetLogicalDescendants().OfType<Control>().Where(control => control.IsVisible &&
+            control.GetLogicalAncestors().OfType<Control>().All(ancestor => ancestor.IsVisible));
+
+    private static void SelectSettingsCategory(Window window, string category) =>
+        Assert.Single(VisibleSettingsControls(window).OfType<Button>(), button => AutomationProperties.GetName(button) == category)
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static Button SettingsButton(Window window, string content) =>
+        Assert.Single(VisibleSettingsControls(window).OfType<Button>(), button => Equals(button.Content, content));
+
+    private static ComboBox SessionsRecognition(Window window) =>
+        Assert.Single(VisibleSettingsControls(window).OfType<ComboBox>(),
+            box => AutomationProperties.GetName(box) == "Discussion dictation");
+}

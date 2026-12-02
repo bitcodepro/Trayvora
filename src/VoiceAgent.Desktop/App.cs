@@ -16,6 +16,8 @@ internal sealed class App : Avalonia.Application
     public override void Initialize()
     {
         Styles.Add(new FluentTheme());
+        Styles.Add(new Avalonia.Markup.Xaml.Styling.StyleInclude((Uri?)null) { Source = SourceCodeView.StylesUri });
+        TrayvoraTheme.Load(Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR") ?? Path.Combine(AppContext.BaseDirectory, "settings"));
         TrayvoraTheme.AddStyles(Styles);
         Appearance.Load(Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR") ?? Path.Combine(AppContext.BaseDirectory, "settings"));
         Appearance.Install(Styles);
@@ -104,24 +106,12 @@ internal sealed class App : Avalonia.Application
             }
         };
 
-        async Task ShowOverlayAsync(bool toggleRecording)
+        async Task RecordFromTrayAsync()
         {
-            if (exiting)
-            {
-                return;
-            }
-
-            var wasVisible = overlay.IsVisible;
+            if (exiting) return;
             overlay.Show();
             overlay.Activate();
-            if (toggleRecording)
-            {
-                await overlay.ToggleRecordingAsync();
-            }
-            else if (!wasVisible)
-            {
-                await overlay.RefreshDevicesAsync();
-            }
+            await overlay.ToggleRecordingAsync();
         }
 
         async void HotkeyPressed(VoiceAction action)
@@ -165,9 +155,9 @@ internal sealed class App : Avalonia.Application
 
         hotkeys.Pressed += HotkeyPressed;
         var open = new NativeMenuItem("Open Trayvora");
-        open.Click += async (_, _) => await ShowOverlayAsync(toggleRecording: false);
+        open.Click += (_, _) => { if (!exiting) overlay.ShowSessions(); };
         var record = new NativeMenuItem("Record / Stop");
-        record.Click += async (_, _) => await ShowOverlayAsync(toggleRecording: true);
+        record.Click += async (_, _) => await RecordFromTrayAsync();
         var exit = new NativeMenuItem("Exit");
         async Task ExitAsync()
         {
@@ -203,7 +193,7 @@ internal sealed class App : Avalonia.Application
             ("Quick question (GPT, last six exchanges)", voiceKeys.ShortShortcut.ToString()), ("Computer sound → ask OpenAI, answer aloud", voiceKeys.LoopbackShortcut.ToString()), ("Stop reading aloud", voiceKeys.StopSpeechShortcut.ToString()), ("Dictate anywhere", voiceKeys.AnywhereShortcut.ToString()),
         ];
         overlay.SetShortcuts(ShortcutList());
-        EventHandler openSettings = (_, _) =>
+        void OpenSettings(SettingsCategory? category)
         {
             if (!OperatingSystem.IsWindows()) return;
             if (settingsWindow is null)
@@ -222,15 +212,16 @@ internal sealed class App : Avalonia.Application
                     }
 
                     return warning;
-                }, codex, speech, overlay.SpeechSettingsChanged, new DiscussionSettings(settingsFolder), settingsFolder);
+                }, codex, speech, overlay.SpeechSettingsChanged, new DiscussionSettings(settingsFolder), settingsFolder, overlay.PlaybackPreferences);
                 settingsWindow.Closed += (_, _) => settingsWindow = null;
             }
 
+            if (category is { } selectedCategory) settingsWindow.SelectCategory(selectedCategory);
             settingsWindow.Show();
             settingsWindow.Activate();
-        };
-        preferences.Click += openSettings;
-        overlay.SettingsRequested += () => openSettings(null, EventArgs.Empty);
+        }
+        preferences.Click += (_, _) => OpenSettings(null);
+        overlay.SettingsRequested += OpenSettings;
         var recent = new NativeMenuItem("History…");
         recent.Click += async (_, _) => await overlay.ShowHistoryAsync();
         var workspace = new NativeMenuItem("Local workspace…");
@@ -300,7 +291,7 @@ internal sealed class App : Avalonia.Application
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(emergency);
         menu.Items.Add(exit);
-        tray.Clicked += async (_, _) => await ShowOverlayAsync(toggleRecording: false);
+        tray.Clicked += (_, _) => { if (!exiting) overlay.ShowSessions(); };
         overlay.QuietNotice += text => tray.ToolTipText = "Trayvora · " + text;
         TrayIcon.SetIcons(this, new TrayIcons { tray });
         _ = overlay.CheckAccountsAsync();
@@ -311,7 +302,7 @@ internal sealed class App : Avalonia.Application
         var updateItem = new NativeMenuItem("Check for updates…");
         updateItem.Click += (_, _) => { if (!exiting) overlay.ShowUpdateWindow(); };
         if (desktop.Args?.Contains("--updated") == true)
-            Dispatcher.UIThread.Post(() => { overlay.Show(); overlay.Activate(); });
+            Dispatcher.UIThread.Post(overlay.ShowSessions);
         menu.Items.Insert(menu.Items.IndexOf(exit), updateItem);
         var updates = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         updates.Tick += async (_, _) =>

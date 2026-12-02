@@ -6,6 +6,7 @@ using System.Text;
 using Avalonia.Threading;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Media;
 using VoiceAgent.Application;
@@ -130,6 +131,12 @@ internal sealed class VoiceOverlay : Window
             _sharedChat = new DesktopChatPanel(settingsDirectory);
             _replyAudio = new ReplyAudioPanel(settingsDirectory, () => _answer.Text, _sharedChat.AutoPlaybackControl,
                 () => OperatingSystem.IsWindows() ? _speech?.Current.ProtectedKey : null);
+            _replyAudio.PreferencesRequested += () =>
+            {
+                SettingsRequested?.Invoke(SettingsCategory.Audio);
+                _replyAudio.Preferences.IsExpanded = true;
+                _replyAudio.Preferences.BringIntoView();
+            };
             _answer.TextChanged += (_, _) => _replyAudio.Refresh(_operation is null && !_suspended);
             _sharedChat.TargetChanged += () =>
             {
@@ -141,13 +148,22 @@ internal sealed class VoiceOverlay : Window
         }
         _answer.TextChanged += (_, _) => _feed.Update(_answer.Text);
         if (_replyAudio is not null) _feed.Speak = text => _replyAudio.ReadAsync(text);
-        _feed.OpenFile = (path, entry) => ShowFile(path, entry.Workspace, null, (to, quote) =>
+        _feed.OpenFile = (path, entry) => ShowFile(path, entry.Workspace, null, request =>
         {
-            if (_operation is not null) return;
-            _mode.SelectedIndex = to == DiscussionTarget.Claude ? 3 : 0;
+            var claude = request.Target == DiscussionTarget.Claude;
+            if (_suspended || _operation is not null) return "Wait for the current request to finish.";
+            if (request.Question is not null)
+            {
+                if (claude && _claudeChat is null) return "Select a Claude Code session first.";
+                _codexRun = claude ? SendClaudeAsync(request.Text)
+                    : _sharedChat?.HasChat == true ? SendSharedTrackedAsync(request.Text, silent: false)
+                    : SendAsync(request.Text, RequestRoute.Codex);
+                return null;
+            }
+            _mode.SelectedIndex = claude ? 3 : 0;
             CloseDiscussion();
-            PromptTemplates.InsertInto(_transcript, quote);
-            _transcript.Focus();
+            PromptTemplates.InsertInto(_transcript, request.Text);
+            return null;
         });
         _feed.Reply = quote => { PromptTemplates.InsertInto(_transcript, quote); _transcript.CaretIndex = _transcript.Text?.Length ?? 0; };
         SetHotkeyMessage(hotkeyMessage);
@@ -185,7 +201,11 @@ internal sealed class VoiceOverlay : Window
                 _status.Text = "Could not create a chat. Check access to the history folder.";
             }
         };
-        var discussionButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconGroup, "Discussion", "You · Codex · Claude");
+        var discussionButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconGroup, "Discussions", "You · Codex · Claude");
+        discussionButton.Background = TrayvoraTheme.AccentSoft;
+        discussionButton.Foreground = TrayvoraTheme.Text;
+        discussionButton.BorderBrush = TrayvoraTheme.RoleBrush("accent-pressed");
+        discussionButton.BorderThickness = new Thickness(1);
         discussionButton.Click += (_, _) => OpenDiscussion();
         var historyButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconHistory, "History", "Past requests");
         var audioToTextButton = TrayvoraTheme.NavItem("\uE8D6", "Audio to text", "MP3, WAV → text");
@@ -439,7 +459,7 @@ internal sealed class VoiceOverlay : Window
         }
         var navModes = new StackPanel { Spacing = 2 };
         navModes.Children.AddRange(_modeButtons);
-        navModes.IsVisible = settingsDirectory is not null;
+        var ideIntegration = new StackPanel { Spacing = 3 };
         if (settingsDirectory is not null)
         {
             var preference = Path.Combine(settingsDirectory, "follow-ide.json");
@@ -450,7 +470,7 @@ internal sealed class VoiceOverlay : Window
                 try { SettingsFile.Write(preference, new IdeSession.Options(_followIde.IsChecked == true)); }
                 catch (Exception error) { _status.Text = error.Message; }
             };
-            navModes.Children.Add(_followIde);
+            ideIntegration.Children.Add(_followIde);
             var bridge = new Button { Content = "Export VS Code extension…" };
             TrayvoraTheme.Ghost(bridge);
             bridge.Click += async (_, _) =>
@@ -467,7 +487,7 @@ internal sealed class VoiceOverlay : Window
                 }
                 catch (Exception error) { _status.Text = error.Message; }
             };
-            navModes.Children.Add(bridge);
+            ideIntegration.Children.Add(bridge);
         }
         var brand = new StackPanel
         {
@@ -492,34 +512,66 @@ internal sealed class VoiceOverlay : Window
             },
         };
         _stateText.Text = "Ready";
-        var sidebarTop = new StackPanel
-        {
-            Spacing = 6,
-            Children =
-            {
-                brand,
-                TrayvoraTheme.Caption("Modes"), navModes,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Workspace"), discussionButton, historyButton,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Tools"), audioToTextButton, textToAudioButton, activityButton, errorLogButton, terminalButton,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Accounts"), _chatGptButton, _claudeButton,
-            },
-        };
+        var secondaryItems = new StackPanel { Spacing = 3 };
+        if (settingsDirectory is not null)
+            secondaryItems.Children.AddRange([TrayvoraTheme.Caption("Modes"), navModes, TrayvoraTheme.Divider()]);
+        secondaryItems.Children.AddRange([TrayvoraTheme.Caption("Tools"),
+            historyButton, audioToTextButton, textToAudioButton, activityButton, errorLogButton, terminalButton]);
         var startButton = TrayvoraTheme.NavItem("\uE897", "Get started", "Readiness · shortcuts");
-        var settingsButton = TrayvoraTheme.NavItem("\uE713", "Settings", "Speech, voices, keys");
+        var settingsButton = TrayvoraTheme.NavItem("\uE713", "Settings");
+        settingsButton.IsVisible = settingsDirectory is not null;
         startButton.Click += (_, _) => ShowReadiness();
-        settingsButton.Click += (_, _) => SettingsRequested?.Invoke();
-        startButton.IsVisible = settingsButton.IsVisible = settingsDirectory is not null;
-        var sidebarBottom = new StackPanel { Spacing = 4, Children = { startButton, settingsButton, new Border { Height = 4 }, TrayvoraTheme.Pill(_stateText, _stateDot) } };
+        settingsButton.Click += (_, _) => SettingsRequested?.Invoke(null);
+        if (settingsDirectory is not null)
+            secondaryItems.Children.AddRange([TrayvoraTheme.Divider(), TrayvoraTheme.Caption("Setup"), startButton, ideIntegration,
+                TrayvoraTheme.Divider(), TrayvoraTheme.Caption("Accounts"), _chatGptButton, _claudeButton]);
+
+        var secondaryList = new ScrollViewer
+        {
+            Name = "SecondaryNavigation", IsVisible = false, Content = secondaryItems,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+        };
+        var chevron = new PathIcon
+        {
+            Width = 11, Height = 11, Foreground = TrayvoraTheme.Muted,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, IsHitTestVisible = false,
+        };
+        var secondaryHeader = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Children = { new TextBlock { Text = "Modes & tools", FontWeight = FontWeight.Medium }, chevron },
+        };
+        Grid.SetColumn(chevron, 1);
+        var secondaryToggle = new ToggleButton
+        {
+            Content = secondaryHeader,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            Padding = new Thickness(11, 7),
+            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, Foreground = TrayvoraTheme.Text,
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7),
+        };
+        Avalonia.Automation.AutomationProperties.SetName(secondaryToggle, "Modes & tools");
+        void UpdateSecondaryNavigation()
+        {
+            secondaryList.IsVisible = secondaryToggle.IsChecked == true;
+            TrayvoraTheme.SetTreeChevron(chevron, secondaryList.IsVisible);
+        }
+        secondaryToggle.IsCheckedChanged += (_, _) => UpdateSecondaryNavigation();
+        secondaryToggle.AttachedToVisualTree += (_, _) => UpdateSecondaryNavigation();
+
+        var sidebarTop = new StackPanel { Spacing = 8, Children = { brand, discussionButton, secondaryToggle } };
+        var sidebarBottom = new StackPanel
+        {
+            Spacing = 4, Margin = new Thickness(0, 8, 0, 0),
+            Children = { settingsButton, TrayvoraTheme.Pill(_stateText, _stateDot) },
+        };
+        secondaryList.Margin = new Thickness(0, 6, 0, 0);
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(ShowReadinessOnFirstRun, Avalonia.Threading.DispatcherPriority.Background);
-        var sidebarGrid = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
-        Grid.SetRow(sidebarBottom, 1);
-        sidebarBottom.Margin = new Thickness(0, 8, 0, 0);
-        // The list scrolls when the window is short instead of running under the buttons at the bottom.
-        var sidebarScroll = new ScrollViewer { Content = sidebarTop, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
-        sidebarGrid.Children.AddRange([sidebarScroll, sidebarBottom]);
+        var sidebarGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+        Grid.SetRow(secondaryList, 1);
+        Grid.SetRow(sidebarBottom, 2);
+        sidebarGrid.Children.AddRange([sidebarTop, secondaryList, sidebarBottom]);
         var sidebar = new Border
         {
             Width = 236,
@@ -651,12 +703,13 @@ internal sealed class VoiceOverlay : Window
                     var profile = _sharedChat.Profile;
                     if (room.CodexChatId == Guid.Empty && room.NewCodexFolder is { } folder)
                     {
+                        var pending = stream.DecisionAudience?.Codex;
                         var created = await _sharedChat.StartChatAsync(profile, folder, DiscussionStore.TitleFrom(message), message, ct, stream, files,
                             chat => Dispatcher.UIThread.InvokeAsync(async () =>
                             {
-                                if (!await _discussion!.BindDesktopChatAsync(room, chat))
+                                if (!await _discussion!.BindDesktopChatAsync(room, chat, pending))
                                     throw new AgentNotSentException("Could not save the new Desktop chat before sending.");
-                                var id = (await _discussion.StartDesktopDeliveryAsync(room, profile, stream.PostId)).Id;
+                                var id = (await _discussion.StartDesktopDeliveryAsync(room, profile, stream.PostId, stream)).Id;
                                 stream.DesktopDeliveryId = id;
                                 return id;
                             }),
@@ -673,7 +726,7 @@ internal sealed class VoiceOverlay : Window
                         stream.DesktopDeliveryId = delivery.Id;
                         return _sharedChat.SubmitToAsync(delivery, message, ct, stream, files,
                             id => Dispatcher.UIThread.InvokeAsync(async () => { await _discussion!.RecordDesktopTurnAsync(room, delivery.Id, id); }));
-                    }, stream.PostId);
+                    }, stream.PostId, stream);
                     return turn is null ? null : FinishDesktop(turn.Status, turn.Answer);
 
                     string FinishDesktop(string status, string answer)
@@ -732,8 +785,30 @@ internal sealed class VoiceOverlay : Window
             () => new DiscussionSettings(_settingsDirectory ?? Path.Combine(AppContext.BaseDirectory, "settings")).Rounds,
             OpenTerminal);
             _discussion.PreciseDeliveryStages = true;
+            _discussion.SupportsLiveInput = true;
             _discussion.CurrentAgentProfile = (room, agent) => agent == DiscussionMember.Claude
                 ? ClaudeProfile() : room.CodexDesktop ? _sharedChat?.Profile : null;
+            _discussion.CheckAgentAccount = async (route, ct) =>
+            {
+                if (route.Agent == DiscussionMember.Claude)
+                    return await AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", () => route.Profile ?? ClaudeProfile()).Status(ct);
+                if (route.Desktop && (_sharedChat is null || string.IsNullOrWhiteSpace(route.Profile)))
+                    return new(false, "Select a Codex Desktop profile first.");
+                var status = route.Desktop
+                    ? await _sharedChat!.CheckSignInAsync(route.Profile!, ct)
+                    : await _codex.CheckSignInAsync(ct);
+                return status switch
+                {
+                    CodexSignInStatus.SignedIn => new(true, "Signed in"),
+                    CodexSignInStatus.Required => new(false, "Not signed in", NeedsLogin: true),
+                    _ => new(false, "Could not check sign-in status."),
+                };
+            };
+            _discussion.AgentSignInRequested += () =>
+            {
+                _returnToDiscussionFromAccounts = true;
+                ShowAccounts();
+            };
             _discussion.CurrentClaudeProfile = ClaudeProfile;
             _discussion.RunClaudeCommand = (args, context, ct) => CliSession.RunAsync(
                 ClaudeChats.FindExecutable(_claudeExe.Text?.Trim() ?? ""), args, ClaudeChats.CliEnvironment(context.Profile), ct, context.Workspace);
@@ -748,10 +823,13 @@ internal sealed class VoiceOverlay : Window
                 _discussion.CheckRemoteTurn = _sharedChat.CheckTurnAsync;
             }
             _discussion.RunningChanged += RefreshControls;
+            _discussion.ExplorerSettingsDirectory = _settingsDirectory;
+            _discussion.ShowAudioTools = ShowDiscussionAudioTools;
+            _discussion.WorkbenchSettingsRequested += () => SettingsRequested?.Invoke(null);
+            _discussion.WorkbenchSetupRequested += ShowReadiness;
             _discussion.Initialize();
             _discussion.BackRequested += CloseDiscussion;
             if (_replyAudio is not null) _discussion.Speak = text => _replyAudio.ReadAsync(text);
-            _discussion.UseRecognition(RecognitionChoice(RecognitionPlace.Sessions), choice => SetRecognitionChoice(RecognitionPlace.Sessions, choice));
             // Tell the user when a session finishes while they are in another app.
             _discussion.RunFinished += (_, outcome) =>
             {
@@ -815,12 +893,16 @@ internal sealed class VoiceOverlay : Window
     }
 
     private FilePreview? _fileView;
-    private void ShowFile(string path, string? workspace, string? attachments, Action<DiscussionTarget, string> reply)
+    private void ShowFile(string path, string? workspace, string? attachments, Func<FileReviewRequest, string?> reply)
     {
-        if (_fileView is not null) _shell.Children.Remove(_fileView);
+        if (_fileView is not null)
+        {
+            _shell.Children.Remove(_fileView);
+            _fileView.Dispose();
+        }
         var pane = new FilePreview(path, workspace, attachments, reply) { Width = Math.Clamp(Bounds.Width * .46, 310, 720) };
         _fileView = pane;
-        pane.CloseRequested += () => { _shell.Children.Remove(pane); if (_fileView == pane) _fileView = null; };
+        pane.CloseRequested += () => { _shell.Children.Remove(pane); pane.Dispose(); if (_fileView == pane) _fileView = null; };
         Grid.SetColumn(pane, 3);
         _shell.Children.Add(pane);
         pane.Focus();
@@ -890,9 +972,21 @@ internal sealed class VoiceOverlay : Window
     }
 
     private AudioToTextView? _audioToText;
+
+    private void ShowDiscussionAudioTools(Control anchor)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var transcribe = new MenuItem { Header = "Audio to text" };
+        var speak = new MenuItem { Header = "Text to audio" };
+        transcribe.Click += (_, _) => { if (OperatingSystem.IsWindows()) OpenAudioToText(fromDiscussion: true); };
+        speak.Click += (_, _) => { if (OperatingSystem.IsWindows()) OpenTextToAudio(fromDiscussion: true); };
+        new MenuFlyout { Items = { transcribe, speak } }.ShowAt(anchor);
+    }
     private AccountsView? _accounts;
     private Button? _chatGptButton;
     private Button? _claudeButton;
+
+    private bool _returnToDiscussionFromAccounts;
 
     private AccountsView Accounts()
     {
@@ -902,7 +996,12 @@ internal sealed class VoiceOverlay : Window
                 AccountProviders.ChatGpt(),
                 AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", ClaudeProfile),
             ]);
-            _accounts.BackRequested += CloseDiscussion;
+            _accounts.BackRequested += () =>
+            {
+                if (_returnToDiscussionFromAccounts && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+                else CloseDiscussion();
+                _returnToDiscussionFromAccounts = false;
+            };
             _accounts.StatusChanged += NoteAccount;
         }
         return _accounts;
@@ -946,10 +1045,12 @@ internal sealed class VoiceOverlay : Window
 
     private readonly Dictionary<string, AccountStatus> _accountStatus = [];
     private ReadinessView? _readiness;
+    private bool _returnToDiscussionFromSetup;
     private IReadOnlyList<(string Name, string Keys)> _shortcutList = [];
 
     /// <summary>Asks the app to open the Settings window.</summary>
-    public event Action? SettingsRequested;
+    public event Action<SettingsCategory?>? SettingsRequested;
+    internal Expander? PlaybackPreferences => _replyAudio?.Preferences;
 
     private void NoteAccount(string name, AccountStatus status)
     {
@@ -971,9 +1072,16 @@ internal sealed class VoiceOverlay : Window
         if (_readiness is null)
         {
             _readiness = new ReadinessView(CheckReadinessAsync, OperatingSystem.IsWindows() ? UpdateFromZipAsync : null, ShowUpdateWindow);
-            _readiness.BackRequested += CloseDiscussion;
+            _readiness.BackRequested += () =>
+            {
+                if (_returnToDiscussionFromSetup && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+                else CloseDiscussion();
+                _returnToDiscussionFromSetup = false;
+            };
             _readiness.SetShortcuts(_shortcutList);
         }
+        if (!_readiness.IsVisible || !_root.Children.Contains(_readiness))
+            _returnToDiscussionFromSetup = _discussion?.IsVisible == true;
         ShowPage(_readiness, "Trayvora · Get started");
         _ = _readiness.RefreshAsync();
     }
@@ -988,7 +1096,7 @@ internal sealed class VoiceOverlay : Window
         items.Add(new("Speech recognition", ModelAvailable ? (cloud ? "OpenAI transcription is set up." : "Local Whisper model is ready.")
             : cloud ? "Add an OpenAI API key in Settings, or switch to local Whisper." : "The Whisper model is not downloaded yet.",
             ModelAvailable, FixLabel: cloud ? "Open Settings" : "Download model",
-            Fix: cloud ? () => { SettingsRequested?.Invoke(); return Task.CompletedTask; } : DownloadAsync));
+            Fix: cloud ? () => { SettingsRequested?.Invoke(SettingsCategory.Audio); return Task.CompletedTask; } : DownloadAsync));
         foreach (var provider in new[] { AccountProviders.ChatGpt(), AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", ClaudeProfile) })
         {
             var status = await ReadAccountAsync(provider);
@@ -1000,7 +1108,7 @@ internal sealed class VoiceOverlay : Window
         var key = (OperatingSystem.IsWindows() ? _speech?.Current.ProtectedKey : null) ?? _replyAudio?.SavedSeparateKey;
         items.Add(new("OpenAI API key (optional)", key is not null ? "Saved. Quick and deep questions and OpenAI voices work."
             : "Only needed for Quick/Deep questions, OpenAI transcription and OpenAI voices.",
-            key is not null, Optional: true, FixLabel: "Open Settings", Fix: () => { SettingsRequested?.Invoke(); return Task.CompletedTask; }));
+            key is not null, Optional: true, FixLabel: "Open Settings", Fix: () => { SettingsRequested?.Invoke(SettingsCategory.ApiKeys); return Task.CompletedTask; }));
         return items;
     }
 
@@ -1096,7 +1204,7 @@ internal sealed class VoiceOverlay : Window
     /// <summary>Opens "Get started" once, the first time the window is shown on this computer.</summary>
     private void ShowReadinessOnFirstRun()
     {
-        if (_settingsDirectory is null || _accounts?.IsVisible == true) return;
+        if (_settingsDirectory is null || _accounts?.IsVisible == true || _discussion?.IsVisible == true) return;
         var marker = Path.Combine(_settingsDirectory, "welcome-seen");
         if (File.Exists(marker)) return;
         try { Directory.CreateDirectory(_settingsDirectory); File.WriteAllText(marker, DateTimeOffset.Now.ToString("O")); }
@@ -1149,7 +1257,7 @@ internal sealed class VoiceOverlay : Window
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private void OpenAudioToText()
+    private void OpenAudioToText(bool fromDiscussion = false)
     {
         if (_audioToText is null)
         {
@@ -1163,22 +1271,34 @@ internal sealed class VoiceOverlay : Window
                     () => _speech?.Current.Local ?? 0,
                     index => _speech?.ModelAt(index).Exists ?? (index == 0 && _model.Exists),
                     (index, progress, ct) => _speech is not null ? _speech.ModelAt(index).DownloadAsync(progress, ct) : _model.DownloadAsync(progress, ct)));
-            _audioToText.BackRequested += CloseDiscussion;
+            _audioToText.BackRequested += BackFromAudioTools;
         }
+        _returnToDiscussionFromAudio = fromDiscussion;
         ShowPage(_audioToText, "Trayvora · Audio to text");
         _audioToText.Refresh();
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private void OpenTextToAudio()
+    private void OpenTextToAudio(bool fromDiscussion = false)
     {
         if (_settingsDirectory is null) return;
         if (_textToAudio is null)
         {
             _textToAudio = new TextToAudioView(_settingsDirectory, () => _speech?.Current.ProtectedKey);
-            _textToAudio.BackRequested += CloseDiscussion;
+            _textToAudio.BackRequested += BackFromAudioTools;
         }
+        _returnToDiscussionFromAudio = fromDiscussion;
         ShowPage(_textToAudio, "Trayvora · Text to audio");
+    }
+
+    private bool _returnToDiscussionFromAudio;
+
+    private void BackFromAudioTools()
+    {
+        var fromDiscussion = _returnToDiscussionFromAudio;
+        _returnToDiscussionFromAudio = false;
+        if (fromDiscussion && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+        else CloseDiscussion();
     }
 
     /// <summary>Shows the window with the Sessions view open.</summary>
@@ -1681,7 +1801,10 @@ internal sealed class VoiceOverlay : Window
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         { _status.Text = "Claude request cancelled."; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        { _status.Text = error.Message; }
+        {
+            if (error is ClaudeChats.UnansweredUpdatesException) _answer.Text = stream.Text;
+            _status.Text = error.Message;
+        }
         catch (Exception)
         { _status.Text = "Could not run Claude Code. Check the executable and session."; }
         finally
@@ -1709,7 +1832,7 @@ internal sealed class VoiceOverlay : Window
         var key = _speech?.Current.ProtectedKey ?? _replyAudio?.SavedSeparateKey;
         if (key is null)
         {
-            _status.Text = "Save an OpenAI API key in Settings → OpenAI API key first.";
+            _status.Text = "Save an OpenAI API key in Settings → API keys first.";
             Activity.Add("OpenAI", "Not sent: no API key saved.");
             if (!silent && !IsVisible) GetPreview().ShowStatus(_status.Text);
             return;
@@ -1879,6 +2002,8 @@ internal sealed class VoiceOverlay : Window
     {
         _disposed = true;
         _discussion?.Pause();
+        _discussion?.DisposeWorkbench();
+        _fileView?.Dispose();
         _accounts?.Stop();
         HideTerminal();
         if (OperatingSystem.IsWindows())
@@ -2267,10 +2392,10 @@ internal sealed class VoiceOverlay : Window
 
     private string NotReadyMessage(RecognitionPlace place) =>
         OperatingSystem.IsWindows() && _speech is not null && _speech.CloudFor(place)
-            ? "OpenAI recognition needs an API key. Add it in Settings → OpenAI API key."
+            ? "OpenAI recognition needs an API key. Add it in Settings → API keys."
             : "Speech recognition is unavailable. Download the Whisper model in Settings.";
 
-    /// <summary>The recognizer chosen for a place (null = default), for the choosers in sessions and questions.</summary>
+    /// <summary>The recognizer chosen for a place (null = default), for the questions chooser.</summary>
     public bool? RecognitionChoice(RecognitionPlace place) => OperatingSystem.IsWindows() ? _speech?.ChoiceFor(place) : null;
 
     public void SetRecognitionChoice(RecognitionPlace place, bool? cloud)

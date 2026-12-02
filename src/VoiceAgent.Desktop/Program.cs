@@ -16,6 +16,20 @@ internal static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0] == AppearanceMcp.Argument)
+        {
+            if (args.Length != 1 && (args.Length != 3 || args[1] != AppearanceMcp.SettingsArgument || !Path.IsPathFullyQualified(args[2])))
+            {
+                Console.Error.WriteLine("Usage: Trayvora.exe --appearance-mcp [--settings-dir <absolute path>]");
+                Environment.ExitCode = 2;
+                return;
+            }
+            using var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+            using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { NewLine = "\n" };
+            AppearanceMcp.Run(args.Length == 3 ? Path.GetFullPath(args[2]) : AppearanceProfile.Directory, input, output);
+            return;
+        }
+
         // A staged copy of a newer version replaces the program files, then starts the updated app.
         if (args.Length == 3 && args[0] == PortableUpdate.ApplyArgument && int.TryParse(args[2], out var oldProcess))
         {

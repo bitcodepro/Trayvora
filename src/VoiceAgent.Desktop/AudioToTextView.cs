@@ -320,7 +320,7 @@ internal sealed class AudioToTextView : ToolPage
             (false, true) => $"Runs on this computer with Whisper {_models.Names[model]}. Free; the audio stays here.",
             (true, true) => $"OpenAI {_engine(true)}. The audio is sent to OpenAI and billed separately.",
             (false, false) => downloading ? $"Downloading Whisper {_models.Names[model]}…" : $"Whisper {_models.Names[model]} is not downloaded yet. Download it here, choose another model, or switch to OpenAI.",
-            (true, false) => "No OpenAI API key is saved. Add one in Settings → Speech recognition, or switch to Local Whisper.",
+            (true, false) => "No OpenAI API key is saved. Add one in Settings → API keys, or switch to Local Whisper.",
         };
         _engineText.Foreground = ready ? TrayvoraTheme.Muted : TrayvoraTheme.Warning;
         var waiting = _queue.Count(item => item.State == ItemState.Waiting);

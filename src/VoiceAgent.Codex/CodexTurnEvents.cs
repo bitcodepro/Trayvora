@@ -5,7 +5,8 @@ using System.Text.Json;
 namespace VoiceAgent.Codex;
 
 /// <summary>A public turn event suitable for an activity view. Never contains tool arguments or raw reasoning.</summary>
-public sealed record CodexActivity(string Id, string Label, string? Status = null);
+public sealed record CodexActivity(string Id, string Label, string? Status = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? FileReference = null);
 
 internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<string>? answer, IProgress<CodexActivity>? activity)
 {
@@ -60,6 +61,8 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 activity?.Report(new(key, $"{kind} · {update}"));
                 break;
             case "turn/plan/updated":
+                if (String(data, "explanation") is { Length: > 0 } explanation)
+                    activity?.Report(new("plan:explanation", "Plan update · " + explanation[..Math.Min(1200, explanation.Length)]));
                 if (data.TryGetProperty("plan", out var plan) && plan.ValueKind == JsonValueKind.Array)
                     foreach (var (step, position) in plan.EnumerateArray().Take(30).Select((step, position) => (step, position)))
                         if (String(step, "step") is { } task)
@@ -105,7 +108,20 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 "inProgress" or "running" => "running",
                 _ => completed ? "completed" : "running",
             };
-            activity?.Report(new("tool:" + id, label, status));
+            string? fileReference = null;
+            if (type == "commandExecution" && item.TryGetProperty("exitCode", out var exit) &&
+                exit.ValueKind == JsonValueKind.Number && exit.TryGetInt32(out var code)) label += $" · exit {code}";
+            if (type == "fileChange" && item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array)
+            {
+                var paths = changes.EnumerateArray().Take(6).Select(change => String(change, "path"))
+                    .OfType<string>().Where(path => path.Length is > 0 and <= 4096 && !path.Any(char.IsControl)).ToList();
+                fileReference = paths.FirstOrDefault();
+                var names = paths.Select(path => Path.GetFileName(path.Replace('\\', '/')))
+                    .Where(name => name.Length is > 0 and <= 120 && !name.Any(char.IsControl));
+                var files = string.Join(", ", names);
+                if (files.Length > 0) label += " · " + files;
+            }
+            activity?.Report(new("tool:" + id, label, status, fileReference));
         }
         else if (completed && type == "plan" && String(item, "text") is { } plan)
             activity?.Report(new("Plan:" + id + ":", "Plan · " + plan));

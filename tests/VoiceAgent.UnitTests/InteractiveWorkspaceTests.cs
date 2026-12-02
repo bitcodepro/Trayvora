@@ -47,7 +47,7 @@ public sealed class InteractiveWorkspaceTests
             var link = "класс%201.cs#L2-L3";
             Assert.True(FilePreview.IsReference(link));
             Assert.Equal(file, FilePreview.Resolve(link, tmp.FullName));
-            var page = FilePreview.ReadPage(file, 2, 3);
+            var page = FilePreview.ReadSource(file, 2, 3, CancellationToken.None);
             Assert.Contains("second", page.Text[page.Start..page.End]);
             Assert.DoesNotContain("fourth", page.Text[page.Start..page.End]);
             Assert.Throws<IOException>(() => FilePreview.Resolve("../outside.cs", tmp.FullName));

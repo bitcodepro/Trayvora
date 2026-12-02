@@ -2,10 +2,10 @@ using System.Text.Json;
 
 namespace VoiceAgent.AppServerFixture;
 
-// A subprocess for exercising the real stdio transport without loading a shell or an installed Codex profile.
+// A subprocess for exercising agent stdio without loading a shell or an installed profile.
 public static class Program
 {
-    private static int Main(string[] args) => args is [var scenario] ? scenario switch
+    private static int Main(string[] args) => args is ["--print", ..] ? ClaudeFollowUp() : args is [var scenario] ? scenario switch
     {
         "handshake" => Handshake(),
         "approvals" => VerifyApprovals(),
@@ -13,6 +13,55 @@ public static class Program
         "malformed" => MalformedReply(),
         _ => 2,
     } : 2;
+
+    private static int ClaudeFollowUp()
+    {
+        var initial = Read();
+        var scenario = initial.GetProperty("message").GetProperty("content").GetString();
+        var update = Read();
+        if (update.GetProperty("priority").GetString() != "next") return 1;
+        var uuid = update.GetProperty("uuid").GetGuid();
+        var text = scenario switch
+        {
+            "complete-repeated" or "unanswered-repeated" => "Done.",
+            "timeout-relay" => "Codex: Original answer.",
+            "timeout-decision" => "Boss: Decision needed: Which check?\nOption: Run unit tests\nOption: Run integration tests",
+            _ => "Original answer.",
+        };
+        var stopping = scenario is "stop" or "stop-partial";
+        var replay = JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true });
+        if (!stopping) Console.WriteLine(replay);
+        WriteClaudeText(text);
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "result", result = text }));
+        if (scenario is "timeout-relay" or "unanswered-partial" or "stop-partial")
+            WriteClaudeText("Follow-up started.");
+        if (stopping) Console.WriteLine(replay);
+        if (scenario is "complete" or "complete-repeated")
+            Console.WriteLine(JsonSerializer.Serialize(new { type = "result",
+                result = scenario == "complete-repeated" ? "Done." : "Follow-up answer.", user_message_uuid = uuid }));
+        if (scenario is "timeout-relay" or "timeout-decision") return Hang();
+        if (stopping)
+        {
+            var interrupt = Read();
+            if (interrupt.GetProperty("request").GetProperty("subtype").GetString() != "interrupt") return 2;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                type = "control_response",
+                response = new { subtype = "success", request_id = interrupt.GetProperty("request_id") },
+            }));
+        }
+        return 0;
+    }
+
+    private static void WriteClaudeText(string text)
+    {
+        Console.WriteLine("""{"type":"stream_event","event":{"type":"message_start"}}""");
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            type = "stream_event",
+            @event = new { type = "content_block_delta", delta = new { type = "text_delta", text } },
+        }));
+    }
 
     private static int Handshake()
     {
