@@ -33,7 +33,7 @@ Download `trayvora-win-x64-setup.exe` from the [latest release](https://github.c
 
 The installation and its data are in `%LOCALAPPDATA%\Programs\Trayvora`. Quit Trayvora from the tray before uninstalling it from **Settings → Apps → Installed apps**. Uninstall keeps settings, history, the local Whisper model, and Trayvora's own Codex profile in that folder for a later reinstall.
 
-For a portable copy, download `trayvora-win-x64.zip`, extract it to a writable folder, and run `Trayvora.exe`. Each copy keeps its own data beside the executable. Both installed and portable copies receive in-app updates from the release ZIP. `SHA256SUMS.txt` lists the checksums for both downloads.
+For a portable copy, download `trayvora-win-x64.zip`, extract it to a writable folder, and run `Trayvora.exe`. Each copy keeps its own data beside the executable. Both installed and portable copies update from the latest published GitHub release. Changes in a review branch become available through **Check updates** after a release containing them is published. `SHA256SUMS.txt` lists the checksums for both downloads.
 
 ## Interactive controls
 
