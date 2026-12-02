@@ -177,6 +177,8 @@ public sealed partial class DesktopEventsTests
             File.WriteAllText(path, "# Explorer preview fixture");
             var sourcePath = Path.Combine(folder.FullName, "example.cs");
             File.WriteAllText(sourcePath, "public class Example\n{\n    void Run()\n    {\n        var value = \"}\";\n\n    }\n}");
+            var longSource = Path.Combine(folder.FullName, "long.txt");
+            File.WriteAllText(longSource, string.Concat(Enumerable.Range(1, 1201).Select(line => $"line {line}:".PadRight(99, 'x') + "\n")));
             var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
             var room = new DiscussionRoom { Claude = new ClaudeChat(Guid.NewGuid(), folder.FullName, "Fixture chat") };
             store.Save(room);
@@ -301,6 +303,20 @@ public sealed partial class DesktopEventsTests
             Assert.Contains("(line 6 · file on disk)", editor.Text);
             Assert.DoesNotContain("var value", editor.Text);
             Assert.DoesNotContain("public class", editor.Text);
+            Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
+
+            editor.Clear();
+            OpenFile("long.txt");
+            PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(box => box.Text.Length > FilePreview.MaxQuoteCharacters));
+            filePane = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            code = Assert.Single(filePane.GetLogicalDescendants().OfType<SourceCodeView>());
+            Assert.True(code.Text.Length > FilePreview.MaxQuoteCharacters);
+            code.Select(0, code.Text.Length);
+            footer = Assert.Single(filePane.GetLogicalDescendants().OfType<WrapPanel>(), panel => panel.Name == "FileQuestions");
+            Assert.Single(footer.Children.OfType<SplitButton>()).RaiseEvent(new RoutedEventArgs(SplitButton.ClickEvent));
+            Assert.Contains("(lines 1–1200 · file on disk · excerpt truncated)", editor.Text);
+            Assert.Contains("line 1200:", editor.Text);
+            Assert.DoesNotContain("line 1201:", editor.Text);
             Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
 
             using (var image = new Avalonia.Media.Imaging.WriteableBitmap(new PixelSize(6, 4), new Vector(96, 96)))

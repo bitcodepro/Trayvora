@@ -28,11 +28,13 @@ internal sealed record DecisionRequest(Guid Id, string Question, string[] Option
     }
 }
 
-internal sealed record DiffComment(string Path, string Workspace, string Revision, string Side, int FirstLine, int LastLine, string Excerpt)
+internal sealed record DiffComment(string Path, string Workspace, string Revision, string Side, int FirstLine, int LastLine, string Excerpt,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool Truncated = false)
 {
     internal static string Fingerprint(FileDiff diff) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(diff.Base + "\n" + diff.Unified)));
-    internal string Label => $"{System.IO.Path.GetFileName(Path)} · {Side} {FirstLine}–{LastLine} · {Revision[..Math.Min(10, Revision.Length)]}";
+    internal string Label => $"{System.IO.Path.GetFileName(Path)} · {Side} {FirstLine}–{LastLine} · {Revision[..Math.Min(10, Revision.Length)]}{(Truncated ? " · excerpt truncated" : "")}";
     internal string Quote => $"Review {Path} ({Label}):\n\n{Excerpt}\n\n";
 
     internal static DiffComment Capture(string path, string workspace, FileDiff diff, string side, string shown, int start, int end)
@@ -41,9 +43,9 @@ internal sealed record DiffComment(string Path, string Workspace, string Revisio
         var finish = Math.Clamp(Math.Max(start, end), begin, shown.Length);
         if (begin == finish) { begin = 0; finish = shown.Length; }
         var first = 1 + shown.AsSpan(0, begin).Count('\n');
-        var length = Math.Min(finish - begin, 120_000);
+        var length = Math.Min(finish - begin, FilePreview.MaxQuoteCharacters);
         var excerpt = shown.Substring(begin, length);
         var last = first + (excerpt.EndsWith('\n') ? excerpt.AsSpan(0, excerpt.Length - 1) : excerpt.AsSpan()).Count('\n');
-        return new(path, workspace, Fingerprint(diff), side, first, last, excerpt);
+        return new(path, workspace, Fingerprint(diff), side, first, last, excerpt, length < finish - begin);
     }
 }

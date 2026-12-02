@@ -51,7 +51,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         var after = await ReadDiskAsync(path, ct);
         if (before is null && after is null) throw new IOException("The file is missing from disk and from the Git base.");
         return await Task.Run(() => Build(relative, head is null ? "empty repository" : "HEAD " + head[..Math.Min(head.Length, 8)],
-            before, after), ct);
+            before, after, ct), ct);
     }
 
     private static async Task<string?> ReadDiskAsync(string path, CancellationToken ct)
@@ -69,7 +69,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
     }
 
-    internal static FileDiff Build(string path, string basis, string? before, string? after)
+    internal static FileDiff Build(string path, string basis, string? before, string? after, CancellationToken ct = default)
     {
         if (before?.Contains('\0') == true || after?.Contains('\0') == true)
             throw new IOException("Diffs are available for text files.");
@@ -77,7 +77,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         var old = Lines(before);
         var current = Lines(after);
         if (old.Length > 10_000 || current.Length > 10_000) throw new IOException("Diffs support up to 10,000 lines per version.");
-        var rows = Compare(old, current);
+        var rows = Compare(old, current, ct);
         var changes = Enumerable.Range(0, rows.Count).Where(i => rows[i].Kind != ' ').ToArray();
         if (changes.Length == 0 && (before is null) == (after is null))
             return new FileDiff(basis, "No changes.", "", "");
@@ -168,7 +168,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         return result;
     }
 
-    private static List<Row> Compare(Line[] before, Line[] after)
+    private static List<Row> Compare(Line[] before, Line[] after, CancellationToken ct)
     {
         var rows = new List<Row>(Math.Max(before.Length, after.Length));
         var first = 0;
@@ -182,32 +182,80 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
 
         var oldCount = oldEnd - first;
         var newCount = newEnd - first;
-        if (oldCount == 0 || newCount == 0 || (long)oldCount * newCount > MaxComparison)
+        if (oldCount == 0 || newCount == 0)
         {
             for (var i = first; i < oldEnd; i++) rows.Add(new Row('-', before[i]));
             for (var i = first; i < newEnd; i++) rows.Add(new Row('+', after[i]));
         }
         else
         {
-            var matches = new int[oldCount + 1, newCount + 1];
-            for (var i = oldCount - 1; i >= 0; i--)
-                for (var j = newCount - 1; j >= 0; j--)
-                    matches[i, j] = before[first + i] == after[first + j] ? 1 + matches[i + 1, j + 1]
-                        : Math.Max(matches[i + 1, j], matches[i, j + 1]);
-
-            var iOld = 0;
-            var iNew = 0;
-            while (iOld < oldCount || iNew < newCount)
-            {
-                if (iOld < oldCount && iNew < newCount && before[first + iOld] == after[first + iNew])
-                { rows.Add(new Row(' ', before[first + iOld++])); iNew++; }
-                else if (iOld < oldCount && (iNew == newCount || matches[iOld + 1, iNew] >= matches[iOld, iNew + 1]))
-                    rows.Add(new Row('-', before[first + iOld++]));
-                else rows.Add(new Row('+', after[first + iNew++]));
-            }
+            var oldMiddle = before.AsSpan(first, oldCount);
+            var newMiddle = after.AsSpan(first, newCount);
+            var trace = FindEditPath(oldMiddle, newMiddle, ct);
+            AppendEditPath(rows, oldMiddle, newMiddle, trace);
         }
 
         for (var i = oldEnd; i < before.Length; i++) rows.Add(new Row(' ', before[i]));
         return rows;
+    }
+
+    // Myers' shortest edit path. Each layer stores the furthest old-file offset for its reachable diagonals.
+    // Budget both the trace size and the comparisons so a difficult input cannot produce an unbounded preview.
+    private static List<int[]> FindEditPath(ReadOnlySpan<Line> before, ReadOnlySpan<Line> after, CancellationToken ct)
+    {
+        var trace = new List<int[]>();
+        var budget = MaxComparison;
+        for (var distance = 0; distance <= before.Length + after.Length; distance++)
+        {
+            ct.ThrowIfCancellationRequested();
+            budget -= distance + 1L;
+            if (budget < 0) break;
+            var layer = new int[distance + 1];
+            var previous = distance == 0 ? Array.Empty<int>() : trace[^1];
+            trace.Add(layer);
+            for (var index = 0; index <= distance; index++)
+            {
+                var diagonal = 2 * index - distance;
+                var old = distance == 0 ? 0 : IsInsertion(previous, index) ? previous[index] : previous[index - 1] + 1;
+                var current = old - diagonal;
+                while (old < before.Length && current < after.Length)
+                {
+                    if (--budget < 0) throw new IOException("This comparison is too complex to preview accurately.");
+                    if (before[old] != after[current]) break;
+                    old++;
+                    current++;
+                }
+                layer[index] = old;
+                if (old == before.Length && current == after.Length) return trace;
+            }
+        }
+
+        throw new IOException("This comparison is too complex to preview accurately.");
+    }
+
+    private static bool IsInsertion(int[] previous, int index) =>
+        index == 0 || (index < previous.Length && previous[index - 1] < previous[index]);
+
+    private static void AppendEditPath(List<Row> rows, ReadOnlySpan<Line> before, ReadOnlySpan<Line> after, List<int[]> trace)
+    {
+        var start = rows.Count;
+        var old = before.Length;
+        var current = after.Length;
+        for (var distance = trace.Count - 1; distance > 0; distance--)
+        {
+            var previous = trace[distance - 1];
+            var diagonal = old - current;
+            var index = (diagonal + distance) / 2;
+            var insertion = IsInsertion(previous, index);
+            var previousOld = previous[insertion ? index : index - 1];
+            var previousCurrent = previousOld - (diagonal + (insertion ? 1 : -1));
+            var afterEdit = previousOld + (insertion ? 0 : 1);
+            while (old > afterEdit) rows.Add(new Row(' ', before[--old]));
+            rows.Add(insertion ? new Row('+', after[previousCurrent]) : new Row('-', before[previousOld]));
+            old = previousOld;
+            current = previousCurrent;
+        }
+        while (old > 0) rows.Add(new Row(' ', before[--old]));
+        rows.Reverse(start, rows.Count - start);
     }
 }

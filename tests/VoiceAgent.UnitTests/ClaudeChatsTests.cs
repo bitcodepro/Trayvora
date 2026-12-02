@@ -98,6 +98,34 @@ public sealed class ClaudeChatsTests
         Assert.Equal(originalFinishesFirst ? "original\n\nupdated" : "updated", parser.Result);
     }
 
+    [Fact]
+    public async Task LegacyReplayDoesNotFinishUpdatesWhenTheInitialResultArrives()
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var output = new CliOutput();
+        var packets = System.Threading.Channels.Channel.CreateUnbounded<System.Text.Json.JsonElement>();
+        var stdin = new CliInput(packet => packets.Writer.TryWrite(packet.Clone()));
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        var run = ClaudeToolPrompts.RunAsync(stdin, output, "first", parser, (_, _, _) => Task.FromResult(false), bound.Token, stream: stream);
+        await packets.Reader.ReadAsync(bound.Token);
+
+        foreach (var text in new[] { "first correction", "second correction" })
+        {
+            var update = stream.Steer!(text, bound.Token);
+            var sent = await packets.Reader.ReadAsync(bound.Token);
+            var uuid = sent.GetProperty("uuid").GetGuid();
+            output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true }));
+            await update.WaitAsync(bound.Token);
+        }
+
+        foreach (var answer in new[] { "original answer", "first update answer", "second update answer" })
+            output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "result", result = answer }));
+        await run.WaitAsync(bound.Token);
+        Assert.Equal("original answer\n\nfirst update answer\n\nsecond update answer", parser.Result);
+        Assert.Null(stream.Steer);
+    }
+
     private sealed class CliInput(Action<System.Text.Json.JsonElement> send) : StringWriter
     {
         public override Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)

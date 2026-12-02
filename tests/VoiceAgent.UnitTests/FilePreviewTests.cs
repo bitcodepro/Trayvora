@@ -46,6 +46,36 @@ public sealed class FilePreviewTests
         Assert.DoesNotContain("line 5", diff.Unified);
     }
 
+    [Fact]
+    public void SparseEditsAcrossALargeFileKeepUnchangedLinesOutOfThePatchAndQuote()
+    {
+        var before = Enumerable.Range(1, 2000).Select(number => $"line {number}").ToArray();
+        var after = before.ToList();
+        after[39] = "first change";
+        after[1940] = "second change";
+        after.Insert(100, "inserted line");
+        var diff = FileDiff.Build("file.cs", "HEAD deadbeef", string.Join('\n', before), string.Join('\n', after));
+        var rows = diff.Unified.ReplaceLineEndings("\n").Split('\n');
+        Assert.Equal(3, rows.Count(line => line.StartsWith("@@", StringComparison.Ordinal)));
+        Assert.Equal(["-line 40", "-line 1941"], rows.Where(row => row.StartsWith('-') && !row.StartsWith("---", StringComparison.Ordinal)));
+        Assert.Equal(["+first change", "+inserted line", "+second change"],
+            rows.Where(row => row.StartsWith('+') && !row.StartsWith("+++", StringComparison.Ordinal)));
+        Assert.DoesNotContain("line 1000", diff.Before);
+        Assert.DoesNotContain("line 1000", diff.After);
+        var quote = DiffComment.Capture("file.cs", "workspace", diff, "unified diff rows", diff.Unified, 0, 0).Quote;
+        Assert.Contains("+second change", quote);
+        Assert.DoesNotContain("line 1000", quote);
+    }
+
+    [Fact]
+    public void AComparisonOverTheBudgetDoesNotFabricateAPatch()
+    {
+        var before = string.Join('\n', Enumerable.Range(1, 2000).Select(number => $"old {number}"));
+        var after = string.Join('\n', Enumerable.Range(1, 2000).Select(number => $"new {number}"));
+        var error = Assert.Throws<IOException>(() => FileDiff.Build("file.cs", "HEAD deadbeef", before, after));
+        Assert.Contains("too complex to preview accurately", error.Message);
+    }
+
     [Theory]
     [InlineData(null, "new\n", "new file", "--- /dev/null", "+++ b/file.cs", "@@ -0,0 +1,1 @@")]
     [InlineData("old\n", null, "deleted file", "--- a/file.cs", "+++ /dev/null", "@@ -1,1 +0,0 @@")]

@@ -364,18 +364,22 @@ internal sealed class FilePreview : Border, IDisposable
             }
             var value = excerpt;
             var scope = version;
+            var truncated = excerpt.Length > MaxQuoteCharacters;
             if (ReferenceEquals(body.Content, text) && activePage is { } page)
             {
                 var document = text.Document;
                 var caretLine = document.GetLineByOffset(text.CaretOffset);
                 var start = text.SelectionLength == 0 ? caretLine.Offset : text.SelectionStart;
-                var end = text.SelectionLength == 0 ? caretLine.EndOffset : start + text.SelectionLength;
-                value = document.GetText(start, Math.Min(end - start, 120_000));
+                var requestedEnd = text.SelectionLength == 0 ? caretLine.EndOffset : start + text.SelectionLength;
+                var end = start + Math.Min(requestedEnd - start, MaxQuoteCharacters);
+                truncated = end < requestedEnd;
+                value = document.GetText(start, end - start);
                 var first = page.FirstLine + document.GetLineByOffset(start).LineNumber - 1;
                 var last = page.FirstLine + document.GetLineByOffset(Math.Max(start, end - 1)).LineNumber - 1;
                 scope = first == last ? $"line {first} · file on disk" : $"lines {first}–{last} · file on disk";
             }
-            Submit(new(to, $"Review {file} ({scope}):\n\n{value[..Math.Min(value.Length, 120_000)]}\n\n", question));
+            if (truncated) scope += " · excerpt truncated";
+            Submit(new(to, $"Review {file} ({scope}):\n\n{value[..Math.Min(value.Length, MaxQuoteCharacters)]}\n\n", question));
         }
 
         void Submit(FileReviewRequest request)
@@ -489,6 +493,7 @@ internal sealed class FilePreview : Border, IDisposable
             catch (Exception error) when (IsReadError(error))
             {
                 if (ct.IsCancellationRequested) return;
+                if (mode != PreviewMode.Source && changes is null) body.Content = null;
                 status.Text = error.Message;
                 choose.IsVisible = true;
             }
@@ -571,6 +576,7 @@ internal sealed class FilePreview : Border, IDisposable
         target.Inlines = inlines;
     }
 
+    internal const int MaxQuoteCharacters = 120_000;
     private enum PreviewMode { Source, Unified, Split }
 
     private static SelectableTextBlock SplitColumn() => new DiffText { TextWrapping = TextWrapping.NoWrap, Classes = { "code" } };

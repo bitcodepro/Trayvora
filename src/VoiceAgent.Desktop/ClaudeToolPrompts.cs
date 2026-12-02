@@ -10,6 +10,7 @@ internal static class ClaudeToolPrompts
     private sealed record FollowUp(Guid Id, string Text, CancellationToken Token)
     {
         public TaskCompletionSource Receipt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int SendOrder { get; set; }
     }
 
     public static async Task<bool> RunAsync(TextWriter stdin, TextReader stdout, string prompt, ClaudeStreamParser parser,
@@ -38,6 +39,8 @@ internal static class ClaudeToolPrompts
         var inbox = Channel.CreateUnbounded<FollowUp>(new UnboundedChannelOptions { SingleReader = true });
         var awaitingResult = new Dictionary<Guid, FollowUp>();
         var previousResults = new List<string>();
+        var sentUpdates = 0;
+        var firstResultSeen = false;
         Task? pickupDeadline = null;
         async Task SendFollowUp(string text, CancellationToken token)
         {
@@ -97,6 +100,7 @@ internal static class ClaudeToolPrompts
                 {
                     available = inbox.Reader.WaitToReadAsync(lifetime.Token).AsTask();
                     if (update.Token.IsCancellationRequested) continue;
+                    update.SendOrder = sentUpdates++;
                     awaitingResult.Add(update.Id, update);
                     await WriteAsync(new { type = "user", uuid = update.Id, priority = "next", client_composed = true,
                         message = new { role = "user", content = update.Text }, parent_tool_use_id = (string?)null, session_id = "" }).ConfigureAwait(false);
@@ -122,6 +126,7 @@ internal static class ClaudeToolPrompts
                 catch (JsonException) { parser.Accept(line); next = stdout.ReadLineAsync(ct).AsTask(); continue; }
                 var type = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("type", out var kind) ? kind.ToString() : "";
                 if (type == "user" && data.TryGetProperty("uuid", out var replay)) Acknowledge(replay, answered: false);
+                if (firstResultSeen && (type is "assistant" or "stream_event")) pickupDeadline = null;
                 if (type is "result" or "assistant" or "stream_event")
                 {
                     if (data.TryGetProperty("user_message_uuids", out var ids) && ids.ValueKind == JsonValueKind.Array)
@@ -174,13 +179,16 @@ internal static class ClaudeToolPrompts
                     if (type == "result")
                     {
                         if (interruptId is not null || parser.Failed || awaitingResult.Count == 0) break;
-                        // Legacy versions only acknowledge stdin by replaying the user message.
-                        if (!data.TryGetProperty("user_message_uuids", out _) && !data.TryGetProperty("user_message_uuid", out _))
+                        // The first uncorrelated result belongs to the initial prompt. A replay only confirms receipt.
+                        if (firstResultSeen && !data.TryGetProperty("user_message_uuids", out _) &&
+                            !data.TryGetProperty("user_message_uuid", out _) &&
+                            awaitingResult.Values.MinBy(update => update.SendOrder) is { } completed &&
+                            completed.Receipt.Task.IsCompletedSuccessfully)
                         {
-                            foreach (var id in awaitingResult.Where(pair => pair.Value.Receipt.Task.IsCompletedSuccessfully).Select(pair => pair.Key).ToArray())
-                                awaitingResult.Remove(id);
+                            awaitingResult.Remove(completed.Id);
                             if (awaitingResult.Count == 0) break;
                         }
+                        firstResultSeen = true;
                         if (!string.IsNullOrWhiteSpace(parser.Result)) previousResults.Add(parser.Result);
                         pickupDeadline = Task.Delay(TimeSpan.FromSeconds(30), lifetime.Token);
                     }

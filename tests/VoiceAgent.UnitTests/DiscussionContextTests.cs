@@ -38,6 +38,17 @@ public sealed class DiscussionContextTests
     }
 
     [Fact]
+    public void LongDiffQuoteKeepsOnlyItsActualRowsAndMarksTruncation()
+    {
+        var shown = string.Concat(Enumerable.Repeat(new string('x', 99) + "\n", 1201));
+        var diff = FileDiff.Build("app.cs", "abc123", "", "change");
+        var note = DiffComment.Capture("app.cs", "workspace", diff, "unified diff rows", shown, 0, shown.Length);
+        Assert.Equal((1, 1200, 120_000, true), (note.FirstLine, note.LastLine, note.Excerpt.Length, note.Truncated));
+        Assert.Contains("1–1200", note.Quote);
+        Assert.Contains("excerpt truncated", note.Quote);
+    }
+
+    [Fact]
     public void CatchupLinksOnlyNewEventsToOriginalMessages()
     {
         var room = new DiscussionRoom();
