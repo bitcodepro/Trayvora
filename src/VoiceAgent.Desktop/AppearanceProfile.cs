@@ -1,11 +1,32 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace VoiceAgent.Desktop;
 
-internal sealed record ThemeLook(Dictionary<string, string>? Colors = null, Dictionary<string, TextLook>? Text = null)
+internal sealed record ThemeLook(
+    Dictionary<string, string>? Colors = null,
+    Dictionary<string, TextLook>? Text = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UseDefaultPrimaryInk = false)
 {
     internal TextLook Look(string role) => Text?.GetValueOrDefault(role) ?? new();
+
+    // Preserve the primary button ink from profiles saved before Midnight until it is explicitly reset.
+    internal string? Color(string role) =>
+        Colors?.GetValueOrDefault(role) ??
+        (role == "primary-ink" && !UseDefaultPrimaryInk ? Colors?.GetValueOrDefault("on-accent") : null);
+
+    internal ThemeLook WithColor(string role, string? value)
+    {
+        var colors = new Dictionary<string, string>(Colors ?? [], StringComparer.Ordinal);
+        if (value is null) colors.Remove(role);
+        else colors[role] = value;
+        return this with
+        {
+            Colors = colors,
+            UseDefaultPrimaryInk = role == "primary-ink" ? value is null : UseDefaultPrimaryInk,
+        };
+    }
 }
 
 internal static class AppearanceProfile
@@ -19,29 +40,32 @@ internal static class AppearanceProfile
 
     internal static readonly IReadOnlyDictionary<string, (string Dark, string Light)> Palette = new Dictionary<string, (string Dark, string Light)>(StringComparer.Ordinal)
     {
-        ["#0E1016"] = ("#15171B", "#F7F8F5"), ["#12141C"] = ("#181B20", "#EAEFE9"),
-        ["#171A24"] = ("#1D2026", "#FFFFFF"), ["#1F2330"] = ("#242830", "#EDF2EC"),
-        ["#272C3B"] = ("#2B313B", "#DFEAE2"), ["#2A2F3E"] = ("#373F4B", "#CFDAD2"),
-        ["#E9ECF5"] = ("#E7EAF1", "#203029"), ["#8E96AB"] = ("#A9B3C3", "#4D6457"),
-        ["#5E667A"] = ("#8D99AC", "#5B6F62"), ["#7C8CFF"] = ("#8AB5FF", "#09744F"),
-        ["#262B4D"] = ("#283C58", "#D9EFE0"), ["#F0627A"] = ("#F58E9F", "#A12441"),
+        ["#0E1016"] = ("#15161D", "#F7F8F5"), ["#12141C"] = ("#1A1C24", "#EAEFE9"),
+        ["#171A24"] = ("#20222B", "#FFFFFF"), ["#1F2330"] = ("#272935", "#EDF2EC"),
+        ["#272C3B"] = ("#303341", "#DFEAE2"), ["#2A2F3E"] = ("#393C49", "#CFDAD2"),
+        ["#E9ECF5"] = ("#EEF0F7", "#203029"), ["#8E96AB"] = ("#B7BDCD", "#4D6457"),
+        ["#5E667A"] = ("#9DA4BA", "#5B6F62"), ["#7C8CFF"] = ("#A0ACFF", "#09744F"),
+        ["#262B4D"] = ("#2D324A", "#D9EFE0"), ["#F0627A"] = ("#F58E9F", "#A12441"),
         ["#4FD1A1"] = ("#76CCA9", "#116F4A"), ["#F5B65C"] = ("#E8BD79", "#855300"),
         ["#6EA8FF"] = ("#9ABCFF", "#136A68"), ["#F19A6B"] = ("#EFAB86", "#9A481E"),
         ["#B7BDCD"] = ("#CDD5E3", "#354F41"), ["#C9CEDD"] = ("#E3E9F2", "#354F41"),
-        ["#3A4054"] = ("#465162", "#A5BAAC"), ["#2F3546"] = ("#303848", "#CADFD2"),
-        ["#2D3360"] = ("#33486A", "#C7E7D4"), ["#12151E"] = ("#171B22", "#F7F9F6"),
-        ["#151924"] = ("#1E232C", "#F1F5F1"), ["#141720"] = ("#1A202B", "#F4F7F3"),
-        ["#3D4785"] = ("#425A84", "#9ED6B7"), ["#919FFF"] = ("#A7CAFF", "#076344"),
-        ["#6B7AF0"] = ("#6F9BE8", "#055337"), ["#0E1130"] = ("#111B2C", "#FFFFFF"),
+        ["#3A4054"] = ("#494D60", "#A5BAAC"), ["#2F3546"] = ("#363A4B", "#CADFD2"),
+        ["#2D3360"] = ("#3D4259", "#C7E7D4"), ["#12151E"] = ("#1C1E27", "#F7F9F6"),
+        ["#151924"] = ("#252733", "#F1F5F1"), ["#141720"] = ("#21232E", "#F4F7F3"),
+        ["#3D4785"] = ("#424D78", "#9ED6B7"), ["#919FFF"] = ("#535FAE", "#076344"),
+        ["#6B7AF0"] = ("#464F90", "#055337"), ["#0E1130"] = ("#10182C", "#FFFFFF"),
         ["#F6DECE"] = ("#4B352B", "#F6DECE"),
         ["#E7F4EB"] = ("#233D31", "#E7F4EB"), ["#F9E6E0"] = ("#402C29", "#F9E6E0"),
-        ["#192D29"] = ("#181B21", "#192D29"), ["#EAF5EC"] = ("#E2E8F2", "#EAF5EC"),
-        ["#ADBCB2"] = ("#9DAABC", "#ADBCB2"), ["#30473B"] = ("#263B59", "#30473B"), ["#C4F29E"] = ("#9ABDFA", "#C4F29E"),
+        ["#192D29"] = ("#191B23", "#192D29"), ["#EAF5EC"] = ("#EEF0F7", "#EAF5EC"),
+        ["#ADBCB2"] = ("#B9BED0", "#ADBCB2"), ["#30473B"] = ("#303344", "#30473B"), ["#C4F29E"] = ("#A0ACFF", "#C4F29E"),
+        ["primary-ink"] = ("#F7FAFF", "#FFFFFF"), ["workspace-outline"] = ("#818ED8", "#CFDAD2"),
+        ["ambient-cyan"] = ("#9EABFF", "#08746E"), ["ambient-violet"] = ("#B6B6FF", "#6D49A3"),
+        ["tip-blue"] = ("#22242D", "#FFFFFF"), ["tip-violet"] = ("#23252F", "#FFFFFF"), ["tip-teal"] = ("#21232D", "#FFFFFF"),
         ["#0B0D13"] = ("#0B0D13", "#EFF1F4"), ["#D7DCEB"] = ("#D7DCEB", "#293347"), ["#F2C79A"] = ("#F2C79A", "#884C19"),
         ["#2A1A22"] = ("#2A1A22", "#F9E6E9"), ["#5A2635"] = ("#5A2635", "#DAAEB9"),
         ["#FFC2CC"] = ("#FFC2CC", "#782039"), ["#FF9DAE"] = ("#FF9DAE", "#902640"), ["#173A2E"] = ("#173A2E", "#DDF1E5"),
-        ["menu-bg"] = ("#242830", "#EDF2EC"), ["menu-hover"] = ("#2B313B", "#DFEAE2"),
-        ["dropdown-bg"] = ("#242830", "#EDF2EC"), ["dropdown-hover"] = ("#2B313B", "#DFEAE2"),
+        ["menu-bg"] = ("#21232E", "#EDF2EC"), ["menu-hover"] = ("#343849", "#DFEAE2"),
+        ["dropdown-bg"] = ("#21232E", "#EDF2EC"), ["dropdown-hover"] = ("#343849", "#DFEAE2"),
     };
     internal static readonly IReadOnlyDictionary<string, string> ColorRoles = new Dictionary<string, string>(StringComparer.Ordinal)
     {
@@ -56,6 +80,9 @@ internal static class AppearanceProfile
         ["accent-hover"] = "#919FFF", ["accent-strong"] = "#6B7AF0", ["on-accent"] = "#0E1130",
         ["workspace-rail"] = "#192D29", ["rail-text"] = "#EAF5EC", ["rail-muted"] = "#ADBCB2",
         ["rail-selected"] = "#30473B", ["rail-accent"] = "#C4F29E",
+        ["primary-ink"] = "primary-ink", ["workspace-outline"] = "workspace-outline",
+        ["ambient-cyan"] = "ambient-cyan", ["ambient-violet"] = "ambient-violet",
+        ["tip-blue"] = "tip-blue", ["tip-violet"] = "tip-violet", ["tip-teal"] = "tip-teal",
         ["code-bg"] = "#0B0D13", ["code-text"] = "#D7DCEB", ["inline-code"] = "#F2C79A",
         ["error-bg"] = "#2A1A22", ["error-border"] = "#5A2635", ["error-text"] = "#FFC2CC",
         ["error-heading"] = "#FF9DAE", ["success-bg"] = "#173A2E",

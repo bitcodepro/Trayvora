@@ -81,15 +81,16 @@ internal sealed partial class DiscussionWindow
         {
             mode.Classes.Add("workbench-mode");
             mode.FontSize = 12;
-            mode.Padding = new Thickness(10, 4);
-            mode.CornerRadius = new CornerRadius(7);
+            mode.Padding = new Thickness(12, 3);
+            mode.MinHeight = 26;
+            mode.CornerRadius = new CornerRadius(5);
             mode.BorderThickness = new Thickness(1);
         }
         SetInputModeSelection();
         return new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(3), Background = TrayvoraTheme.Elevated, Margin = new Thickness(12, 0, 12, 0),
+            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(2), Background = TrayvoraTheme.Surface, Margin = new Thickness(11, 0, 11, 0),
             Child = new StackPanel
             {
                 Orientation = Orientation.Horizontal, Spacing = 3,
@@ -112,7 +113,7 @@ internal sealed partial class DiscussionWindow
         static void Select(ToggleButton toggle, bool selected)
         {
             toggle.IsChecked = selected;
-            toggle.Background = selected ? TrayvoraTheme.AccentSoft : TrayvoraTheme.Elevated;
+            toggle.Background = selected ? TrayvoraTheme.SelectedFill : TrayvoraTheme.Elevated;
             toggle.BorderBrush = selected ? TrayvoraTheme.Accent : TrayvoraTheme.Border;
             toggle.Foreground = selected ? TrayvoraTheme.Text : TrayvoraTheme.Muted;
         }
@@ -324,7 +325,7 @@ internal sealed partial class DiscussionWindow
         _runCommand.IsEnabled = _commandInput.IsEnabled = _commandChoices.IsEnabled = false;
         UpdateComposer();
         _status.Text = $"Running {name}…";
-        string nextInput = "/";
+        string nextInput = "";
         string? workspace = null;
         string? mcpProfile = null;
         try

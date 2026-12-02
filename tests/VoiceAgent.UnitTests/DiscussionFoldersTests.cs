@@ -167,7 +167,7 @@ public sealed partial class DesktopEventsTests
             Assert.True(arrow.TryFindResource("TreeViewItemCollapsedChevronPathData", out var collapsedChevron));
             Assert.Same(collapsedChevron, arrow.Data);
             Assert.NotSame(expandedChevron, arrow.Data);
-            var search = view.GetLogicalDescendants().OfType<TextBox>().Single(box => box.PlaceholderText == "Search sessions and messages");
+            var search = view.GetLogicalDescendants().OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "Search sessions and messages");
             search.Text = "Find this after a move";
             WaitForButton(view, original.Title);
             Assert.True(store.ReadFolders().Folders[backend].Collapsed);
@@ -184,9 +184,25 @@ public sealed partial class DesktopEventsTests
             created.Messages.Add(new(DiscussionMember.Boss, DiscussionMember.Codex, shared, DateTimeOffset.Now));
             store.Save(created);
 
+            Button HoverTrash(string name, string label)
+            {
+                var row = Assert.IsAssignableFrom<Grid>(WaitForButton(view, name).Parent);
+                var trash = Assert.Single(row.Children.OfType<Button>(), button => AutomationProperties.GetName(button) == label);
+                Assert.True(composer.Focus());
+                using var pointer = new Pointer(3, PointerType.Mouse, isPrimary: true);
+                void Hover(RoutedEvent pointerEvent) => row.RaiseEvent(new PointerEventArgs(pointerEvent, row, pointer, row, default, 0,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.Other), KeyModifiers.None));
+                Hover(InputElement.PointerExitedEvent);
+                Assert.False(trash.IsVisible);
+                Hover(InputElement.PointerEnteredEvent);
+                Assert.True(trash.IsVisible);
+                return trash;
+            }
+
             void FolderAction(string folder, string action)
             {
-                var menu = Assert.IsType<MenuFlyout>(WaitForButton(view, folder).ContextFlyout);
+                var trash = HoverTrash(folder, "Delete folder");
+                var menu = Assert.IsType<MenuFlyout>(trash.Flyout);
                 var item = Assert.Single(menu.Items.OfType<MenuItem>(), candidate => Equals(candidate.Header, action));
                 item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             }
@@ -230,6 +246,64 @@ public sealed partial class DesktopEventsTests
             Assert.False(File.Exists(copy));
             Assert.True(File.Exists(shared));
             Assert.True(File.Exists(sourceFile));
+
+            var previousRoom = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            WaitForButton(view, "New discussion tab").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var spare = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            var title = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => AutomationProperties.GetName(box) == "Discussion title");
+            title.Text = "Disposable discussion";
+            Assert.True(composer.Focus());
+            WaitForButton(view, previousRoom.Title).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => view.CurrentRoom?.Id == previousRoom.Id);
+            composer.Text = "Keep the active draft";
+
+            var deleteDiscussion = HoverTrash("Disposable discussion", "Delete discussion");
+            void ConfirmDiscussion(string action) => Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, action)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            deleteDiscussion.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(),
+                text => text.IsEffectivelyVisible && text.Text?.Contains("Delete “Disposable discussion”") == true);
+            ConfirmDiscussion("Keep");
+            Assert.Equal(spare.Id, store.ReadRoom(spare.Id).Id);
+
+            var reopenSpare = WaitForButton(view, spare.Title);
+            var returnToActive = WaitForButton(view, previousRoom.Title);
+            reopenSpare.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => view.CurrentRoom?.Id == spare.Id);
+            var targetFolder = Directory.CreateDirectory(Path.Combine(store.Directory, "attachments", spare.Id.ToString("N")));
+            var inFlight = Path.Combine(targetFolder.FullName, "in-flight.txt");
+            var attemptedDuringCopy = false;
+            void TryDeleteWhileCopying()
+            {
+                if (!view.Attachments.Copying || attemptedDuringCopy) return;
+                attemptedDuringCopy = true;
+                returnToActive.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(previousRoom.Id, view.CurrentRoom?.Id);
+                deleteDiscussion.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.False(Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
+                    button => Equals(button.Content, "Delete session")).IsEffectivelyVisible);
+                Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text =>
+                    text.IsEffectivelyVisible && text.Text == "Finish or stop activity in this discussion before deleting it.");
+                Assert.Equal(spare.Id, store.ReadRoom(spare.Id).Id);
+            }
+
+            using (File.Open(inFlight, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                view.Attachments.Changed += TryDeleteWhileCopying;
+                try { Pump(view.Attachments.AddFilesAsync([sourceFile])); }
+                finally { view.Attachments.Changed -= TryDeleteWhileCopying; }
+            }
+            Assert.True(attemptedDuringCopy);
+            Assert.True(File.Exists(inFlight));
+            Assert.False(view.Attachments.Copying);
+
+            deleteDiscussion.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ConfirmDiscussion("Delete session");
+            Pump(view.PendingSaves);
+            Assert.Equal([previousRoom.Id], store.ListHeaders().Select(room => room.Id));
+            Assert.False(File.Exists(inFlight));
+            Assert.Equal(previousRoom.Id, view.CurrentRoom?.Id);
+            Assert.Equal("Keep the active draft", composer.Text);
         }
         finally
         {

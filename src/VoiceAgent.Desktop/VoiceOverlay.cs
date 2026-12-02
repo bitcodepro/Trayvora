@@ -319,7 +319,7 @@ internal sealed class VoiceOverlay : Window
         responseDock.Children.Add(_feed);
         var response = new Border
         {
-            Background = TrayvoraTheme.Sidebar, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
+            Background = TrayvoraTheme.SidebarFill, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(16), Padding = new Thickness(16, 14, 8, 12), MinHeight = 260, Child = responseDock,
         };
         TrayvoraTheme.StyleControls(_mode, _clearQuestions);
@@ -640,7 +640,7 @@ internal sealed class VoiceOverlay : Window
         composerActions.Children.AddRange([_record, templates, _status, _cancel, _send]);
         var composerBox = new Border
         {
-            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
+            Background = TrayvoraTheme.ComposerFill, BorderBrush = TrayvoraTheme.WorkspaceOutline, BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(18), Padding = new Thickness(14, 10, 10, 10),
             Child = new StackPanel { Spacing = 8, Children = { _transcript, _progress, composerActions } },
         };

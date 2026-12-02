@@ -163,7 +163,7 @@ internal static class AppearanceMcp
         object Theme(bool light) => new
         {
             colors = AppearanceProfile.ColorRoles.Keys.ToDictionary(key => key,
-                key => options.Theme(light).Colors?.GetValueOrDefault(key) ?? AppearanceProfile.DefaultColor(key, light)),
+                key => options.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light)),
             typography = AppearanceProfile.Roles.ToDictionary(role => role.Id, role => options.Look(light, role.Id)),
         };
         return new { activeTheme = AppearanceProfile.Mode(directory, options), allowChanges = AppearanceProfile.CanWrite(directory), dark = Theme(false), light = Theme(true) };
@@ -175,7 +175,6 @@ internal static class AppearanceMcp
         if (mode is not ("dark" or "light")) throw new ArgumentException("Theme must be 'dark' or 'light'.");
         var light = mode == "light";
         var theme = current.Theme(light);
-        var colors = new Dictionary<string, string>(theme.Colors ?? [], StringComparer.Ordinal);
         var typography = new Dictionary<string, TextLook>(theme.Text ?? [], StringComparer.Ordinal);
         var activate = false;
         foreach (var property in patch.EnumerateObject())
@@ -191,8 +190,7 @@ internal static class AppearanceMcp
                     foreach (var entry in property.Value.EnumerateObject())
                     {
                         if (!AppearanceProfile.ColorRoles.ContainsKey(entry.Name)) throw new ArgumentException("Unknown palette key. Read get_appearance.");
-                        if (entry.Value.ValueKind == JsonValueKind.Null) colors.Remove(entry.Name);
-                        else colors[entry.Name] = Color(entry.Value);
+                        theme = theme.WithColor(entry.Name, entry.Value.ValueKind == JsonValueKind.Null ? null : Color(entry.Value));
                     }
                     break;
                 case "typography" when property.Value.ValueKind == JsonValueKind.Object:
@@ -223,7 +221,7 @@ internal static class AppearanceMcp
                     throw new ArgumentException("Invalid appearance property.");
             }
         }
-        var result = current.WithTheme(light, new ThemeLook(colors, typography));
+        var result = current.WithTheme(light, theme with { Text = typography });
         return activate ? result with { ActiveTheme = mode } : result;
     }
 

@@ -35,7 +35,7 @@ internal sealed partial class DiscussionWindow
     {
         var root = new Button
         {
-            Content = new TextBlock { Text = "DISCUSSIONS", FontSize = 10, LetterSpacing = 1.3, FontWeight = FontWeight.SemiBold, Foreground = RailMuted },
+            Content = new TextBlock { Text = "SESSIONS", FontSize = 10, LetterSpacing = 1.3, FontWeight = FontWeight.SemiBold, Foreground = RailMuted },
         };
         RailButton(root);
         AutomationProperties.SetName(root, "Discussions root");
@@ -49,7 +49,7 @@ internal sealed partial class DiscussionWindow
         };
         EnableDiscussionDrop(root, Guid.Empty);
 
-        var add = new Button { Content = "New folder" };
+        var add = new Button { Content = ComposerIcon("\uE8F4") };
         RailButton(add);
         AutomationProperties.SetName(add, "New folder");
         ToolTip.SetTip(add, "New folder (F7)");
@@ -295,6 +295,7 @@ internal sealed partial class DiscussionWindow
                 },
             },
         };
+        TrayvoraTheme.Apply(dialog);
         cancel.Click += (_, _) => dialog.Close(false);
         delete.Click += (_, _) => dialog.Close(true);
         dialog.Opened += (_, _) => cancel.Focus();
@@ -338,22 +339,24 @@ internal sealed partial class DiscussionWindow
         }
     }
 
-    private void UpdateFolderRow(Button row, Guid id, bool searching)
+    private void UpdateFolderRow(Button row, Guid id, bool searching, int discussions)
     {
         var folder = _folderLayout.Folders[id];
         var expanded = searching || !folder.Collapsed;
-        var content = (StackPanel)row.Content!;
+        var content = (Grid)row.Content!;
         TrayvoraTheme.SetTreeChevron((PathIcon)content.Children[0], expanded);
         ((Avalonia.Controls.Shapes.Path)content.Children[1]).Data = expanded ? OpenFolderOutline.Value : FolderOutline.Value;
         ((TextBlock)content.Children[2]).Text = folder.Name;
+        ((TextBlock)content.Children[3]).Text = discussions.ToString(System.Globalization.CultureInfo.CurrentCulture);
         ToolTip.SetTip(row, _folderLayout.FolderPath(id));
         TrayvoraTheme.SetSelected(row, _selectedDiscussionRows?.Contains(new(id, IsFolder: true)) ?? (_selectedFolder == id));
         AutomationProperties.SetName(row, folder.Name);
     }
 
-    private Button CreateFolderRow(Guid id)
+    private DiscussionSidebarRow CreateFolderRow(Guid id)
     {
-        var label = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis };
+        var label = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        var count = new TextBlock { FontSize = 11, Foreground = RailMuted, VerticalAlignment = VerticalAlignment.Center };
         var glyph = new Avalonia.Controls.Shapes.Path
         {
             Stroke = RailMuted, StrokeThickness = 1.1, Stretch = Stretch.Uniform,
@@ -365,7 +368,12 @@ internal sealed partial class DiscussionWindow
             VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
         };
         var key = new DiscussionRowKey(id, IsFolder: true);
-        var row = new Button { Tag = key, Content = TrayvoraTheme.Row(arrow, glyph, label) };
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto"), ColumnSpacing = 6 };
+        Grid.SetColumn(glyph, 1);
+        Grid.SetColumn(label, 2);
+        Grid.SetColumn(count, 3);
+        header.Children.AddRange([arrow, glyph, label, count]);
+        var row = new Button { Tag = key, Content = header, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         RailButton(row);
         row.Click += (_, _) =>
         {
@@ -392,14 +400,59 @@ internal sealed partial class DiscussionWindow
         } };
         AddMoveMenu(menu, new(id, IsFolder: true));
         menu.Items.Add(new Separator());
-        menu.Items.Add(Action("Remove folder only", () => RemoveFolder(id)));
-        var delete = new MenuItem { Header = "Delete folder and contents", Foreground = TrayvoraTheme.Danger };
-        delete.Click += async (_, _) => await DeleteDiscussionFolderAsync(id);
-        menu.Items.Add(delete);
+        AddFolderDeletionOptions(menu, id);
         row.ContextFlyout = menu;
         ConfigureDiscussionRowInput(row, key);
         EnableDiscussionDrop(row, id);
-        return row;
+        var deletion = new MenuFlyout();
+        AddFolderDeletionOptions(deletion, id);
+        var container = new DiscussionSidebarRow(row, "Delete folder");
+        container.Delete.Flyout = deletion;
+        return container;
+    }
+
+    private void AddFolderDeletionOptions(MenuFlyout menu, Guid id)
+    {
+        var remove = new MenuItem { Header = "Remove folder only" };
+        remove.Click += (_, _) => RemoveFolder(id);
+        var delete = new MenuItem { Header = "Delete folder and contents", Foreground = TrayvoraTheme.Danger };
+        delete.Click += async (_, _) => await DeleteDiscussionFolderAsync(id);
+        menu.Items.Add(remove);
+        menu.Items.Add(delete);
+    }
+
+    private sealed class DiscussionSidebarRow : Grid
+    {
+        private bool _hovered;
+        public Button Primary { get; }
+        public Button Delete { get; }
+        public DiscussionRowKey Key => (DiscussionRowKey)Primary.Tag!;
+
+        public DiscussionSidebarRow(Button primary, string deleteLabel)
+        {
+            Primary = primary;
+            Primary.Padding = new Thickness(9, 5, 30, 5);
+            Delete = new Button
+            {
+                Content = ComposerIcon("\uE74D"), Width = 25, Height = 24, MinHeight = 0,
+                Padding = new Thickness(0), CornerRadius = new CornerRadius(5),
+                Foreground = TrayvoraTheme.Danger, Margin = new Thickness(0, 0, 3, 0),
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = false,
+            };
+            TrayvoraTheme.Ghost(Delete);
+            AutomationProperties.SetName(Delete, deleteLabel);
+            ToolTip.SetTip(Delete, deleteLabel);
+            Children.AddRange([Primary, Delete]);
+            PointerEntered += (_, _) => { _hovered = true; UpdateDeleteVisibility(); };
+            PointerExited += (_, _) => { _hovered = false; UpdateDeleteVisibility(); };
+            PropertyChanged += (_, args) =>
+            {
+                if (args.Property == IsKeyboardFocusWithinProperty) UpdateDeleteVisibility();
+            };
+        }
+
+        private void UpdateDeleteVisibility() => Delete.IsVisible = _hovered || IsKeyboardFocusWithin;
     }
 
     private bool CanMoveDiscussion(IReadOnlyList<DiscussionRowKey> keys, Guid destination) =>
@@ -478,7 +531,7 @@ internal sealed partial class DiscussionWindow
         var toggle = args.Key == Key.Space && modifiers == KeyModifiers.Control;
         if (!toggle && args.Key is not (Key.Up or Key.Down)) return;
 
-        var rows = _roomRows.Children.OfType<Button>().ToArray();
+        var rows = DiscussionRowButtons().ToArray();
         var index = Array.IndexOf(rows, row);
         if (index < 0) return;
         args.Handled = true;
@@ -520,7 +573,7 @@ internal sealed partial class DiscussionWindow
                 start = null;
                 args.Handled = true;
                 row.Focus(NavigationMethod.Pointer, args.KeyModifiers);
-                SelectDiscussionRows(_roomRows.Children.OfType<Button>().ToArray(), key, selectionModifiers);
+                SelectDiscussionRows(DiscussionRowButtons().ToArray(), key, selectionModifiers);
                 return;
             }
             start = args;

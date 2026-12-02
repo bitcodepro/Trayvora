@@ -56,6 +56,7 @@ public sealed partial class DesktopEventsTests
                 VerifyWorkbenchPreview();
                 VerifySettingsCategories();
                 VerifyAppearanceReload();
+                VerifyPrimaryButtonAppearance();
                 VerifyCommandMode();
                 VerifyCodexCommandMode();
                 VerifyTerminalReplacement();
@@ -217,10 +218,90 @@ public sealed partial class DesktopEventsTests
             signedIn = true;
             view.RefreshAgentPresence(force: true);
             WaitForButton(view, "Codex ready");
-            Click("Collapse discussions");
-            Click("Collapse file explorer");
-            Click("Expand discussions");
-            Click("Expand file explorer");
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "Ready to work with multiple agents");
+            var sharedBrief = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Shared brief"));
+            Assert.Empty(store.ReadRoom(room.Id).Messages);
+            Assert.True(sharedBrief.IsEffectivelyVisible);
+            sharedBrief.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var briefEditor = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(),
+                box => box.PlaceholderText == "Shared goal, constraints and decisions for both agents");
+            Assert.True(briefEditor.IsEffectivelyVisible);
+            const string brief = "Prepare the plan before editing anything.";
+            briefEditor.Text = brief;
+            PumpUntil(() => store.ReadRoom(room.Id).Brief == brief);
+            var savedBrief = store.ReadRoom(room.Id);
+            Assert.Equal(brief, savedBrief.Brief);
+            Assert.Empty(savedBrief.Messages);
+            sharedBrief.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
+            var sidebar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-sidebar"));
+            Assert.DoesNotContain(sidebar.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text is "Trayvora" or "T");
+            var heading = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => AutomationProperties.GetName(box) == "Discussion title");
+            Assert.Equal(room.Title, heading.Text);
+            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Context") && button.IsEffectivelyVisible);
+            var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
+            var workspaceExplorer = Assert.Single(view.GetLogicalDescendants().OfType<WorkspaceExplorer>());
+            activity.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(workspaceExplorer.IsEffectivelyVisible);
+            context.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(workspaceExplorer.IsEffectivelyVisible);
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Control });
+            Assert.True(Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box =>
+                AutomationProperties.GetName(box) == "Search sessions and messages").IsFocused);
+
+            Click("Close discussion tab");
+            Assert.Null(view.CurrentRoom);
+            Assert.False(heading.IsEffectivelyVisible);
+            Click(room.Title);
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            Assert.True(heading.IsEffectivelyVisible);
+
+            Button VisiblePanelControl(string name)
+            {
+                var button = WaitForButton(view, name);
+                PumpUntil(() => button.IsEffectivelyVisible && button.Bounds.Width > 0 && button.Bounds.Height > 0);
+                Assert.True(button.IsEffectivelyVisible, $"{name} must remain visible.");
+                Assert.True(button.IsEnabled);
+                Assert.True(button.Bounds.Width > 0 && button.Bounds.Height > 0);
+                return button;
+            }
+            void TogglePanel(string name) => VisiblePanelControl(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            TogglePanel("Collapse discussions");
+            TogglePanel("Collapse file explorer");
+            var toolbar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-header"));
+            var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline")
+                .GetLogicalAncestors().OfType<Grid>().First();
+            Pump(Task.Delay(50));
+            var chatHeight = timeline.Bounds.Height;
+            var toolbarHeight = toolbar.Bounds.Height;
+            Assert.True(toolbarHeight > 0);
+
+            TogglePanel("Collapse header");
+            PumpUntil(() => timeline.Bounds.Height > chatHeight);
+            Assert.False(toolbar.IsEffectivelyVisible);
+            Assert.InRange(timeline.Bounds.Height - chatHeight, toolbarHeight - 1, toolbarHeight + 1);
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<Button>(), button => AutomationProperties.GetName(button) == "Open terminal");
+            VisiblePanelControl("Expand discussions");
+            var reopenContext = VisiblePanelControl("Expand file explorer");
+            var restoreIcon = Assert.Single(Assert.IsType<StackPanel>(reopenContext.Content).Children.OfType<PathIcon>());
+            Assert.Equal(17, restoreIcon.Height);
+            Assert.Equal(17, Assert.IsType<PathIcon>(VisiblePanelControl("Expand discussions").Content).Height);
+            VisiblePanelControl("Expand header");
+
+            TogglePanel("Expand discussions");
+            TogglePanel("Expand file explorer");
+            Assert.False(reopenContext.IsEffectivelyVisible);
+            TogglePanel("Expand header");
+            VisiblePanelControl("Collapse discussions");
+            VisiblePanelControl("Collapse file explorer");
+            VisiblePanelControl("Collapse header");
+
+            window.Width = 900;
+            TogglePanel("Expand file explorer");
+            VisiblePanelControl("Collapse file explorer");
+            window.Width = 1180;
             var codexSearch = view.GetLogicalDescendants().OfType<TextBox>()
                 .Single(box => AutomationProperties.GetName(box) == "Search Codex chats");
             Assert.False(codexSearch.IsEffectivelyVisible);
@@ -228,8 +309,6 @@ public sealed partial class DesktopEventsTests
             Assert.True(codexSearch.IsEffectivelyVisible);
             Click("Configure Codex chat");
             Assert.False(codexSearch.IsEffectivelyVisible);
-            Click("Collapse header");
-            Click("Expand header");
             var explorer = view.GetLogicalDescendants().OfType<WorkspaceExplorer>().Single();
             Assert.True(explorer.IsEffectivelyVisible);
             var editor = view.GetLogicalDescendants().OfType<TextBox>().First(box => box.AcceptsReturn && box.IsEffectivelyVisible);
@@ -327,12 +406,46 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => view.GetLogicalDescendants().OfType<Image>().Any(image => image.Source is not null));
             Assert.Contains(view.GetLogicalDescendants().OfType<Image>(), image => image.Source is not null);
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
-            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Light"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var viewMenu = view.GetLogicalDescendants().OfType<Menu>().Single().Items.OfType<MenuItem>()
+                .Single(item => Equals(item.Header, "View"));
+            viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Light theme"))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Assert.True(TrayvoraTheme.IsLight);
-            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Dark"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Dark theme"))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Assert.False(TrayvoraTheme.IsLight);
+
+            var repository = Directory.CreateDirectory(Path.Combine(folder.FullName, "session-only-repo")).FullName;
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(repository));
+            var nested = Directory.CreateDirectory(Path.Combine(repository, "nested-changes")).FullName;
+            var firstChange = Path.Combine(nested, "a.txt");
+            var secondChange = Path.Combine(nested, "b.txt");
+            File.WriteAllText(firstChange, "first change");
+            File.WriteAllText(secondChange, "second change");
+            workspaceExplorer.SetWorkspace(repository);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Count == 2 && FindFile("nested-changes") is not null);
+            var nestedRow = Assert.IsType<TreeViewItem>(FindFile("nested-changes"));
+            nestedRow.IsExpanded = true;
+            PumpUntil(() => FindFile("a.txt") is not null);
+            var firstChangeRow = Assert.IsType<TreeViewItem>(FindFile("a.txt"));
+            view.OpenExplorerFile(firstChange, repository);
+
+            var showWorkspace = Assert.Single(workspaceExplorer.GetLogicalDescendants().OfType<CheckBox>(),
+                box => Equals(box.Content, "Show session workspace"));
+            showWorkspace.IsChecked = false;
+            Assert.False(nestedRow.IsEffectivelyVisible);
+            Assert.Equal([firstChange, secondChange], workspaceExplorer.ChangedFiles.Select(change => change.Path));
+            var preview = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            var nextChange = Assert.Single(preview.FooterActions.Children.OfType<Button>(), button => Equals(button.Content, "Next change ›"));
+            Assert.True(nextChange.IsEnabled);
+            nextChange.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains(Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>()).GetLogicalDescendants().OfType<TextBlock>(),
+                text => text.Text == "b.txt");
+
+            showWorkspace.IsChecked = true;
+            Assert.True(nestedRow.IsEffectivelyVisible);
+            Assert.True(nestedRow.IsExpanded);
+            Assert.Same(firstChangeRow, FindFile("a.txt"));
             view.Pause();
             Pump(view.PendingSaves);
         }
@@ -682,19 +795,24 @@ public sealed partial class DesktopEventsTests
             Press(Key.Down);
             Press(Key.Down);
             Press(Key.Down);
-            Press(Key.Down);
-            Press(Key.Down);
             Press(Key.Up);
-            Assert.Equal("/effort high", Assert.IsType<CommandChoice>(list.SelectedItem).Command);
+            Assert.Equal("/effort low", Assert.IsType<CommandChoice>(list.SelectedItem).Command);
             Press(Key.Enter);
-            Assert.Equal("/effort high", line.Text);
+            Assert.Equal("/effort low", line.Text);
             Press(Key.Enter);
             Assert.Null(view.CurrentRoom!.ClaudeEffort);
             ReleaseEnter();
             Enter();
             PumpUntil(() => !view.IsRunning);
             Pump(view.PendingSaves);
+            Assert.False(list.IsEffectivelyVisible);
+            Assert.Empty(list.Items);
+            Assert.Equal("", line.Text);
+            line.Text = "/";
+            PumpUntil(() => list.IsEffectivelyVisible);
+            Assert.True(list.IsEffectivelyVisible);
             Run("/model sonnet");
+            Assert.False(list.IsEffectivelyVisible);
 
             line.Text = "/mc";
             PumpUntil(() => list.Items.Count == 1 && list.Items.OfType<CommandChoice>().First().Command == "/mcp");
@@ -713,11 +831,11 @@ public sealed partial class DesktopEventsTests
             Run("/unknown");
             var saved = Assert.Single(store.Load());
             Assert.Equal(chat, saved.Claude);
-            Assert.Equal("high", saved.ClaudeEffort);
+            Assert.Equal("low", saved.ClaudeEffort);
             Assert.Equal("sonnet", saved.ClaudeModel);
             var arguments = new List<string>();
             ClaudeCommands.AddTurnOptions(arguments, saved.ClaudeEffort, saved.ClaudeModel);
-            Assert.Equal(["--effort", "high", "--model", "sonnet"], arguments);
+            Assert.Equal(["--effort", "low", "--model", "sonnet"], arguments);
             Assert.Equal(["mcp list"], calls);
             Assert.Equal(7, saved.Messages.Count);
             Assert.All(saved.Messages, msg => { Assert.NotNull(msg.Command); Assert.Equal(DiscussionMember.Boss, msg.To); });
@@ -822,6 +940,12 @@ public sealed partial class DesktopEventsTests
             ReleaseEnter();
             PumpUntil(() => !view.IsRunning);
             Pump(view.PendingSaves);
+            Assert.False(list.IsEffectivelyVisible);
+            Assert.Empty(list.Items);
+            Assert.Equal("", line.Text);
+            line.Text = "/";
+            PumpUntil(() => list.IsEffectivelyVisible);
+            Assert.True(list.IsEffectivelyVisible);
             var invocation = Assert.Single(calls);
             Assert.Equal(["mcp", "list", "--json"], invocation.Args);
             Assert.Equal(new TerminalContext(workspace, "", firstProfile, true), invocation.Context);

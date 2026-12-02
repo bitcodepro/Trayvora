@@ -1,7 +1,10 @@
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.Media;
+using Avalonia.VisualTree;
 using VoiceAgent.Codex;
 using VoiceAgent.Desktop;
 using Xunit;
@@ -130,15 +133,31 @@ public sealed partial class DesktopEventsTests
             window.Show();
             var rail = workbench.GetLogicalDescendants().OfType<Border>().Single(panel => panel.Classes.Contains("discussion-sidebar"));
             TrayvoraTheme.Select(false);
-            PumpUntil(() => rail.Width == 235);
-            Assert.Equal(235, rail.Width);
-            Assert.Equal(Avalonia.Media.Color.Parse("#181B21"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(rail.Background).Color);
+            PumpUntil(() => rail.Width == 250);
+            Assert.Equal(250, rail.Width);
+            foreach (var agent in new[] { "Codex", "Claude" })
+            {
+                var button = WaitForButton(workbench, $"Configure {agent} chat");
+                var content = Assert.IsType<Grid>(button.Content);
+                var caption = Assert.Single(content.Children.OfType<TextBlock>(), text => text.Text == agent);
+                var chevron = Assert.Single(content.Children.OfType<PathIcon>());
+                PumpUntil(() => chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
+                Assert.True(chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
+                Assert.InRange(Math.Abs(caption.Bounds.Center.Y - chevron.Bounds.Center.Y), 0, 1);
+            }
+            var railFill = Assert.IsAssignableFrom<ISolidColorBrush>(rail.Background);
+            Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.Color);
+            var messages = Assert.Single(workbench.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline");
+            var timeline = messages.GetLogicalAncestors().OfType<Grid>().First();
+            var chat = timeline.GetLogicalAncestors().OfType<Grid>().First(grid => grid.Background is not null);
+            var chatFill = Assert.IsAssignableFrom<ISolidColorBrush>(chat.Background);
+            Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("background", false)), chatFill.Color);
 
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
             {
-                Dark = new(Colors: new() { ["background"] = "#171128" }),
-                Light = new(Colors: new() { ["background"] = "#FFF4E9" },
+                Dark = new(Colors: new() { ["background"] = "#171128", ["workspace-rail"] = "#1F2638" }),
+                Light = new(Colors: new() { ["background"] = "#FFF4E9", ["workspace-rail"] = "#F7EEE6" },
                     Text: new() { ["dropdowns"] = new("Georgia", 18, "#312047") }),
                 ActiveTheme = "light",
             }, agent: true);
@@ -147,10 +166,12 @@ public sealed partial class DesktopEventsTests
             Assert.True(TrayvoraTheme.IsLight);
             Assert.Equal("Georgia", combo.FontFamily.Name);
             Assert.Equal(206, rail.Width);
+            Assert.Equal(Color.Parse("#F7EEE6"), railFill.Color);
             Assert.Equal(18, combo.FontSize);
-            Assert.Equal(Avalonia.Media.Color.Parse("#FFF4E9"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal(Color.Parse("#FFF4E9"), chatFill.Color);
             TrayvoraTheme.Select(false);
-            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal(Color.Parse("#171128"), chatFill.Color);
+            Assert.Equal(Color.Parse("#1F2638"), railFill.Color);
             Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
         }
         finally
@@ -159,6 +180,108 @@ public sealed partial class DesktopEventsTests
             Appearance.Load(null);
             TrayvoraTheme.Select(wasLight);
             directory.Delete(recursive: true);
+        }
+    }
+
+    private static void VerifyPrimaryButtonAppearance()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-primary-theme-");
+        var button = new Button { Content = "Run command" };
+        TrayvoraTheme.Primary(button);
+        var window = new Window { Content = button, Width = 260, Height = 130 };
+        var appStyles = Avalonia.Application.Current!.Styles;
+        var themeStyles = new Avalonia.Styling.Styles();
+        TrayvoraTheme.AddStyles(themeStyles);
+        appStyles.Add(themeStyles);
+        var wasLight = TrayvoraTheme.IsLight;
+        try
+        {
+            Appearance.Load(directory.FullName);
+            window.Show();
+            PumpUntil(() => button.GetVisualDescendants().OfType<ContentPresenter>().Any());
+            var presenter = Assert.Single(button.GetVisualDescendants().OfType<ContentPresenter>(), part => part.Name == "PART_ContentPresenter");
+            presenter.Transitions = null;
+            var state = (IPseudoClasses)button.Classes;
+
+            void CheckStates(Color? savedForeground = null)
+            {
+                foreach (var (hover, pressed) in new[] { (false, false), (true, false), (true, true), (false, true) })
+                {
+                    state.Set(":pointerover", hover);
+                    state.Set(":pressed", pressed);
+                    Pump(Task.Delay(140));
+                    Assert.Same(TrayvoraTheme.OnPrimary, button.Foreground);
+                    var foreground = Assert.IsAssignableFrom<ISolidColorBrush>(presenter.Foreground).Color;
+                    if (savedForeground is { } expected)
+                    {
+                        Assert.Equal(expected, foreground);
+                        continue;
+                    }
+                    Color[] backgrounds = presenter.Background switch
+                    {
+                        ISolidColorBrush solid => [solid.Color],
+                        ILinearGradientBrush gradient => gradient.GradientStops.Select(stop => stop.Color).ToArray(),
+                        _ => throw new InvalidOperationException("Expected a solid color or primary gradient."),
+                    };
+                    Assert.All(backgrounds, background =>
+                    {
+                        var contrast = Contrast(foreground, background);
+                        Assert.True(contrast >= 4.5, $"Primary text contrast was {contrast:F2}:1 (light: {TrayvoraTheme.IsLight}, hover: {hover}, pressed: {pressed}).");
+                    });
+                }
+            }
+
+            TrayvoraTheme.Select(false);
+            CheckStates();
+            TrayvoraTheme.Select(true);
+            CheckStates();
+
+            File.WriteAllText(AppearanceProfile.PathFor(directory.FullName), """
+                {"ActiveTheme":"dark","Dark":{"Colors":{"on-accent":"#DFE8F7"}},"Light":{"Colors":{"on-accent":"#F4E7C0"}}}
+                """);
+            Appearance.Load(directory.FullName);
+            Assert.False(TrayvoraTheme.IsLight);
+            CheckStates(Color.Parse("#DFE8F7"));
+            TrayvoraTheme.Select(true);
+            CheckStates(Color.Parse("#F4E7C0"));
+
+            var card = Appearance.Card();
+            var palette = Assert.Single(card.GetLogicalDescendants().OfType<ComboBox>(), box => box.Items.Contains("Primary Ink"));
+            palette.SelectedItem = "Primary Ink";
+            var color = Assert.Single(palette.GetLogicalParent()!.GetLogicalChildren().OfType<TextBox>());
+            Assert.Equal("#F4E7C0", color.Text);
+            color.Text = "#F6F2E5";
+            CheckStates(Color.Parse("#F6F2E5"));
+
+            Assert.Single(card.GetLogicalDescendants().OfType<Button>(), control => Equals(control.Content, UiLanguage.T("Default color")))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var expected = AppearanceProfile.DefaultColor("primary-ink", true);
+            Assert.Equal(expected, color.Text);
+            Appearance.Load(directory.FullName);
+            CheckStates(Color.Parse(expected));
+            Assert.Equal("#F4E7C0", Appearance.Current.Theme(true).Color("on-accent"));
+            Assert.Equal("#DFE8F7", Appearance.Current.Theme(false).Color("primary-ink"));
+        }
+        finally
+        {
+            window.Close();
+            appStyles.Remove(themeStyles);
+            Appearance.Load(null);
+            TrayvoraTheme.Select(wasLight);
+            DeleteClosedWorkspace(directory);
+        }
+
+        static double Contrast(Color a, Color b)
+        {
+            static double Linear(byte channel)
+            {
+                var value = channel / 255.0;
+                return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4);
+            }
+            static double Luminance(Color color) => .2126 * Linear(color.R) + .7152 * Linear(color.G) + .0722 * Linear(color.B);
+            var first = Luminance(a);
+            var second = Luminance(b);
+            return (Math.Max(first, second) + .05) / (Math.Min(first, second) + .05);
         }
     }
 

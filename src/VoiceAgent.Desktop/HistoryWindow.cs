@@ -78,7 +78,7 @@ internal sealed class HistoryWindow : Window
         list.Children.AddRange([listHeader, _items, _status, listButtons]);
         var sidebar = new Border
         {
-            Width = 320, Background = TrayvoraTheme.Sidebar, BorderBrush = TrayvoraTheme.Border,
+            Width = 320, Background = TrayvoraTheme.SidebarFill, BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 1, 0), Padding = new Thickness(16, 18), Child = list,
         };
         var detail = new ScrollViewer

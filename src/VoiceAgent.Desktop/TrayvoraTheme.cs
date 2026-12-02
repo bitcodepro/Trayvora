@@ -13,6 +13,7 @@ namespace VoiceAgent.Desktop;
 internal static class TrayvoraTheme
 {
     private static readonly Dictionary<string, SolidColorBrush> BrushesByToken = new(StringComparer.Ordinal);
+    private static readonly List<(LinearGradientBrush Brush, string Top, string Bottom, string Light)> SurfaceGradients = [];
     private static string? _themeFile;
 
     internal static IBrush RoleBrush(string role) => Color(AppearanceProfile.ColorRoles[role]);
@@ -40,7 +41,7 @@ internal static class TrayvoraTheme
 
     private static Color ResolveColor(string token, (string Dark, string Light) defaults)
     {
-        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Colors?.GetValueOrDefault(role) : null;
+        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Color(role) : null;
         return Appearance.ParseColor(custom) ?? Avalonia.Media.Color.Parse(IsLight ? defaults.Light : defaults.Dark);
     }
 
@@ -50,6 +51,11 @@ internal static class TrayvoraTheme
         foreach (var (token, brush) in BrushesByToken)
         {
             brush.Color = ResolveColor(token, AppearanceProfile.Palette[token]);
+        }
+        foreach (var (gradient, top, bottom, flat) in SurfaceGradients)
+        {
+            gradient.GradientStops[0].Color = RoleColor(light ? flat : top);
+            gradient.GradientStops[1].Color = RoleColor(light ? flat : bottom);
         }
         if (Avalonia.Application.Current is { } app)
             app.RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
@@ -77,6 +83,31 @@ internal static class TrayvoraTheme
     public static readonly IBrush DiffRemoval = Color("#F9E6E0");
     public static readonly IBrush BossColor = Color("#4FD1A1");
 
+    internal static readonly IBrush OnPrimary = RoleBrush("primary-ink");
+    internal static readonly IBrush WindowFill = SurfaceGradient("sidebar", "background", "background");
+    internal static readonly IBrush PanelFill = SurfaceGradient("surface", "sidebar", "surface");
+    internal static readonly IBrush SidebarFill = SurfaceGradient("surface", "sidebar", "sidebar");
+    internal static readonly IBrush CardFill = SurfaceGradient("elevated", "surface", "surface");
+    internal static readonly IBrush ComposerFill = SurfaceGradient("elevated", "sidebar", "surface");
+    internal static readonly IBrush RailFill = RoleBrush("workspace-rail");
+    internal static readonly IBrush PrimaryFill = SurfaceGradient("accent-hover", "accent-strong", "accent");
+    internal static readonly IBrush SelectedFill = SurfaceGradient("accent-pressed", "selection", "selection");
+    internal static readonly IBrush WorkspaceOutline = SurfaceGradient("workspace-outline", "accent-pressed", "border");
+
+    internal static Color RoleColor(string role) => ((SolidColorBrush)RoleBrush(role)).Color;
+
+    private static LinearGradientBrush SurfaceGradient(string top, string bottom, string flat)
+    {
+        var gradient = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(0.32, 1, RelativeUnit.Relative),
+            GradientStops = { new GradientStop(RoleColor(top), 0), new GradientStop(RoleColor(bottom), 1) },
+        };
+        SurfaceGradients.Add((gradient, top, bottom, flat));
+        return gradient;
+    }
+
     private static Selector Presenter(Func<Selector?, Selector> button) =>
         button(null).Template().OfType<ContentPresenter>().Name("PART_ContentPresenter");
 
@@ -102,7 +133,11 @@ internal static class TrayvoraTheme
         });
         styles.Add(new Style(_ => Presenter(s => s!.OfType<Button>().Class("surface").Class(cls).Class(":pressed")))
         {
-            Setters = { new Setter(ContentPresenter.BackgroundProperty, Color(pressed)) },
+            Setters =
+            {
+                new Setter(ContentPresenter.BackgroundProperty, Color(pressed)),
+                new Setter(ContentPresenter.ForegroundProperty, Color(fg)),
+            },
         });
     }
 
@@ -162,13 +197,17 @@ internal static class TrayvoraTheme
             },
         });
 
-        ButtonVariant(styles, "primary", "#7C8CFF", "#0E1130", "#7C8CFF", "#919FFF", "#6B7AF0");
+        ButtonVariant(styles, "primary", "#7C8CFF", "primary-ink", "#7C8CFF", "#919FFF", "#6B7AF0");
         ButtonVariant(styles, "ghost", "#00000000", "#C9CEDD", "#00000000", "#1F2330", "#272C3B");
         ButtonVariant(styles, "danger", "#3A1C26", "#FF9DAE", "#5A2635", "#4A2230", "#552838");
         ButtonVariant(styles, "recording", "#F0627A", "#FFFFFF", "#F0627A", "#F47A8E", "#E0566E");
         styles.Add(new Style(s => s.OfType<Button>().Class("surface").Class("primary"))
         {
-            Setters = { new Setter(Button.FontWeightProperty, FontWeight.SemiBold) },
+            Setters =
+            {
+                new Setter(Button.FontWeightProperty, FontWeight.SemiBold),
+                new Setter(Button.BackgroundProperty, PrimaryFill),
+            },
         });
 
         // Round icon button (mic)
@@ -232,7 +271,7 @@ internal static class TrayvoraTheme
         {
             Setters =
             {
-                new Setter(Button.BackgroundProperty, AccentSoft),
+                new Setter(Button.BackgroundProperty, SelectedFill),
                 new Setter(Button.ForegroundProperty, Text),
             },
         });
@@ -274,7 +313,7 @@ internal static class TrayvoraTheme
         {
             Setters =
             {
-                new Setter(Button.BackgroundProperty, AccentSoft),
+                new Setter(Button.BackgroundProperty, SelectedFill),
                 new Setter(Button.ForegroundProperty, Text),
                 new Setter(Button.BorderBrushProperty, Accent),
             },
@@ -473,7 +512,7 @@ internal static class TrayvoraTheme
 
     public static void Apply(Window window)
     {
-        window.Background = Background;
+        window.Background = WindowFill;
         window.Foreground = Text;
         window.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Inter");
         window.FontSize = 13.5;
@@ -539,7 +578,7 @@ internal static class TrayvoraTheme
         return new Border
         {
             CornerRadius = new CornerRadius(14),
-            Background = Surface,
+            Background = CardFill,
             BorderBrush = Border,
             BorderThickness = new Thickness(1),
             Padding = new Thickness(16),
@@ -588,12 +627,14 @@ internal static class TrayvoraTheme
     private static readonly Lazy<Geometry> RightChevron = new(() => Geometry.Parse("M 3,1 L 3.75,1 L 8.75,6 L 3.75,11 L 3,11 L 8,6 Z"));
     private static readonly Lazy<Geometry> DownChevron = new(() => Geometry.Parse("M 1,3 L 1,3.75 L 6,8.75 L 11,3.75 L 11,3 L 6,8 Z"));
 
+    internal static Geometry ChevronDown => DownChevron.Value;
+
     public static void SetTreeChevron(PathIcon icon, bool expanded)
     {
         var key = expanded ? "TreeViewItemExpandedChevronPathData" : "TreeViewItemCollapsedChevronPathData";
         icon.Data = icon.TryFindResource(key, out var geometry) && geometry is Geometry standard
             ? standard
-            : (expanded ? DownChevron : RightChevron).Value;
+            : expanded ? ChevronDown : RightChevron.Value;
     }
 
     /// <summary>Sidebar navigation button with an icon glyph and label.</summary>
