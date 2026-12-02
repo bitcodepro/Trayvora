@@ -292,7 +292,10 @@ internal static class ClaudeChats
             {
                 using var hardStop = CancellationTokenSource.CreateLinkedTokenSource(stream.Emergency);
                 using var deadline = ct.Register(() => hardStop.CancelAfter(TimeSpan.FromSeconds(8)));
-                if (await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream))
+                var completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream);
+                if (completion == ClaudeToolPrompts.Completion.UpdateTimedOut)
+                    return parser.Result ?? throw new IOException("Claude did not report a result for the remaining task updates.");
+                if (completion == ClaudeToolPrompts.Completion.Interrupted)
                 {
                     stream.StopConfirmed = true;
                     stream.StopOutcome = "Claude confirmed the stop.";

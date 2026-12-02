@@ -63,7 +63,7 @@ public sealed class ClaudeChatsTests
         var interrupted = await ClaudeToolPrompts.RunAsync(stdin, output, "question", parser,
             (_, _, _) => throw new InvalidOperationException("Unexpected tool prompt"), lifetime.Token, stop.Token);
 
-        Assert.True(interrupted);
+        Assert.Equal(ClaudeToolPrompts.Completion.Interrupted, interrupted);
         Assert.Equal("partial", parser.Result);
     }
 
@@ -123,6 +123,38 @@ public sealed class ClaudeChatsTests
             output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "result", result = answer }));
         await run.WaitAsync(bound.Token);
         Assert.Equal("original answer\n\nfirst update answer\n\nsecond update answer", parser.Result);
+        Assert.Null(stream.Steer);
+    }
+
+    [Theory]
+    [InlineData("assistant", false)]
+    [InlineData("stream_event", false)]
+    [InlineData("assistant", true)]
+    public async Task UpdateIdleTimeoutRemainsArmedAfterCliActivity(string type, bool isRelated)
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var output = new CliOutput();
+        var packets = System.Threading.Channels.Channel.CreateUnbounded<System.Text.Json.JsonElement>();
+        var stdin = new CliInput(packet => packets.Writer.TryWrite(packet.Clone()));
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        var run = ClaudeToolPrompts.RunAsync(stdin, output, "first", parser, (_, _, _) => Task.FromResult(false),
+            bound.Token, stream: stream, updateIdleTimeout: TimeSpan.FromMilliseconds(250));
+        var initial = await packets.Reader.ReadAsync(bound.Token);
+        var update = stream.Steer!("correction", bound.Token);
+        var sent = await packets.Reader.ReadAsync(bound.Token);
+        var uuid = sent.GetProperty("uuid").GetGuid();
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true }));
+        await update.WaitAsync(bound.Token);
+        output.Write("""{"type":"result","result":"original answer"}""");
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            type, user_message_uuid = isRelated ? uuid : initial.GetProperty("uuid").GetGuid(),
+        }));
+
+        Assert.Equal(ClaudeToolPrompts.Completion.UpdateTimedOut, await run.WaitAsync(bound.Token));
+        Assert.Equal("original answer", parser.Result);
+        Assert.Contains("remaining task updates", stream.Notes);
         Assert.Null(stream.Steer);
     }
 

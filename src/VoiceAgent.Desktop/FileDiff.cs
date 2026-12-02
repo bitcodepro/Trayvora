@@ -8,8 +8,13 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
 {
     private const int MaxChars = 256_000;
     private const long MaxComparison = 2_000_000;
-    private readonly record struct Line(string Text, bool Terminated);
-    private readonly record struct Row(char Kind, Line Line);
+    private readonly record struct Line(string Text, bool Terminated, bool CrLf);
+    private readonly record struct Row(char Kind, Line Line, bool EndingChanged = false);
+
+    private static bool SameContent(Line before, Line after) =>
+        before.Terminated == after.Terminated && before.Text == after.Text;
+
+    private static Row ContextRow(Line before, Line after) => new(' ', before, before.CrLf != after.CrLf);
 
     internal static async Task<FileDiff> ReadAsync(string path, string? workspace, CancellationToken cancellationToken, bool allowUnknown = false)
     {
@@ -79,10 +84,13 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         if (old.Length > 10_000 || current.Length > 10_000) throw new IOException("Diffs support up to 10,000 lines per version.");
         var rows = Compare(old, current, ct);
         var changes = Enumerable.Range(0, rows.Count).Where(i => rows[i].Kind != ' ').ToArray();
+        var changedEndings = rows.Count(row => row.EndingChanged);
+        var endings = changedEndings == 0 ? null : $"LF/CRLF endings differ on {changedEndings:N0} matching source lines in the raw files.";
         if (changes.Length == 0 && (before is null) == (after is null))
-            return new FileDiff(basis, "No changes.", "", "");
+            return new FileDiff(basis, endings ?? "No changes.", "", "");
 
         var header = new StringBuilder();
+        if (endings is not null) header.AppendLine(endings);
         if (before is null) header.AppendLine("new file");
         if (after is null) header.AppendLine("deleted file");
         header.Append("--- ").AppendLine(before is null ? "/dev/null" : "a/" + path);
@@ -90,6 +98,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
 
         var left = new StringBuilder();
         var right = new StringBuilder();
+        if (endings is not null) { left.AppendLine(endings); right.AppendLine(endings); }
         var oldLine = 0;
         var newLine = 0;
         var pos = 0;
@@ -164,7 +173,12 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         var last = lines.Length - 1;
         var count = lines[^1].Length == 0 ? last : lines.Length;
         var result = new Line[count];
-        for (var i = 0; i < count; i++) result[i] = new Line(i < last ? lines[i].TrimEnd('\r') : lines[i], i < last);
+        for (var i = 0; i < count; i++)
+        {
+            var terminated = i < last;
+            var crlf = terminated && lines[i].EndsWith('\r');
+            result[i] = new Line(crlf ? lines[i][..^1] : lines[i], terminated, crlf);
+        }
         return result;
     }
 
@@ -172,12 +186,15 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
     {
         var rows = new List<Row>(Math.Max(before.Length, after.Length));
         var first = 0;
-        while (first < before.Length && first < after.Length && before[first] == after[first])
-            rows.Add(new Row(' ', before[first++]));
+        while (first < before.Length && first < after.Length && SameContent(before[first], after[first]))
+        {
+            rows.Add(ContextRow(before[first], after[first]));
+            first++;
+        }
 
         var oldEnd = before.Length;
         var newEnd = after.Length;
-        while (oldEnd > first && newEnd > first && before[oldEnd - 1] == after[newEnd - 1])
+        while (oldEnd > first && newEnd > first && SameContent(before[oldEnd - 1], after[newEnd - 1]))
         { oldEnd--; newEnd--; }
 
         var oldCount = oldEnd - first;
@@ -191,12 +208,38 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         {
             var oldMiddle = before.AsSpan(first, oldCount);
             var newMiddle = after.AsSpan(first, newCount);
-            var trace = FindEditPath(oldMiddle, newMiddle, ct);
-            AppendEditPath(rows, oldMiddle, newMiddle, trace);
+            // Dense changes in a small matrix are cheaper to solve with LCS than with an edit-distance trace.
+            if ((long)oldCount * newCount <= MaxComparison)
+                AppendSmallComparison(rows, oldMiddle, newMiddle, ct);
+            else
+                AppendEditPath(rows, oldMiddle, newMiddle, FindEditPath(oldMiddle, newMiddle, ct));
         }
 
-        for (var i = oldEnd; i < before.Length; i++) rows.Add(new Row(' ', before[i]));
+        for (var i = oldEnd; i < before.Length; i++) rows.Add(ContextRow(before[i], after[newEnd + i - oldEnd]));
         return rows;
+    }
+
+    private static void AppendSmallComparison(List<Row> rows, ReadOnlySpan<Line> before, ReadOnlySpan<Line> after, CancellationToken ct)
+    {
+        var matches = new int[before.Length + 1, after.Length + 1];
+        for (var old = before.Length - 1; old >= 0; old--)
+        {
+            ct.ThrowIfCancellationRequested();
+            for (var current = after.Length - 1; current >= 0; current--)
+                matches[old, current] = SameContent(before[old], after[current]) ? 1 + matches[old + 1, current + 1]
+                    : Math.Max(matches[old + 1, current], matches[old, current + 1]);
+        }
+
+        var iOld = 0;
+        var iNew = 0;
+        while (iOld < before.Length || iNew < after.Length)
+        {
+            if (iOld < before.Length && iNew < after.Length && SameContent(before[iOld], after[iNew]))
+                rows.Add(ContextRow(before[iOld++], after[iNew++]));
+            else if (iOld < before.Length && (iNew == after.Length || matches[iOld + 1, iNew] >= matches[iOld, iNew + 1]))
+                rows.Add(new Row('-', before[iOld++]));
+            else rows.Add(new Row('+', after[iNew++]));
+        }
     }
 
     // Myers' shortest edit path. Each layer stores the furthest old-file offset for its reachable diagonals.
@@ -221,7 +264,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
                 while (old < before.Length && current < after.Length)
                 {
                     if (--budget < 0) throw new IOException("This comparison is too complex to preview accurately.");
-                    if (before[old] != after[current]) break;
+                    if (!SameContent(before[old], after[current])) break;
                     old++;
                     current++;
                 }
@@ -250,12 +293,12 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
             var previousOld = previous[insertion ? index : index - 1];
             var previousCurrent = previousOld - (diagonal + (insertion ? 1 : -1));
             var afterEdit = previousOld + (insertion ? 0 : 1);
-            while (old > afterEdit) rows.Add(new Row(' ', before[--old]));
+            while (old > afterEdit) rows.Add(ContextRow(before[--old], after[--current]));
             rows.Add(insertion ? new Row('+', after[previousCurrent]) : new Row('-', before[previousOld]));
             old = previousOld;
             current = previousCurrent;
         }
-        while (old > 0) rows.Add(new Row(' ', before[--old]));
+        while (old > 0) rows.Add(ContextRow(before[--old], after[--current]));
         rows.Reverse(start, rows.Count - start);
     }
 }

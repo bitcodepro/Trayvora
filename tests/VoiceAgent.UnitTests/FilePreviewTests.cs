@@ -68,6 +68,36 @@ public sealed class FilePreviewTests
     }
 
     [Fact]
+    public void AFullReplacementOfNineHundredLinesIsStillAvailable()
+    {
+        var before = string.Join('\n', Enumerable.Range(1, 900).Select(number => $"old {number}")) + "\n";
+        var after = string.Join('\n', Enumerable.Range(1, 900).Select(number => $"new {number}")) + "\n";
+        var diff = FileDiff.Build("file.cs", "HEAD deadbeef", before, after);
+        var rows = diff.Unified.ReplaceLineEndings("\n").Split('\n');
+        Assert.Contains("@@ -1,900 +1,900 @@", rows);
+        Assert.Equal(900, rows.Count(row => row.StartsWith("-old ", StringComparison.Ordinal)));
+        Assert.Equal(900, rows.Count(row => row.StartsWith("+new ", StringComparison.Ordinal)));
+        Assert.Contains("  900  - old 900", diff.Before);
+        Assert.Contains("  900  + new 900", diff.After);
+    }
+
+    [Fact]
+    public void RawLineEndingChangesAreVisibleWithOrWithoutTextEdits()
+    {
+        var endingsOnly = FileDiff.Build("file.cs", "HEAD deadbeef", "one\n\nthree\n", "one\r\n\r\nthree\r\n");
+        Assert.Contains("LF/CRLF endings differ on 3 matching source lines", endingsOnly.Unified);
+        Assert.DoesNotContain("@@", endingsOnly.Unified);
+        var withTextEdit = FileDiff.Build("file.cs", "HEAD deadbeef", "one\nold\nthree\n", "one\r\nnew\r\nthree\r\n");
+        Assert.Contains("LF/CRLF endings differ on 2 matching source lines", withTextEdit.Unified);
+        Assert.Contains("LF/CRLF endings differ on 2 matching source lines", withTextEdit.Before);
+        Assert.Contains("LF/CRLF endings differ on 2 matching source lines", withTextEdit.After);
+        Assert.Contains("-old", withTextEdit.Unified);
+        Assert.Contains("+new", withTextEdit.Unified);
+        Assert.DoesNotContain("-one", withTextEdit.Unified);
+        Assert.Equal("No changes.", FileDiff.Build("file.cs", "HEAD deadbeef", "one\r\n", "one\r\n").Unified);
+    }
+
+    [Fact]
     public void AComparisonOverTheBudgetDoesNotFabricateAPatch()
     {
         var before = string.Join('\n', Enumerable.Range(1, 2000).Select(number => $"old {number}"));
