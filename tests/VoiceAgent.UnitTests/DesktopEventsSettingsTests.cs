@@ -1,7 +1,10 @@
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.Media;
+using Avalonia.VisualTree;
 using VoiceAgent.Codex;
 using VoiceAgent.Desktop;
 using Xunit;
@@ -177,6 +180,94 @@ public sealed partial class DesktopEventsTests
             Appearance.Load(null);
             TrayvoraTheme.Select(wasLight);
             directory.Delete(recursive: true);
+        }
+    }
+
+    private static void VerifyPrimaryButtonAppearance()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-primary-theme-");
+        var button = new Button { Content = "Run command" };
+        TrayvoraTheme.Primary(button);
+        var window = new Window { Content = button, Width = 260, Height = 130 };
+        var appStyles = Avalonia.Application.Current!.Styles;
+        var themeStyles = new Avalonia.Styling.Styles();
+        TrayvoraTheme.AddStyles(themeStyles);
+        appStyles.Add(themeStyles);
+        var wasLight = TrayvoraTheme.IsLight;
+        try
+        {
+            Appearance.Load(directory.FullName);
+            window.Show();
+            PumpUntil(() => button.GetVisualDescendants().OfType<ContentPresenter>().Any());
+            var presenter = Assert.Single(button.GetVisualDescendants().OfType<ContentPresenter>(), part => part.Name == "PART_ContentPresenter");
+            presenter.Transitions = null;
+            var state = (IPseudoClasses)button.Classes;
+
+            void CheckStates(Color? savedForeground = null)
+            {
+                foreach (var (hover, pressed) in new[] { (false, false), (true, false), (true, true), (false, true) })
+                {
+                    state.Set(":pointerover", hover);
+                    state.Set(":pressed", pressed);
+                    Pump(Task.Delay(140));
+                    Assert.Same(TrayvoraTheme.OnPrimary, button.Foreground);
+                    var foreground = Assert.IsAssignableFrom<ISolidColorBrush>(presenter.Foreground).Color;
+                    if (savedForeground is { } expected)
+                    {
+                        Assert.Equal(expected, foreground);
+                        continue;
+                    }
+                    Color[] backgrounds = presenter.Background switch
+                    {
+                        ISolidColorBrush solid => [solid.Color],
+                        ILinearGradientBrush gradient => gradient.GradientStops.Select(stop => stop.Color).ToArray(),
+                        _ => throw new InvalidOperationException("Expected a solid color or primary gradient."),
+                    };
+                    Assert.All(backgrounds, background =>
+                    {
+                        var contrast = Contrast(foreground, background);
+                        Assert.True(contrast >= 4.5, $"Primary text contrast was {contrast:F2}:1 (light: {TrayvoraTheme.IsLight}, hover: {hover}, pressed: {pressed}).");
+                    });
+                }
+            }
+
+            TrayvoraTheme.Select(false);
+            CheckStates();
+            TrayvoraTheme.Select(true);
+            CheckStates();
+
+            File.WriteAllText(AppearanceProfile.PathFor(directory.FullName), """
+                {"ActiveTheme":"dark","Dark":{"Colors":{"on-accent":"#DFE8F7"}},"Light":{"Colors":{"on-accent":"#F4E7C0"}}}
+                """);
+            Appearance.Load(directory.FullName);
+            Assert.False(TrayvoraTheme.IsLight);
+            CheckStates(Color.Parse("#DFE8F7"));
+            TrayvoraTheme.Select(true);
+            CheckStates(Color.Parse("#F4E7C0"));
+
+            Appearance.Save(Appearance.Current with { Light = new(new() { ["on-accent"] = "#F4E7C0", ["primary-ink"] = "#F6F2E5" }) });
+            CheckStates(Color.Parse("#F6F2E5"));
+        }
+        finally
+        {
+            window.Close();
+            appStyles.Remove(themeStyles);
+            Appearance.Load(null);
+            TrayvoraTheme.Select(wasLight);
+            DeleteClosedWorkspace(directory);
+        }
+
+        static double Contrast(Color a, Color b)
+        {
+            static double Linear(byte channel)
+            {
+                var value = channel / 255.0;
+                return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4);
+            }
+            static double Luminance(Color color) => .2126 * Linear(color.R) + .7152 * Linear(color.G) + .0722 * Linear(color.B);
+            var first = Luminance(a);
+            var second = Luminance(b);
+            return (Math.Max(first, second) + .05) / (Math.Min(first, second) + .05);
         }
     }
 

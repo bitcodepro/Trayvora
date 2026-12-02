@@ -56,6 +56,7 @@ public sealed partial class DesktopEventsTests
                 VerifyWorkbenchPreview();
                 VerifySettingsCategories();
                 VerifyAppearanceReload();
+                VerifyPrimaryButtonAppearance();
                 VerifyCommandMode();
                 VerifyCodexCommandMode();
                 VerifyTerminalReplacement();

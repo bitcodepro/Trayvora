@@ -41,7 +41,7 @@ internal static class TrayvoraTheme
 
     private static Color ResolveColor(string token, (string Dark, string Light) defaults)
     {
-        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Colors?.GetValueOrDefault(role) : null;
+        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Color(role) : null;
         return Appearance.ParseColor(custom) ?? Avalonia.Media.Color.Parse(IsLight ? defaults.Light : defaults.Dark);
     }
 
@@ -139,7 +139,11 @@ internal static class TrayvoraTheme
         });
         styles.Add(new Style(_ => Presenter(s => s!.OfType<Button>().Class("surface").Class(cls).Class(":pressed")))
         {
-            Setters = { new Setter(ContentPresenter.BackgroundProperty, Color(pressed)) },
+            Setters =
+            {
+                new Setter(ContentPresenter.BackgroundProperty, Color(pressed)),
+                new Setter(ContentPresenter.ForegroundProperty, Color(fg)),
+            },
         });
     }
 

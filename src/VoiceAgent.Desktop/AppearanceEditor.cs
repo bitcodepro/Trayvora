@@ -69,7 +69,7 @@ internal static partial class Appearance
             var light = Light();
             var theme = Current.Theme(light);
             var key = SelectedColor();
-            color.Text = theme.Colors?.GetValueOrDefault(key) ?? AppearanceProfile.DefaultColor(key, light);
+            color.Text = theme.Color(key) ?? AppearanceProfile.DefaultColor(key, light);
             swatch.Background = Avalonia.Media.Brush.Parse(color.Text);
             var look = Current.Look(light, SelectedRole().Id);
             font.Text = look.Font ?? "";
@@ -107,7 +107,7 @@ internal static partial class Appearance
                 if (value is null) colors.Remove(key); else colors[key] = value;
                 return options.WithTheme(light, theme with { Colors = colors });
             });
-            swatch.Background = Avalonia.Media.Brush.Parse(value ?? AppearanceProfile.DefaultColor(key, light));
+            swatch.Background = Avalonia.Media.Brush.Parse(Current.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light));
         }
 
         void SetText(Func<TextLook, TextLook> update)

@@ -163,7 +163,7 @@ internal static class AppearanceMcp
         object Theme(bool light) => new
         {
             colors = AppearanceProfile.ColorRoles.Keys.ToDictionary(key => key,
-                key => options.Theme(light).Colors?.GetValueOrDefault(key) ?? AppearanceProfile.DefaultColor(key, light)),
+                key => options.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light)),
             typography = AppearanceProfile.Roles.ToDictionary(role => role.Id, role => options.Look(light, role.Id)),
         };
         return new { activeTheme = AppearanceProfile.Mode(directory, options), allowChanges = AppearanceProfile.CanWrite(directory), dark = Theme(false), light = Theme(true) };

@@ -6,6 +6,10 @@ namespace VoiceAgent.Desktop;
 internal sealed record ThemeLook(Dictionary<string, string>? Colors = null, Dictionary<string, TextLook>? Text = null)
 {
     internal TextLook Look(string role) => Text?.GetValueOrDefault(role) ?? new();
+
+    // Profiles saved before the Midnight theme used on-accent for primary button text.
+    internal string? Color(string role) =>
+        Colors?.GetValueOrDefault(role) ?? (role == "primary-ink" ? Colors?.GetValueOrDefault("on-accent") : null);
 }
 
 internal static class AppearanceProfile
@@ -31,7 +35,7 @@ internal static class AppearanceProfile
         ["#3A4054"] = ("#4B6082", "#A5BAAC"), ["#2F3546"] = ("#334560", "#CADFD2"),
         ["#2D3360"] = ("#314B77", "#C7E7D4"), ["#12151E"] = ("#101828", "#F7F9F6"),
         ["#151924"] = ("#1B2538", "#F1F5F1"), ["#141720"] = ("#141E32", "#F4F7F3"),
-        ["#3D4785"] = ("#305687", "#9ED6B7"), ["#919FFF"] = ("#5574FA", "#076344"),
+        ["#3D4785"] = ("#305687", "#9ED6B7"), ["#919FFF"] = ("#4461DC", "#076344"),
         ["#6B7AF0"] = ("#373BC7", "#055337"), ["#0E1130"] = ("#10182C", "#FFFFFF"),
         ["#F6DECE"] = ("#4B352B", "#F6DECE"),
         ["#E7F4EB"] = ("#233D31", "#E7F4EB"), ["#F9E6E0"] = ("#402C29", "#F9E6E0"),
