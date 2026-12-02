@@ -358,11 +358,10 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
 
     /// <summary>The final answer, once the result event has arrived.</summary>
     public string? Result { get; private set; }
-    internal void IncludePreviousResults(List<string> earlier)
+    internal void IncludePreviousResults(IReadOnlyList<string> earlier)
     {
         if (earlier.Count == 0 || Result is null) return;
-        if (earlier[^1] != Result) earlier.Add(Result);
-        Result = string.Join("\n\n", earlier);
+        Result = string.Join("\n\n", earlier.Append(Result));
     }
     internal void PreserveInterruptedReply()
     {

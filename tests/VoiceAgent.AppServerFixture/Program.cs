@@ -23,6 +23,7 @@ public static class Program
         var uuid = update.GetProperty("uuid").GetGuid();
         var text = scenario switch
         {
+            "complete-repeated" or "unanswered-repeated" => "Done.",
             "timeout-relay" => "Codex: Original answer.",
             "timeout-decision" => "Boss: Decision needed: Which check?\nOption: Run unit tests\nOption: Run integration tests",
             _ => "Original answer.",
@@ -35,8 +36,9 @@ public static class Program
         if (scenario is "timeout-relay" or "unanswered-partial" or "stop-partial")
             WriteClaudeText("Follow-up started.");
         if (stopping) Console.WriteLine(replay);
-        if (scenario == "complete")
-            Console.WriteLine(JsonSerializer.Serialize(new { type = "result", result = "Follow-up answer.", user_message_uuid = uuid }));
+        if (scenario is "complete" or "complete-repeated")
+            Console.WriteLine(JsonSerializer.Serialize(new { type = "result",
+                result = scenario == "complete-repeated" ? "Done." : "Follow-up answer.", user_message_uuid = uuid }));
         if (scenario is "timeout-relay" or "timeout-decision") return Hang();
         if (stopping)
         {

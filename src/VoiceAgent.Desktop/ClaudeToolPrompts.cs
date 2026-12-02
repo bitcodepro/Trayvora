@@ -221,6 +221,9 @@ internal static class ClaudeToolPrompts
                 }
                 else
                 {
+                    // Record the previous event only when a new result replaces it.
+                    if (type == "result" && !string.IsNullOrWhiteSpace(parser.Result))
+                        previousResults.Add(parser.Result);
                     if (data.ValueKind == JsonValueKind.Object) parser.Accept(data);
                     else parser.Accept(line);
                     if (type == "result")
@@ -239,7 +242,6 @@ internal static class ClaudeToolPrompts
                         var restart = !firstResultSeen || matchedUpdate;
                         firstResultSeen = true;
                         if (restart) RestartIdle();
-                        if (!string.IsNullOrWhiteSpace(parser.Result)) previousResults.Add(parser.Result);
                     }
                 }
                 if (CheckIdleTimeout()) break;

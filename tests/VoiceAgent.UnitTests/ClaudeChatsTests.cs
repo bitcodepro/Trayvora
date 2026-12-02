@@ -249,7 +249,9 @@ public sealed class ClaudeChatsTests
     [Theory]
     [InlineData("unanswered")]
     [InlineData("unanswered-partial")]
+    [InlineData("unanswered-repeated")]
     [InlineData("complete")]
+    [InlineData("complete-repeated")]
     [InlineData("stop")]
     [InlineData("stop-partial")]
     public async Task CleanClaudeExitDistinguishesUnansweredUpdatesFromCompletionAndStop(string scenario)
@@ -267,9 +269,13 @@ public sealed class ClaudeChatsTests
         Assert.NotNull(steer);
         await steer("correction", bound.Token);
 
-        var unfinishedText = scenario.EndsWith("-partial", StringComparison.Ordinal)
-            ? "Original answer.\n\nFollow-up started." : "Original answer.";
-        if (scenario is "unanswered" or "unanswered-partial")
+        var unfinishedText = scenario switch
+        {
+            "unanswered-partial" or "stop-partial" => "Original answer.\n\nFollow-up started.",
+            "unanswered-repeated" => "Done.",
+            _ => "Original answer.",
+        };
+        if (scenario is "unanswered" or "unanswered-partial" or "unanswered-repeated")
         {
             var error = await Assert.ThrowsAnyAsync<IOException>(() => send.WaitAsync(bound.Token));
             Assert.Equal("Claude Code exited before answering all task updates.", error.Message);
@@ -285,7 +291,8 @@ public sealed class ClaudeChatsTests
         }
         else
         {
-            Assert.Equal("Original answer.\n\nFollow-up answer.", await send.WaitAsync(bound.Token));
+            var expected = scenario == "complete-repeated" ? "Done.\n\nDone." : "Original answer.\n\nFollow-up answer.";
+            Assert.Equal(expected, await send.WaitAsync(bound.Token));
         }
 
         Assert.Null(stream.Steer);
