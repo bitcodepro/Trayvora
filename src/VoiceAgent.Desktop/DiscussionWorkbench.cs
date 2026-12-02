@@ -13,9 +13,13 @@ namespace VoiceAgent.Desktop;
 internal sealed partial class DiscussionWindow
 {
     private readonly Button _foldDiscussions = new() { Content = "‹" };
-    private readonly Button _expandDiscussions = new() { Content = "›", IsVisible = false };
+    private readonly Button _expandDiscussions = new()
+    {
+        Content = "›", Width = 36, FontSize = 22,
+        HorizontalAlignment = HorizontalAlignment.Center, Padding = new Thickness(0),
+    };
     private readonly Button _foldExplorer = new() { Content = "›" };
-    private readonly Button _expandExplorer = new() { Content = "Files", IsVisible = false };
+    private readonly Button _expandExplorer = new() { Content = "‹ Files", Padding = new Thickness(9, 6) };
     private readonly Button _lightTheme = new() { Content = "Light" };
     private readonly Button _darkTheme = new() { Content = "Dark" };
     private readonly Button _workbenchSettings = new() { Content = "Settings" };
@@ -201,7 +205,12 @@ internal sealed partial class DiscussionWindow
         TrayvoraTheme.StyleControls(_foldDiscussions, _expandDiscussions, _foldExplorer, _expandExplorer,
             _lightTheme, _darkTheme, _workbenchSettings, _workbenchSetup);
         RailButton(_foldDiscussions);
-        RailButton(_expandDiscussions);
+        TrayvoraTheme.Ghost(_foldExplorer);
+        foreach (var restore in new[] { _expandDiscussions, _expandExplorer })
+        {
+            restore.Background = TrayvoraTheme.SelectedFill;
+            restore.BorderBrush = TrayvoraTheme.WorkspaceOutline;
+        }
         RailButton(_workbenchSettings);
         RailButton(_workbenchSetup);
         RailButton(_newRoom, primary: true);
@@ -216,7 +225,6 @@ internal sealed partial class DiscussionWindow
             (_foldExplorer, "Collapse file explorer"), (_expandExplorer, "Expand file explorer"),
         })
         {
-            if (!ReferenceEquals(button, _foldDiscussions) && !ReferenceEquals(button, _expandDiscussions)) TrayvoraTheme.Ghost(button);
             Avalonia.Automation.AutomationProperties.SetName(button, name);
             ToolTip.SetTip(button, name);
         }
@@ -250,7 +258,7 @@ internal sealed partial class DiscussionWindow
         var sidebar = BuildSidebar();
         var collapsedSidebar = new Border
         {
-            Background = Rail, Width = 44, Padding = new Thickness(4, 12),
+            Background = TrayvoraTheme.RailFill, Width = 46, Padding = new Thickness(5, 12),
             Child = new StackPanel { Spacing = 8, Children = { WorkbenchMark(), _expandDiscussions } },
         };
         var left = new Grid { Children = { sidebar, collapsedSidebar } };
@@ -278,13 +286,16 @@ internal sealed partial class DiscussionWindow
         explorerTab.Click += (_, _) => ShowActivity(false);
         activityTab.Click += (_, _) => ShowActivity(true);
         ShowActivity(false);
+        var collapsedExplorer = new Border
+        {
+            IsVisible = false, VerticalAlignment = VerticalAlignment.Top,
+            Padding = new Thickness(6, 11, 6, 0), Child = _expandExplorer,
+        };
         var right = new Border
         {
             Background = TrayvoraTheme.PanelFill, BorderBrush = TrayvoraTheme.Border,
-            BorderThickness = new Thickness(1, 0, 0, 0), Child = new Grid
-            {
-                Children = { explorerBody, new StackPanel { Children = { _expandExplorer } } },
-            },
+            BorderThickness = new Thickness(1, 0, 0, 0),
+            Child = new Grid { Children = { explorerBody, collapsedExplorer } },
         };
         var shell = new Grid
         {
@@ -326,7 +337,7 @@ internal sealed partial class DiscussionWindow
         {
             _explorerVisible = visible;
             explorerBody.IsVisible = visible;
-            _expandExplorer.IsVisible = !visible;
+            collapsedExplorer.IsVisible = !visible;
             right.Width = visible ? Math.Clamp(Bounds.Width * .23, 235, 340) : double.NaN;
             SyncExplorerActivity();
         }

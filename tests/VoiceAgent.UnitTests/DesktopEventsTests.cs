@@ -217,10 +217,35 @@ public sealed partial class DesktopEventsTests
             signedIn = true;
             view.RefreshAgentPresence(force: true);
             WaitForButton(view, "Codex ready");
-            Click("Collapse discussions");
-            Click("Collapse file explorer");
-            Click("Expand discussions");
-            Click("Expand file explorer");
+            Button VisiblePanelControl(string name)
+            {
+                var button = WaitForButton(view, name);
+                PumpUntil(() => button.IsEffectivelyVisible && button.Bounds.Width > 0 && button.Bounds.Height > 0);
+                Assert.True(button.IsEffectivelyVisible, $"{name} must remain visible.");
+                Assert.True(button.IsEnabled);
+                Assert.True(button.Bounds.Width > 0 && button.Bounds.Height > 0);
+                return button;
+            }
+            void TogglePanel(string name) => VisiblePanelControl(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            TogglePanel("Collapse discussions");
+            TogglePanel("Collapse file explorer");
+            TogglePanel("Collapse header");
+            VisiblePanelControl("Expand discussions");
+            VisiblePanelControl("Expand file explorer");
+            VisiblePanelControl("Expand header");
+
+            TogglePanel("Expand discussions");
+            TogglePanel("Expand file explorer");
+            TogglePanel("Expand header");
+            VisiblePanelControl("Collapse discussions");
+            VisiblePanelControl("Collapse file explorer");
+            VisiblePanelControl("Collapse header");
+
+            window.Width = 900;
+            TogglePanel("Expand file explorer");
+            VisiblePanelControl("Collapse file explorer");
+            window.Width = 1180;
             var codexSearch = view.GetLogicalDescendants().OfType<TextBox>()
                 .Single(box => AutomationProperties.GetName(box) == "Search Codex chats");
             Assert.False(codexSearch.IsEffectivelyVisible);
@@ -228,8 +253,6 @@ public sealed partial class DesktopEventsTests
             Assert.True(codexSearch.IsEffectivelyVisible);
             Click("Configure Codex chat");
             Assert.False(codexSearch.IsEffectivelyVisible);
-            Click("Collapse header");
-            Click("Expand header");
             var explorer = view.GetLogicalDescendants().OfType<WorkspaceExplorer>().Single();
             Assert.True(explorer.IsEffectivelyVisible);
             var editor = view.GetLogicalDescendants().OfType<TextBox>().First(box => box.AcceptsReturn && box.IsEffectivelyVisible);
