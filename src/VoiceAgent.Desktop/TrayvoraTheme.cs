@@ -629,12 +629,14 @@ internal static class TrayvoraTheme
     private static readonly Lazy<Geometry> RightChevron = new(() => Geometry.Parse("M 3,1 L 3.75,1 L 8.75,6 L 3.75,11 L 3,11 L 8,6 Z"));
     private static readonly Lazy<Geometry> DownChevron = new(() => Geometry.Parse("M 1,3 L 1,3.75 L 6,8.75 L 11,3.75 L 11,3 L 6,8 Z"));
 
+    internal static Geometry ChevronDown => DownChevron.Value;
+
     public static void SetTreeChevron(PathIcon icon, bool expanded)
     {
         var key = expanded ? "TreeViewItemExpandedChevronPathData" : "TreeViewItemCollapsedChevronPathData";
         icon.Data = icon.TryFindResource(key, out var geometry) && geometry is Geometry standard
             ? standard
-            : (expanded ? DownChevron : RightChevron).Value;
+            : expanded ? ChevronDown : RightChevron.Value;
     }
 
     /// <summary>Sidebar navigation button with an icon glyph and label.</summary>

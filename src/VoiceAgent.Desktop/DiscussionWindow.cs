@@ -842,10 +842,23 @@ internal sealed partial class DiscussionWindow(
         var label = string.IsNullOrWhiteSpace(title) ? $"Choose {agent} chat" : $"{agent} · {title}";
         var logo = ComposerIcon(agent == "Codex" ? TrayvoraTheme.IconSpark : "\uE945");
         logo.Foreground = agent == "Codex" ? TrayvoraTheme.CodexColor : TrayvoraTheme.ClaudeColor;
-        var caption = new TextBlock { Text = label + " ⌄", TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12 };
-        var layout = new DockPanel { Children = { logo, caption } };
-        DockPanel.SetDock(logo, Dock.Left);
-        logo.Margin = new Thickness(0, 0, 6, 0);
+        var caption = new TextBlock
+        {
+            Text = label, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var chevron = new PathIcon
+        {
+            Data = TrayvoraTheme.ChevronDown, Width = 9, Height = 6,
+            Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+        };
+        Grid.SetColumn(caption, 1);
+        Grid.SetColumn(chevron, 2);
+        var layout = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 6,
+            Children = { logo, caption, chevron },
+        };
         button.Content = layout;
         ToolTip.SetTip(button, label);
         Avalonia.Automation.AutomationProperties.SetName(button, $"Configure {agent} chat");

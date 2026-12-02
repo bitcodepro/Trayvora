@@ -132,6 +132,16 @@ public sealed partial class DesktopEventsTests
             TrayvoraTheme.Select(false);
             PumpUntil(() => rail.Width == 250);
             Assert.Equal(250, rail.Width);
+            foreach (var agent in new[] { "Codex", "Claude" })
+            {
+                var button = WaitForButton(workbench, $"Configure {agent} chat");
+                var content = Assert.IsType<Grid>(button.Content);
+                var caption = Assert.Single(content.Children.OfType<TextBlock>(), text => text.Text == $"Choose {agent} chat");
+                var chevron = Assert.Single(content.Children.OfType<PathIcon>());
+                PumpUntil(() => chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
+                Assert.True(chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
+                Assert.InRange(Math.Abs(caption.Bounds.Center.Y - chevron.Bounds.Center.Y), 0, 1);
+            }
             var railFill = Assert.IsType<Avalonia.Media.LinearGradientBrush>(rail.Background);
             Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.GradientStops[0].Color);
             Assert.NotEqual(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
