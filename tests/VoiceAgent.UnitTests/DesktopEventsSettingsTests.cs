@@ -148,9 +148,14 @@ public sealed partial class DesktopEventsTests
             var railFill = Assert.IsType<Avalonia.Media.LinearGradientBrush>(rail.Background);
             Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", false)), railFill.GradientStops[0].Color);
             Assert.NotEqual(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
-            var decoration = workbench.GetLogicalDescendants().OfType<DiscussionBackdrop>().ToArray();
-            Assert.Equal(2, decoration.Length);
-            Assert.All(decoration, layer => Assert.False(layer.IsHitTestVisible));
+            var decoration = Assert.Single(workbench.GetLogicalDescendants().OfType<DiscussionBackdrop>());
+            Assert.False(decoration.IsHitTestVisible);
+            Assert.Contains(rail, decoration.GetLogicalAncestors());
+            var messages = Assert.Single(workbench.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline");
+            var timeline = messages.GetLogicalAncestors().OfType<Grid>().First();
+            var chat = timeline.GetLogicalAncestors().OfType<Grid>().First(grid => grid.Background is not null);
+            var chatFill = Assert.IsAssignableFrom<ISolidColorBrush>(chat.Background);
+            Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("background", false)), chatFill.Color);
 
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
@@ -168,9 +173,9 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(Avalonia.Media.Color.Parse(AppearanceProfile.DefaultColor("workspace-rail", true)), railFill.GradientStops[0].Color);
             Assert.Equal(railFill.GradientStops[0].Color, railFill.GradientStops[1].Color);
             Assert.Equal(18, combo.FontSize);
-            Assert.Equal(Avalonia.Media.Color.Parse("#FFF4E9"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal(Color.Parse("#FFF4E9"), chatFill.Color);
             TrayvoraTheme.Select(false);
-            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal(Color.Parse("#171128"), chatFill.Color);
             Assert.Equal(Avalonia.Media.Color.Parse("#171128"), railFill.GradientStops[1].Color);
             Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
         }
@@ -245,8 +250,22 @@ public sealed partial class DesktopEventsTests
             TrayvoraTheme.Select(true);
             CheckStates(Color.Parse("#F4E7C0"));
 
-            Appearance.Save(Appearance.Current with { Light = new(new() { ["on-accent"] = "#F4E7C0", ["primary-ink"] = "#F6F2E5" }) });
+            var card = Appearance.Card();
+            var palette = Assert.Single(card.GetLogicalDescendants().OfType<ComboBox>(), box => box.Items.Contains("Primary Ink"));
+            palette.SelectedItem = "Primary Ink";
+            var color = Assert.Single(palette.GetLogicalParent()!.GetLogicalChildren().OfType<TextBox>());
+            Assert.Equal("#F4E7C0", color.Text);
+            color.Text = "#F6F2E5";
             CheckStates(Color.Parse("#F6F2E5"));
+
+            Assert.Single(card.GetLogicalDescendants().OfType<Button>(), control => Equals(control.Content, UiLanguage.T("Default color")))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var expected = AppearanceProfile.DefaultColor("primary-ink", true);
+            Assert.Equal(expected, color.Text);
+            Appearance.Load(directory.FullName);
+            CheckStates(Color.Parse(expected));
+            Assert.Equal("#F4E7C0", Appearance.Current.Theme(true).Color("on-accent"));
+            Assert.Equal("#DFE8F7", Appearance.Current.Theme(false).Color("primary-ink"));
         }
         finally
         {

@@ -705,7 +705,7 @@ internal sealed partial class DiscussionWindow(
             Background = TrayvoraTheme.RailFill,
             BorderBrush = TrayvoraTheme.Border,
             ClipToBounds = true,
-            Child = new Grid { Children = { new DiscussionBackdrop(rail: true) { IsHitTestVisible = false }, grid } },
+            Child = new Grid { Children = { new DiscussionBackdrop { IsHitTestVisible = false }, grid } },
         };
     }
 

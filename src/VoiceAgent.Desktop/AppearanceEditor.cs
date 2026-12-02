@@ -100,13 +100,7 @@ internal static partial class Appearance
         {
             var light = Light();
             var key = SelectedColor();
-            Commit(options =>
-            {
-                var theme = options.Theme(light);
-                var colors = new Dictionary<string, string>(theme.Colors ?? [], StringComparer.Ordinal);
-                if (value is null) colors.Remove(key); else colors[key] = value;
-                return options.WithTheme(light, theme with { Colors = colors });
-            });
+            Commit(options => options.WithTheme(light, options.Theme(light).WithColor(key, value)));
             swatch.Background = Avalonia.Media.Brush.Parse(Current.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light));
         }
 

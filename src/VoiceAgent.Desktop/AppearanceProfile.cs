@@ -1,15 +1,32 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace VoiceAgent.Desktop;
 
-internal sealed record ThemeLook(Dictionary<string, string>? Colors = null, Dictionary<string, TextLook>? Text = null)
+internal sealed record ThemeLook(
+    Dictionary<string, string>? Colors = null,
+    Dictionary<string, TextLook>? Text = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UseDefaultPrimaryInk = false)
 {
     internal TextLook Look(string role) => Text?.GetValueOrDefault(role) ?? new();
 
-    // Profiles saved before the Midnight theme used on-accent for primary button text.
+    // Preserve the primary button ink from profiles saved before Midnight until it is explicitly reset.
     internal string? Color(string role) =>
-        Colors?.GetValueOrDefault(role) ?? (role == "primary-ink" ? Colors?.GetValueOrDefault("on-accent") : null);
+        Colors?.GetValueOrDefault(role) ??
+        (role == "primary-ink" && !UseDefaultPrimaryInk ? Colors?.GetValueOrDefault("on-accent") : null);
+
+    internal ThemeLook WithColor(string role, string? value)
+    {
+        var colors = new Dictionary<string, string>(Colors ?? [], StringComparer.Ordinal);
+        if (value is null) colors.Remove(role);
+        else colors[role] = value;
+        return this with
+        {
+            Colors = colors,
+            UseDefaultPrimaryInk = role == "primary-ink" ? value is null : UseDefaultPrimaryInk,
+        };
+    }
 }
 
 internal static class AppearanceProfile

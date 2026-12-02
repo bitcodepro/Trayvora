@@ -108,7 +108,7 @@ internal static partial class Appearance
                 .ToDictionary(entry => entry.Key, entry => entry.Value.ToUpperInvariant(), StringComparer.Ordinal);
             var text = saved.Text?.Where(entry => AppearanceProfile.Roles.Any(role => role.Id == entry.Key) && entry.Value is not null)
                 .ToDictionary(entry => entry.Key, entry => One(entry.Value)!, StringComparer.Ordinal);
-            return new(colors, text);
+            return saved with { Colors = colors, Text = text };
         }
         return new(One(options.Chat), One(options.Input), One(options.Interface), options.PlainReplies,
             Theme(options.Dark), Theme(options.Light), options.ActiveTheme is "light" or "dark" ? options.ActiveTheme : null);

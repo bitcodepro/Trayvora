@@ -41,6 +41,38 @@ public sealed class AppearanceMcpTests
         finally { folder.Delete(recursive: true); }
     }
 
+    [Fact]
+    public void ResettingPrimaryInkPreservesTheLegacyOnAccentColor()
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-appearance-");
+        try
+        {
+            var path = AppearanceProfile.PathFor(folder.FullName);
+            File.WriteAllText(path, """
+                {"Dark":{"Colors":{"on-accent":"#DFE8F7"}},"Light":{"Colors":{"on-accent":"#F4E7C0"}}}
+                """);
+            Assert.Equal("#DFE8F7", Appearance.Read(path).Theme(false).Color("primary-ink"));
+            AppearanceProfile.SetAccess(folder.FullName, true);
+
+            var applied = Exchange(folder.FullName, """{"theme":"dark","colors":{"primary-ink":"#E5EDFF"}}""");
+            Assert.Equal("#E5EDFF", DarkColors(applied).GetProperty("primary-ink").GetString());
+
+            var reset = Exchange(folder.FullName, """{"theme":"dark","colors":{"primary-ink":null}}""");
+            var expected = AppearanceProfile.DefaultColor("primary-ink", false);
+            Assert.Equal(expected, DarkColors(reset).GetProperty("primary-ink").GetString());
+            Assert.Equal("#DFE8F7", DarkColors(reset).GetProperty("on-accent").GetString());
+            Assert.Equal("#F4E7C0", Appearance.Read(path).Theme(true).Color("primary-ink"));
+
+            var laterEdit = Exchange(folder.FullName, """{"theme":"dark","colors":{"on-accent":"#BECCDD"}}""");
+            Assert.Equal(expected, DarkColors(laterEdit).GetProperty("primary-ink").GetString());
+            Assert.Equal("#BECCDD", DarkColors(laterEdit).GetProperty("on-accent").GetString());
+        }
+        finally { folder.Delete(recursive: true); }
+
+        static JsonElement DarkColors(JsonElement response) =>
+            response.GetProperty("structuredContent").GetProperty("dark").GetProperty("colors");
+    }
+
     private static JsonElement Exchange(string directory, string patch)
     {
         using var input = new StringReader("""

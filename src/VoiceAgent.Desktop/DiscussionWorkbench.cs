@@ -237,8 +237,7 @@ internal sealed partial class DiscussionWindow
         _explorer = new WorkspaceExplorer(OpenExplorerFile, ExplorerSettingsDirectory);
         _explorer.ChangedFilesUpdated += RefreshChangeNavigation;
 
-        var canvasGlow = new DiscussionBackdrop { IsHitTestVisible = false };
-        var timeline = new Grid { ClipToBounds = true, Children = { canvasGlow, _scroll, _jump } };
+        var timeline = new Grid { ClipToBounds = true, Children = { _scroll, _jump } };
         var runActions = TrayvoraTheme.Row(_queuePause, _pause);
         runActions.Margin = new Thickness(12, 0);
         Grid.SetRow(runActions, 1);
@@ -250,7 +249,7 @@ internal sealed partial class DiscussionWindow
         var heading = new StackPanel { Children = { _dateRow, _contextBar } };
         var body = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Children = { heading, timeline, runActions } };
         var composer = BuildComposer();
-        var chat = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), ClipToBounds = true };
+        var chat = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Background = TrayvoraTheme.Background, ClipToBounds = true };
         Grid.SetRow(composer, 1);
         chat.Children.AddRange([body, composer]);
         _conversation = chat;
