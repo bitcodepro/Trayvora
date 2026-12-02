@@ -2188,7 +2188,8 @@ internal sealed partial class DiscussionWindow(
                 var workLog = stream.WorkLog;
                 var completedDesktop = stream.DesktopDeliveryFinished || !dispatched ? stream.DesktopDeliveryId : null;
                 // Claude Code prints its own error (for example a sign-in failure) as reply text; show it once, as the failure.
-                var echo = error is IOException && partial.Length > 0 && error.Message.Contains(partial, StringComparison.Ordinal);
+                var echo = error is IOException and not ClaudeChats.UnansweredUpdatesException &&
+                    partial.Length > 0 && error.Message.Contains(partial, StringComparison.Ordinal);
                 if (partial.Length > 0 && !echo)
                 {
                     _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, partial, DateTimeOffset.Now, Note: stream.StopOutcome ?? stream.Notes,

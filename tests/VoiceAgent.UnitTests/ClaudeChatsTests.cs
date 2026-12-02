@@ -247,6 +247,47 @@ public sealed class ClaudeChatsTests
         Assert.Equal("original answer", parser.Result);
     }
 
+    [Theory]
+    [InlineData("unanswered")]
+    [InlineData("complete")]
+    [InlineData("stop")]
+    public async Task CleanClaudeExitDistinguishesUnansweredUpdatesFromCompletionAndStop(string scenario)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var stop = new CancellationTokenSource();
+        var stream = new ReplyStream(bound);
+        var executable = Path.ChangeExtension(typeof(AppServerFixture.Program).Assembly.Location, ".exe");
+        var profile = Path.Combine(Path.GetTempPath(), $"trayvora-claude-fixture-{Guid.NewGuid():N}");
+        var chat = new ClaudeChat(Guid.NewGuid(), AppContext.BaseDirectory, "fixture");
+        var send = ClaudeChats.SendAsync(executable, profile, chat, scenario, stop.Token, stream,
+            confirm: (_, _, _) => throw new InvalidOperationException("Unexpected tool prompt"));
+        var steer = await stream.WaitForInputAsync(bound.Token);
+        Assert.NotNull(steer);
+        await steer("correction", bound.Token);
+
+        if (scenario == "unanswered")
+        {
+            var error = await Assert.ThrowsAnyAsync<IOException>(() => send.WaitAsync(bound.Token));
+            Assert.Equal("Claude Code exited before answering all task updates.", error.Message);
+            Assert.Equal("Original answer.", stream.Text);
+            Assert.False(stream.StopConfirmed);
+        }
+        else if (scenario == "stop")
+        {
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send.WaitAsync(bound.Token));
+            Assert.True(stream.StopConfirmed);
+            Assert.Equal("Original answer.", stream.Text);
+        }
+        else
+        {
+            Assert.Equal("Original answer.\n\nFollow-up answer.", await send.WaitAsync(bound.Token));
+        }
+
+        Assert.Null(stream.Steer);
+    }
+
     private sealed class IdleWindows
     {
         private readonly System.Threading.Channels.Channel<(CancellationToken Token, TaskCompletionSource Elapsed)> _started =

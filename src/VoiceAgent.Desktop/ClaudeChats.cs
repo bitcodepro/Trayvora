@@ -13,6 +13,8 @@ internal enum ClaudePermissions { Ask, AllowEdits, AllowAll }
 
 internal static class ClaudeChats
 {
+    internal sealed class UnansweredUpdatesException() : IOException("Claude Code exited before answering all task updates.");
+
     internal static string Mode(ClaudePermissions permissions) => permissions switch
     {
         ClaudePermissions.AllowEdits => "acceptEdits",
@@ -284,6 +286,7 @@ internal static class ClaudeChats
         using var process = Process.Start(start) ?? throw new IOException("Could not start Claude Code.");
         var parser = new ClaudeStreamParser(stream);
         var stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        var completion = ClaudeToolPrompts.Completion.Finished;
         try
         {
             if (stream?.BeforeDispatch is { } dispatch) await dispatch();
@@ -292,7 +295,7 @@ internal static class ClaudeChats
             {
                 using var hardStop = CancellationTokenSource.CreateLinkedTokenSource(stream.Emergency);
                 using var deadline = ct.Register(() => hardStop.CancelAfter(TimeSpan.FromSeconds(8)));
-                var completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream);
+                completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream);
                 if (completion == ClaudeToolPrompts.Completion.UpdateTimedOut)
                     return parser.Result ?? throw new IOException("Claude did not report a result for the remaining task updates.");
                 if (completion == ClaudeToolPrompts.Completion.Interrupted)
@@ -315,6 +318,11 @@ internal static class ClaudeChats
             }
             if (!process.HasExited) await process.WaitForExitAsync(ct);
             var errors = await stderr;
+            if (completion == ClaudeToolPrompts.Completion.UpdatesUnanswered && process.ExitCode == 0 && !parser.Failed)
+            {
+                if (!string.IsNullOrWhiteSpace(parser.Result)) stream?.Replace(parser.Result);
+                throw new UnansweredUpdatesException();
+            }
             if (process.ExitCode != 0 || parser.Failed || parser.Result is null)
                 throw new IOException(ErrorLog.Redact(FailureMessage(parser.Result, errors, parser.Other)));
             return parser.Result;

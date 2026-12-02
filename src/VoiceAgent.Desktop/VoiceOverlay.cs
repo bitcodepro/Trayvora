@@ -1801,7 +1801,10 @@ internal sealed class VoiceOverlay : Window
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         { _status.Text = "Claude request cancelled."; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        { _status.Text = error.Message; }
+        {
+            if (error is ClaudeChats.UnansweredUpdatesException) _answer.Text = stream.Text;
+            _status.Text = error.Message;
+        }
         catch (Exception)
         { _status.Text = "Could not run Claude Code. Check the executable and session."; }
         finally

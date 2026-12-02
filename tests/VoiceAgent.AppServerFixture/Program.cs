@@ -2,10 +2,10 @@ using System.Text.Json;
 
 namespace VoiceAgent.AppServerFixture;
 
-// A subprocess for exercising the real stdio transport without loading a shell or an installed Codex profile.
+// A subprocess for exercising agent stdio without loading a shell or an installed profile.
 public static class Program
 {
-    private static int Main(string[] args) => args is [var scenario] ? scenario switch
+    private static int Main(string[] args) => args is ["--print", ..] ? ClaudeFollowUp() : args is [var scenario] ? scenario switch
     {
         "handshake" => Handshake(),
         "approvals" => VerifyApprovals(),
@@ -13,6 +13,32 @@ public static class Program
         "malformed" => MalformedReply(),
         _ => 2,
     } : 2;
+
+    private static int ClaudeFollowUp()
+    {
+        var initial = Read();
+        var scenario = initial.GetProperty("message").GetProperty("content").GetString();
+        var update = Read();
+        if (update.GetProperty("priority").GetString() != "next") return 1;
+        var uuid = update.GetProperty("uuid").GetGuid();
+        const string original = """{"type":"result","result":"Original answer."}""";
+        if (scenario == "stop") Console.WriteLine(original);
+        Console.WriteLine(JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true }));
+        if (scenario != "stop") Console.WriteLine(original);
+        if (scenario == "complete")
+            Console.WriteLine(JsonSerializer.Serialize(new { type = "result", result = "Follow-up answer.", user_message_uuid = uuid }));
+        if (scenario == "stop")
+        {
+            var interrupt = Read();
+            if (interrupt.GetProperty("request").GetProperty("subtype").GetString() != "interrupt") return 2;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                type = "control_response",
+                response = new { subtype = "success", request_id = interrupt.GetProperty("request_id") },
+            }));
+        }
+        return 0;
+    }
 
     private static int Handshake()
     {

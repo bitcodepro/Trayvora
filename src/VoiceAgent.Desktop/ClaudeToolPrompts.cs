@@ -7,7 +7,7 @@ namespace VoiceAgent.Desktop;
 internal static class ClaudeToolPrompts
 {
     internal delegate Task<bool> Confirm(string name, JsonElement input, CancellationToken ct);
-    internal enum Completion { Finished, Interrupted, UpdateTimedOut }
+    internal enum Completion { Finished, Interrupted, UpdateTimedOut, UpdatesUnanswered }
     private sealed record FollowUp(Guid Id, string Text, CancellationToken Token)
     {
         public TaskCompletionSource Receipt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -45,6 +45,7 @@ internal static class ClaudeToolPrompts
         var sentUpdates = 0;
         var firstResultSeen = false;
         var updateTimedOut = false;
+        var outputClosed = false;
         waitForUpdateIdle ??= token => Task.Delay(TimeSpan.FromSeconds(30), token);
         CancellationTokenSource? updateIdle = null;
         Task? pickupDeadline = null;
@@ -151,7 +152,11 @@ internal static class ClaudeToolPrompts
                     continue;
                 }
                 var line = await next.ConfigureAwait(false);
-                if (line is null) break;
+                if (line is null)
+                {
+                    outputClosed = true;
+                    break;
+                }
                 JsonElement data;
                 try { data = JsonSerializer.Deserialize<JsonElement>(line); }
                 catch (JsonException)
@@ -258,7 +263,9 @@ internal static class ClaudeToolPrompts
             stdin.Close();
         }
         parser.IncludePreviousResults(previousResults);
-        return updateTimedOut ? Completion.UpdateTimedOut : interruptAccepted ? Completion.Interrupted : Completion.Finished;
+        if (interruptAccepted) return Completion.Interrupted;
+        if (updateTimedOut) return Completion.UpdateTimedOut;
+        return outputClosed && awaitingResult.Count > 0 ? Completion.UpdatesUnanswered : Completion.Finished;
     }
 
     // Legacy CLI events have no input IDs. Only real main-turn output after a replay can renew its idle window.
