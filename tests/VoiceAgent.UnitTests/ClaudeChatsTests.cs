@@ -248,8 +248,10 @@ public sealed class ClaudeChatsTests
 
     [Theory]
     [InlineData("unanswered")]
+    [InlineData("unanswered-partial")]
     [InlineData("complete")]
     [InlineData("stop")]
+    [InlineData("stop-partial")]
     public async Task CleanClaudeExitDistinguishesUnansweredUpdatesFromCompletionAndStop(string scenario)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -265,19 +267,21 @@ public sealed class ClaudeChatsTests
         Assert.NotNull(steer);
         await steer("correction", bound.Token);
 
-        if (scenario == "unanswered")
+        var unfinishedText = scenario.EndsWith("-partial", StringComparison.Ordinal)
+            ? "Original answer.\n\nFollow-up started." : "Original answer.";
+        if (scenario is "unanswered" or "unanswered-partial")
         {
             var error = await Assert.ThrowsAnyAsync<IOException>(() => send.WaitAsync(bound.Token));
             Assert.Equal("Claude Code exited before answering all task updates.", error.Message);
-            Assert.Equal("Original answer.", stream.Text);
+            Assert.Equal(unfinishedText, stream.Text);
             Assert.False(stream.StopConfirmed);
         }
-        else if (scenario == "stop")
+        else if (scenario is "stop" or "stop-partial")
         {
             stop.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send.WaitAsync(bound.Token));
             Assert.True(stream.StopConfirmed);
-            Assert.Equal("Original answer.", stream.Text);
+            Assert.Equal(unfinishedText, stream.Text);
         }
         else
         {

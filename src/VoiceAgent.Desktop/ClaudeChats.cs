@@ -303,7 +303,7 @@ internal static class ClaudeChats
                 {
                     stream.StopConfirmed = true;
                     stream.StopOutcome = "Claude confirmed the stop.";
-                    if (!parser.Failed && !string.IsNullOrWhiteSpace(parser.Result)) stream.Replace(parser.Result);
+                    if (!parser.Failed) parser.PreserveInterruptedReply();
                     await process.WaitForExitAsync(hardStop.Token);
                     throw new OperationCanceledException(ct);
                 }
@@ -338,7 +338,7 @@ internal static class ClaudeChats
 
         UnansweredUpdatesException UnansweredUpdates(string message)
         {
-            if (!string.IsNullOrWhiteSpace(parser.Result)) stream?.Replace(parser.Result);
+            parser.PreserveInterruptedReply();
             return new UnansweredUpdatesException(message);
         }
     }
@@ -352,6 +352,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
 {
     private readonly System.Text.StringBuilder _other = new();
     private bool _partial;
+    private bool _liveTextPrecedesResult;
     private string? _messageId;
     private readonly Dictionary<string, string> _tools = new(StringComparer.Ordinal);
 
@@ -363,6 +364,14 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         if (earlier[^1] != Result) earlier.Add(Result);
         Result = string.Join("\n\n", earlier);
     }
+    internal void PreserveInterruptedReply()
+    {
+        if (stream is null || string.IsNullOrWhiteSpace(Result)) return;
+        // The live bubble can still contain text from the result that just finished.
+        var unfinished = _liveTextPrecedesResult ? null : stream.Text;
+        stream.Replace(string.IsNullOrWhiteSpace(unfinished) ? Result : Result + "\n\n" + unfinished);
+    }
+
     public bool Failed { get; private set; }
 
     /// <summary>Output that was not a JSON event; shown when Claude Code exits without a result.</summary>
@@ -416,6 +425,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
                 SystemEvent(root);
                 break;
             case "result":
+                _liveTextPrecedesResult = true;
                 Result = Text(root, "result");
                 Failed = root.TryGetProperty("is_error", out var flag) && flag.ValueKind == JsonValueKind.True;
                 Denials(root);
@@ -439,7 +449,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
             case "content_block_delta" when main && item.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object
                 && Text(delta, "type") == "text_delta":
                 stream?.Activity(null, record: false);
-                stream?.Append(Text(delta, "text"));
+                AppendText(Text(delta, "text"));
                 break;
         }
     }
@@ -455,9 +465,20 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         foreach (var block in content.EnumerateArray())
         {
             if (block.ValueKind != JsonValueKind.Object) continue;
-            if (main && !_partial && Text(block, "type") == "text") stream?.Append(Text(block, "text"), confirmReceipt: agentReply);
+            if (main && !_partial && Text(block, "type") == "text") AppendText(Text(block, "text"), confirmReceipt: agentReply);
             else ObserveBlock(block, main);
         }
+    }
+
+    private void AppendText(string? text, bool confirmReceipt = true)
+    {
+        if (stream is null || string.IsNullOrEmpty(text)) return;
+        if (_liveTextPrecedesResult)
+        {
+            stream.Restart();
+            _liveTextPrecedesResult = false;
+        }
+        stream.Append(text, confirmReceipt);
     }
 
     private void ObserveBlock(JsonElement block, bool main)

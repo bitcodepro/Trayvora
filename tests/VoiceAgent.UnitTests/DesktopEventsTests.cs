@@ -986,7 +986,7 @@ public sealed partial class DesktopEventsTests
                     confirm: (_, _, _) => throw new InvalidOperationException("Unexpected tool prompt"),
                     waitForUpdateIdle: ct =>
                     {
-                        timerStarted.SetResult();
+                        timerStarted.TrySetResult();
                         return idleElapsed.Task.WaitAsync(ct);
                     });
             }, () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => claude)
@@ -1017,6 +1017,14 @@ public sealed partial class DesktopEventsTests
             var update = Assert.Single(active.Messages, message => message.TaskUpdate);
             Assert.Equal(DeliveryRecipients.None, update.UnconfirmedFor);
 
+            if (scenario == "timeout-relay")
+            {
+                bool HasLiveFollowUp() => view.GetLogicalDescendants().OfType<SelectableTextBlock>()
+                    .Any(block => block.Text == "Follow-up started.");
+                PumpUntil(HasLiveFollowUp);
+                Assert.True(HasLiveFollowUp());
+            }
+
             idleElapsed.SetResult();
             PumpUntil(() => !view.IsRunning);
             Assert.False(view.IsRunning);
@@ -1027,7 +1035,7 @@ public sealed partial class DesktopEventsTests
             Assert.DoesNotContain(saved.Messages, message => message.Decision is not null || message.To == DiscussionMember.Codex);
             var partial = Assert.Single(saved.Messages, message => message.Sender == DiscussionMember.Claude && message.Interrupted);
             Assert.Equal(DiscussionMember.Boss, partial.To);
-            Assert.Equal(scenario == "timeout-relay" ? "Codex: Original answer." :
+            Assert.Equal(scenario == "timeout-relay" ? "Codex: Original answer.\n\nFollow-up started." :
                 "Boss: Decision needed: Which check?\nOption: Run unit tests\nOption: Run integration tests", partial.Text);
             var warning = Assert.Single(saved.Messages, message => message.Sender == DiscussionMember.Claude && message.Failed);
             Assert.Equal("Claude did not report a result for the remaining task updates.", warning.Text);
