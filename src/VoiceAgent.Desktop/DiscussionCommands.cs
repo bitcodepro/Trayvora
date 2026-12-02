@@ -327,7 +327,7 @@ internal sealed partial class DiscussionWindow
         _runCommand.IsEnabled = _commandInput.IsEnabled = _commandChoices.IsEnabled = false;
         UpdateComposer();
         _status.Text = $"Running {name}…";
-        string nextInput = "/";
+        string nextInput = "";
         string? workspace = null;
         string? mcpProfile = null;
         try
