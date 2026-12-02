@@ -265,10 +265,43 @@ public sealed partial class DesktopEventsTests
                 text => text.IsEffectivelyVisible && text.Text?.Contains("Delete “Disposable discussion”") == true);
             ConfirmDiscussion("Keep");
             Assert.Equal(spare.Id, store.ReadRoom(spare.Id).Id);
+
+            var reopenSpare = WaitForButton(view, spare.Title);
+            var returnToActive = WaitForButton(view, previousRoom.Title);
+            reopenSpare.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => view.CurrentRoom?.Id == spare.Id);
+            var targetFolder = Directory.CreateDirectory(Path.Combine(store.Directory, "attachments", spare.Id.ToString("N")));
+            var inFlight = Path.Combine(targetFolder.FullName, "in-flight.txt");
+            var attemptedDuringCopy = false;
+            void TryDeleteWhileCopying()
+            {
+                if (!view.Attachments.Copying || attemptedDuringCopy) return;
+                attemptedDuringCopy = true;
+                returnToActive.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(previousRoom.Id, view.CurrentRoom?.Id);
+                deleteDiscussion.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.False(Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
+                    button => Equals(button.Content, "Delete session")).IsEffectivelyVisible);
+                Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text =>
+                    text.IsEffectivelyVisible && text.Text == "Finish or stop activity in this discussion before deleting it.");
+                Assert.Equal(spare.Id, store.ReadRoom(spare.Id).Id);
+            }
+
+            using (File.Open(inFlight, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                view.Attachments.Changed += TryDeleteWhileCopying;
+                try { Pump(view.Attachments.AddFilesAsync([sourceFile])); }
+                finally { view.Attachments.Changed -= TryDeleteWhileCopying; }
+            }
+            Assert.True(attemptedDuringCopy);
+            Assert.True(File.Exists(inFlight));
+            Assert.False(view.Attachments.Copying);
+
             deleteDiscussion.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             ConfirmDiscussion("Delete session");
             Pump(view.PendingSaves);
             Assert.Equal([previousRoom.Id], store.ListHeaders().Select(room => room.Id));
+            Assert.False(File.Exists(inFlight));
             Assert.Equal(previousRoom.Id, view.CurrentRoom?.Id);
             Assert.Equal("Keep the active draft", composer.Text);
         }

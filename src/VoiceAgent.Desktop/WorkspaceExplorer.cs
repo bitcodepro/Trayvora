@@ -34,6 +34,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private readonly Button _add = SmallButton("+", "Add folder");
     private readonly Button _refresh = SmallButton("↻", "Refresh folders and Git status");
     private readonly Border _emptyContext;
+    private readonly TextBlock _emptyContextHint = TrayvoraTheme.Hint("");
     private readonly DispatcherTimer _watchTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private CancellationTokenSource? _activation;
     private bool _active = true;
@@ -131,7 +132,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         };
         _emptyContext = new Border
         {
-            Padding = new Thickness(9), Child = TrayvoraTheme.Hint("Add a workspace folder to browse files and review changes."),
+            Padding = new Thickness(9), Child = _emptyContextHint,
         };
         var fileTree = new Border
         {
@@ -147,7 +148,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         _add.IsEnabled = false;
         _add.Click += async (_, _) => await AddFoldersAsync();
         _refresh.Click += (_, _) => RefreshAll();
-        _includeWorkspace.IsCheckedChanged += (_, _) => ReconcileRoots();
+        _includeWorkspace.IsCheckedChanged += (_, _) => UpdateWorkspaceVisibility();
         _changes.IsCheckedChanged += (_, _) => RefreshAll();
         _watchTimer.Tick += (_, _) => RefreshChangedRoots();
         AttachedToVisualTree += (_, _) => { _attached = true; UpdateWatchers(); };
@@ -291,8 +292,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
     private void ReconcileRoots()
     {
-        var wanted = (_includeWorkspace.IsChecked == true ? _workspace : [])
-            .Concat(_added).Distinct(Paths).ToArray();
+        var wanted = _workspace.Concat(_added).Distinct(Paths).ToArray();
         foreach (var path in _roots.Keys.Except(wanted, Paths).ToArray())
         {
             var root = _roots[path];
@@ -425,9 +425,20 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         ToolTip.SetTip(node.Badge, string.IsNullOrEmpty(title) ? null : title);
     }
 
+    private void UpdateWorkspaceVisibility()
+    {
+        var showSessionRoots = _includeWorkspace.IsChecked == true;
+        foreach (var (path, root) in _roots)
+            root.Node.Item.IsVisible = showSessionRoots || _added.Contains(path, Paths);
+        _emptyContext.IsVisible = !_roots.Values.Any(root => root.Node.Item.IsVisible);
+        _emptyContextHint.Text = _roots.Count == 0
+            ? "Add a workspace folder to browse files and review changes."
+            : "Session workspace is hidden.";
+    }
+
     private void UpdateNotice()
     {
-        _emptyContext.IsVisible = _roots.Count == 0;
+        UpdateWorkspaceVisibility();
         SetNotice("");
     }
 

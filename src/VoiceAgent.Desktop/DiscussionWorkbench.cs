@@ -402,7 +402,6 @@ internal sealed partial class DiscussionWindow
     {
         var latest = _room?.Messages.LastOrDefault();
         _dateRow.IsVisible = latest is not null;
-        _contextBar.IsVisible = latest is not null || _room?.ParentRoom.HasValue == true;
         _timelineDate.Text = latest?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
     }
 

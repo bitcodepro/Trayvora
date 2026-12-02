@@ -162,7 +162,7 @@ internal sealed partial class DiscussionWindow(
     private readonly Button _send = new() { Content = ComposerIcon(TrayvoraTheme.IconSend) };
     private readonly Button _attachButton = new() { Content = ComposerIcon("\uE723") };
     private ComposerAttachments? _attachments;
-    private ComposerAttachments Attachments => _attachments ??= new ComposerAttachments(
+    internal ComposerAttachments Attachments => _attachments ??= new ComposerAttachments(
         () => _room is { } room ? AttachmentsFolder(room) : null, () =>
         {
             if (_room is null) NewRoom();
@@ -1475,7 +1475,7 @@ internal sealed partial class DiscussionWindow(
     private bool CanDeleteRoom(DiscussionRoom room) =>
         !room.IsDeleted && !_deletingDiscussionFolder && _folderEdit is null && _roomRenameEditor is null &&
         !_runs.ContainsKey(room.Id) && _commandRoomId != room.Id && _dictationRoomId != room.Id &&
-        (!ReferenceEquals(room, _room) || !Attachments.Copying);
+        !Attachments.CopyingInto(AttachmentsFolder(room));
 
     private void RequestRoomDeletion(Guid id)
     {

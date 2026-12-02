@@ -53,7 +53,7 @@ internal sealed partial class DiscussionWindow
     {
         HidePanel();
         _contextBar.Children.Clear();
-        _contextBar.IsVisible = room is { } current && (current.Messages.Count > 0 || current.ParentRoom.HasValue);
+        _contextBar.IsVisible = room is not null;
         if (room is null) return;
         _visitBaseline = room.LastViewed;
         var brief = TrayvoraTheme.Chip("Shared brief");

@@ -219,6 +219,20 @@ public sealed partial class DesktopEventsTests
             view.RefreshAgentPresence(force: true);
             WaitForButton(view, "Codex ready");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "Ready to work with multiple agents");
+            var sharedBrief = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Shared brief"));
+            Assert.Empty(store.ReadRoom(room.Id).Messages);
+            Assert.True(sharedBrief.IsEffectivelyVisible);
+            sharedBrief.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var briefEditor = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(),
+                box => box.PlaceholderText == "Shared goal, constraints and decisions for both agents");
+            Assert.True(briefEditor.IsEffectivelyVisible);
+            const string brief = "Prepare the plan before editing anything.";
+            briefEditor.Text = brief;
+            PumpUntil(() => store.ReadRoom(room.Id).Brief == brief);
+            var savedBrief = store.ReadRoom(room.Id);
+            Assert.Equal(brief, savedBrief.Brief);
+            Assert.Empty(savedBrief.Messages);
+            sharedBrief.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
             var sidebar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-sidebar"));
             Assert.DoesNotContain(sidebar.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text is "Trayvora" or "T");
@@ -400,6 +414,38 @@ public sealed partial class DesktopEventsTests
             viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Dark theme"))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Assert.False(TrayvoraTheme.IsLight);
+
+            var repository = Directory.CreateDirectory(Path.Combine(folder.FullName, "session-only-repo")).FullName;
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(repository));
+            var nested = Directory.CreateDirectory(Path.Combine(repository, "nested-changes")).FullName;
+            var firstChange = Path.Combine(nested, "a.txt");
+            var secondChange = Path.Combine(nested, "b.txt");
+            File.WriteAllText(firstChange, "first change");
+            File.WriteAllText(secondChange, "second change");
+            workspaceExplorer.SetWorkspace(repository);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Count == 2 && FindFile("nested-changes") is not null);
+            var nestedRow = Assert.IsType<TreeViewItem>(FindFile("nested-changes"));
+            nestedRow.IsExpanded = true;
+            PumpUntil(() => FindFile("a.txt") is not null);
+            var firstChangeRow = Assert.IsType<TreeViewItem>(FindFile("a.txt"));
+            view.OpenExplorerFile(firstChange, repository);
+
+            var showWorkspace = Assert.Single(workspaceExplorer.GetLogicalDescendants().OfType<CheckBox>(),
+                box => Equals(box.Content, "Show session workspace"));
+            showWorkspace.IsChecked = false;
+            Assert.False(nestedRow.IsEffectivelyVisible);
+            Assert.Equal([firstChange, secondChange], workspaceExplorer.ChangedFiles.Select(change => change.Path));
+            var preview = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            var nextChange = Assert.Single(preview.FooterActions.Children.OfType<Button>(), button => Equals(button.Content, "Next change ›"));
+            Assert.True(nextChange.IsEnabled);
+            nextChange.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains(Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>()).GetLogicalDescendants().OfType<TextBlock>(),
+                text => text.Text == "b.txt");
+
+            showWorkspace.IsChecked = true;
+            Assert.True(nestedRow.IsEffectivelyVisible);
+            Assert.True(nestedRow.IsExpanded);
+            Assert.Same(firstChangeRow, FindFile("a.txt"));
             view.Pause();
             Pump(view.PendingSaves);
         }

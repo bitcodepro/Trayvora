@@ -67,8 +67,11 @@ internal sealed class ComposerAttachments
         return added;
     }
 
-    private CancellationTokenSource? _copy;
+    private (CancellationTokenSource Stop, string Folder)? _copy;
     public bool Copying => _copy is not null;
+
+    internal bool CopyingInto(string folder) =>
+        _copy is { } copy && string.Equals(copy.Folder, folder, StringComparison.OrdinalIgnoreCase);
 
     public async Task AddFilesAsync(IEnumerable<string> paths)
     {
@@ -78,7 +81,7 @@ internal sealed class ComposerAttachments
         var folder = EnsureFolder();
         if (folder is null) return;
         using var stop = new CancellationTokenSource();
-        _copy = stop;
+        _copy = (stop, folder);
         Changed?.Invoke();
         try
         {
@@ -114,7 +117,7 @@ internal sealed class ComposerAttachments
         finally { _copy = null; Redraw(); }
     }
 
-    public void CancelCopy() => _copy?.Cancel();
+    public void CancelCopy() => _copy?.Stop.Cancel();
 
     /// <summary>Saves a pasted or dropped picture as PNG and attaches it.</summary>
     public bool AddImage(Bitmap image)
