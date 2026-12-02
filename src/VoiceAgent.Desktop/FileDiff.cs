@@ -11,10 +11,10 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
     private readonly record struct Line(string Text, bool Terminated);
     private readonly record struct Row(char Kind, Line Line);
 
-    internal static async Task<FileDiff> ReadAsync(string path, string? workspace, CancellationToken cancellationToken)
+    internal static async Task<FileDiff> ReadAsync(string path, string? workspace, CancellationToken cancellationToken, bool allowUnknown = false)
     {
         // Recheck the linked path just before reading. Resolve a missing path for deleted tracked files.
-        path = FilePreview.ResolvePath(path, mustExist: false, workspace ?? Path.GetDirectoryName(path));
+        path = FilePreview.ResolvePath(path, mustExist: false, allowUnknown, workspace ?? Path.GetDirectoryName(path));
         var directory = LocalActions.Workspace(workspace ?? Path.GetDirectoryName(path)!);
         var git = LocalActions.GitExecutable();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -23,7 +23,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         var root = await LocalActions.RunGitWithLimitAsync(git, directory, ct, 32_768, "rev-parse", "--show-toplevel")
             ?? throw new IOException("This file is outside a Git repository.");
         root = LocalActions.Workspace(root);
-        path = FilePreview.ResolvePath(path, mustExist: false, workspace ?? directory);
+        path = FilePreview.ResolvePath(path, mustExist: false, allowUnknown, workspace ?? directory);
         var relative = Path.GetRelativePath(root, path).Replace('\\', '/');
         if (relative == ".." || relative.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(relative))
             throw new IOException("This file is outside the Git repository.");
@@ -47,7 +47,7 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        path = FilePreview.ResolvePath(path, mustExist: false, workspace ?? directory);
+        path = FilePreview.ResolvePath(path, mustExist: false, allowUnknown, workspace ?? directory);
         var after = await ReadDiskAsync(path, ct);
         if (before is null && after is null) throw new IOException("The file is missing from disk and from the Git base.");
         return await Task.Run(() => Build(relative, head is null ? "empty repository" : "HEAD " + head[..Math.Min(head.Length, 8)],
@@ -146,8 +146,16 @@ internal sealed record FileDiff(string Base, string Unified, string Before, stri
         return new FileDiff(basis, header.ToString().TrimEnd('\r', '\n'), left.ToString(), right.ToString());
     }
 
+    private const int LineNumberWidth = 5;
+    private const string NumberSeparator = "  ";
     private static void WriteNumbered(StringBuilder output, int number, char mark, string text) =>
-        output.Append(number.ToString(CultureInfo.InvariantCulture).PadLeft(5)).Append("  ").Append(mark).Append(' ').AppendLine(text);
+        output.Append(number.ToString(CultureInfo.InvariantCulture).PadLeft(LineNumberWidth)).Append(NumberSeparator).Append(mark).Append(' ').AppendLine(text);
+
+    internal static char SplitMarker(string row)
+    {
+        var offset = LineNumberWidth + NumberSeparator.Length;
+        return row.Length > offset ? row[offset] : ' ';
+    }
 
     private static Line[] Lines(string? content)
     {

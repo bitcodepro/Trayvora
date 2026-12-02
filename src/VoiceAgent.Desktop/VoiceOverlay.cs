@@ -6,6 +6,7 @@ using System.Text;
 using Avalonia.Threading;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Media;
 using VoiceAgent.Application;
@@ -147,13 +148,22 @@ internal sealed class VoiceOverlay : Window
         }
         _answer.TextChanged += (_, _) => _feed.Update(_answer.Text);
         if (_replyAudio is not null) _feed.Speak = text => _replyAudio.ReadAsync(text);
-        _feed.OpenFile = (path, entry) => ShowFile(path, entry.Workspace, null, (to, quote) =>
+        _feed.OpenFile = (path, entry) => ShowFile(path, entry.Workspace, null, request =>
         {
-            if (_operation is not null) return;
-            _mode.SelectedIndex = to == DiscussionTarget.Claude ? 3 : 0;
+            var claude = request.Target == DiscussionTarget.Claude;
+            if (_suspended || _operation is not null) return "Wait for the current request to finish.";
+            if (request.Question is not null)
+            {
+                if (claude && _claudeChat is null) return "Select a Claude Code session first.";
+                _codexRun = claude ? SendClaudeAsync(request.Text)
+                    : _sharedChat?.HasChat == true ? SendSharedTrackedAsync(request.Text, silent: false)
+                    : SendAsync(request.Text, RequestRoute.Codex);
+                return null;
+            }
+            _mode.SelectedIndex = claude ? 3 : 0;
             CloseDiscussion();
-            PromptTemplates.InsertInto(_transcript, quote);
-            _transcript.Focus();
+            PromptTemplates.InsertInto(_transcript, request.Text);
+            return null;
         });
         _feed.Reply = quote => { PromptTemplates.InsertInto(_transcript, quote); _transcript.CaretIndex = _transcript.Text?.Length ?? 0; };
         SetHotkeyMessage(hotkeyMessage);
@@ -191,7 +201,11 @@ internal sealed class VoiceOverlay : Window
                 _status.Text = "Could not create a chat. Check access to the history folder.";
             }
         };
-        var discussionButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconGroup, "Discussion", "You · Codex · Claude");
+        var discussionButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconGroup, "Discussions", "You · Codex · Claude");
+        discussionButton.Background = TrayvoraTheme.AccentSoft;
+        discussionButton.Foreground = TrayvoraTheme.Text;
+        discussionButton.BorderBrush = TrayvoraTheme.RoleBrush("accent-pressed");
+        discussionButton.BorderThickness = new Thickness(1);
         discussionButton.Click += (_, _) => OpenDiscussion();
         var historyButton = TrayvoraTheme.NavItem(TrayvoraTheme.IconHistory, "History", "Past requests");
         var audioToTextButton = TrayvoraTheme.NavItem("\uE8D6", "Audio to text", "MP3, WAV → text");
@@ -445,7 +459,7 @@ internal sealed class VoiceOverlay : Window
         }
         var navModes = new StackPanel { Spacing = 2 };
         navModes.Children.AddRange(_modeButtons);
-        navModes.IsVisible = settingsDirectory is not null;
+        var ideIntegration = new StackPanel { Spacing = 3 };
         if (settingsDirectory is not null)
         {
             var preference = Path.Combine(settingsDirectory, "follow-ide.json");
@@ -456,7 +470,7 @@ internal sealed class VoiceOverlay : Window
                 try { SettingsFile.Write(preference, new IdeSession.Options(_followIde.IsChecked == true)); }
                 catch (Exception error) { _status.Text = error.Message; }
             };
-            navModes.Children.Add(_followIde);
+            ideIntegration.Children.Add(_followIde);
             var bridge = new Button { Content = "Export VS Code extension…" };
             TrayvoraTheme.Ghost(bridge);
             bridge.Click += async (_, _) =>
@@ -473,7 +487,7 @@ internal sealed class VoiceOverlay : Window
                 }
                 catch (Exception error) { _status.Text = error.Message; }
             };
-            navModes.Children.Add(bridge);
+            ideIntegration.Children.Add(bridge);
         }
         var brand = new StackPanel
         {
@@ -498,34 +512,66 @@ internal sealed class VoiceOverlay : Window
             },
         };
         _stateText.Text = "Ready";
-        var sidebarTop = new StackPanel
-        {
-            Spacing = 6,
-            Children =
-            {
-                brand,
-                TrayvoraTheme.Caption("Modes"), navModes,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Workspace"), discussionButton, historyButton,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Tools"), audioToTextButton, textToAudioButton, activityButton, errorLogButton, terminalButton,
-                new Border { Height = 8 },
-                TrayvoraTheme.Caption("Accounts"), _chatGptButton, _claudeButton,
-            },
-        };
+        var secondaryItems = new StackPanel { Spacing = 3 };
+        if (settingsDirectory is not null)
+            secondaryItems.Children.AddRange([TrayvoraTheme.Caption("Modes"), navModes, TrayvoraTheme.Divider()]);
+        secondaryItems.Children.AddRange([TrayvoraTheme.Caption("Tools"),
+            historyButton, audioToTextButton, textToAudioButton, activityButton, errorLogButton, terminalButton]);
         var startButton = TrayvoraTheme.NavItem("\uE897", "Get started", "Readiness · shortcuts");
-        var settingsButton = TrayvoraTheme.NavItem("\uE713", "Settings", "Speech, voices, keys");
+        var settingsButton = TrayvoraTheme.NavItem("\uE713", "Settings");
+        settingsButton.IsVisible = settingsDirectory is not null;
         startButton.Click += (_, _) => ShowReadiness();
         settingsButton.Click += (_, _) => SettingsRequested?.Invoke(null);
-        startButton.IsVisible = settingsButton.IsVisible = settingsDirectory is not null;
-        var sidebarBottom = new StackPanel { Spacing = 4, Children = { startButton, settingsButton, new Border { Height = 4 }, TrayvoraTheme.Pill(_stateText, _stateDot) } };
+        if (settingsDirectory is not null)
+            secondaryItems.Children.AddRange([TrayvoraTheme.Divider(), TrayvoraTheme.Caption("Setup"), startButton, ideIntegration,
+                TrayvoraTheme.Divider(), TrayvoraTheme.Caption("Accounts"), _chatGptButton, _claudeButton]);
+
+        var secondaryList = new ScrollViewer
+        {
+            Name = "SecondaryNavigation", IsVisible = false, Content = secondaryItems,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+        };
+        var chevron = new PathIcon
+        {
+            Width = 11, Height = 11, Foreground = TrayvoraTheme.Muted,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, IsHitTestVisible = false,
+        };
+        var secondaryHeader = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Children = { new TextBlock { Text = "Modes & tools", FontWeight = FontWeight.Medium }, chevron },
+        };
+        Grid.SetColumn(chevron, 1);
+        var secondaryToggle = new ToggleButton
+        {
+            Content = secondaryHeader,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+            Padding = new Thickness(11, 7),
+            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, Foreground = TrayvoraTheme.Text,
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7),
+        };
+        Avalonia.Automation.AutomationProperties.SetName(secondaryToggle, "Modes & tools");
+        void UpdateSecondaryNavigation()
+        {
+            secondaryList.IsVisible = secondaryToggle.IsChecked == true;
+            TrayvoraTheme.SetTreeChevron(chevron, secondaryList.IsVisible);
+        }
+        secondaryToggle.IsCheckedChanged += (_, _) => UpdateSecondaryNavigation();
+        secondaryToggle.AttachedToVisualTree += (_, _) => UpdateSecondaryNavigation();
+
+        var sidebarTop = new StackPanel { Spacing = 8, Children = { brand, discussionButton, secondaryToggle } };
+        var sidebarBottom = new StackPanel
+        {
+            Spacing = 4, Margin = new Thickness(0, 8, 0, 0),
+            Children = { settingsButton, TrayvoraTheme.Pill(_stateText, _stateDot) },
+        };
+        secondaryList.Margin = new Thickness(0, 6, 0, 0);
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(ShowReadinessOnFirstRun, Avalonia.Threading.DispatcherPriority.Background);
-        var sidebarGrid = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
-        Grid.SetRow(sidebarBottom, 1);
-        sidebarBottom.Margin = new Thickness(0, 8, 0, 0);
-        // The list scrolls when the window is short instead of running under the buttons at the bottom.
-        var sidebarScroll = new ScrollViewer { Content = sidebarTop, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
-        sidebarGrid.Children.AddRange([sidebarScroll, sidebarBottom]);
+        var sidebarGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+        Grid.SetRow(secondaryList, 1);
+        Grid.SetRow(sidebarBottom, 2);
+        sidebarGrid.Children.AddRange([sidebarTop, secondaryList, sidebarBottom]);
         var sidebar = new Border
         {
             Width = 236,
@@ -741,6 +787,27 @@ internal sealed class VoiceOverlay : Window
             _discussion.SupportsLiveInput = true;
             _discussion.CurrentAgentProfile = (room, agent) => agent == DiscussionMember.Claude
                 ? ClaudeProfile() : room.CodexDesktop ? _sharedChat?.Profile : null;
+            _discussion.CheckAgentAccount = async (route, ct) =>
+            {
+                if (route.Agent == DiscussionMember.Claude)
+                    return await AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", () => route.Profile ?? ClaudeProfile()).Status(ct);
+                if (route.Desktop && (_sharedChat is null || string.IsNullOrWhiteSpace(route.Profile)))
+                    return new(false, "Select a Codex Desktop profile first.");
+                var status = route.Desktop
+                    ? await _sharedChat!.CheckSignInAsync(route.Profile!, ct)
+                    : await _codex.CheckSignInAsync(ct);
+                return status switch
+                {
+                    CodexSignInStatus.SignedIn => new(true, "Signed in"),
+                    CodexSignInStatus.Required => new(false, "Not signed in", NeedsLogin: true),
+                    _ => new(false, "Could not check sign-in status."),
+                };
+            };
+            _discussion.AgentSignInRequested += () =>
+            {
+                _returnToDiscussionFromAccounts = true;
+                ShowAccounts();
+            };
             _discussion.CurrentClaudeProfile = ClaudeProfile;
             _discussion.RunClaudeCommand = (args, context, ct) => CliSession.RunAsync(
                 ClaudeChats.FindExecutable(_claudeExe.Text?.Trim() ?? ""), args, ClaudeChats.CliEnvironment(context.Profile), ct, context.Workspace);
@@ -825,7 +892,7 @@ internal sealed class VoiceOverlay : Window
     }
 
     private FilePreview? _fileView;
-    private void ShowFile(string path, string? workspace, string? attachments, Action<DiscussionTarget, string> reply)
+    private void ShowFile(string path, string? workspace, string? attachments, Func<FileReviewRequest, string?> reply)
     {
         if (_fileView is not null)
         {
@@ -918,6 +985,8 @@ internal sealed class VoiceOverlay : Window
     private Button? _chatGptButton;
     private Button? _claudeButton;
 
+    private bool _returnToDiscussionFromAccounts;
+
     private AccountsView Accounts()
     {
         if (_accounts is null)
@@ -926,7 +995,12 @@ internal sealed class VoiceOverlay : Window
                 AccountProviders.ChatGpt(),
                 AccountProviders.Claude(() => _claudeExe.Text?.Trim() ?? "", ClaudeProfile),
             ]);
-            _accounts.BackRequested += CloseDiscussion;
+            _accounts.BackRequested += () =>
+            {
+                if (_returnToDiscussionFromAccounts && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
+                else CloseDiscussion();
+                _returnToDiscussionFromAccounts = false;
+            };
             _accounts.StatusChanged += NoteAccount;
         }
         return _accounts;

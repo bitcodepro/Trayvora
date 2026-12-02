@@ -30,11 +30,11 @@ internal sealed class MarkdownView : StackPanel
         .DisableHtml()
         .Build();
 
-    private static readonly FontFamily Mono = new("Cascadia Mono, Consolas, Courier New");
+    private static FontFamily Mono => Appearance.CodeFont;
     private static readonly FontFamily IconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
-    private static readonly IBrush CodeBackground = Brush.Parse("#0B0D13");
-    private static readonly IBrush CodeText = Brush.Parse("#D7DCEB");
-    private static readonly IBrush InlineCodeText = Brush.Parse("#F2C79A");
+    private static IBrush CodeBackground => TrayvoraTheme.RoleBrush("code-bg");
+    private static IBrush CodeText => TrayvoraTheme.RoleBrush("code-text");
+    private static IBrush InlineCodeText => TrayvoraTheme.RoleBrush("inline-code");
     private static readonly Cursor Hand = new(StandardCursorType.Hand);
 
     private const int MaxImages = 8;
@@ -59,6 +59,8 @@ internal sealed class MarkdownView : StackPanel
 
     /// <summary>Redraws with the new chat text size.</summary>
     private bool _plainByDefault;
+    private TextLook? _chatLook;
+    private TextLook? _codeLook;
     private void Restyle()
     {
         if (_plainByDefault != Appearance.Current.PlainReplies)
@@ -67,8 +69,18 @@ internal sealed class MarkdownView : StackPanel
             if (Selecting != _plainByDefault) ToggleSelecting(focus: false);
         }
         var size = ThemedSize();
-        if (size == _size) return;
+        var chat = Appearance.Look("chat");
+        var code = Appearance.Look("code");
+        if (size == _size && _chatLook == chat && _codeLook == code) return;
+        _chatLook = chat;
+        _codeLook = code;
         _size = size;
+        if (_selectBox is { } selected)
+        {
+            selected.FontFamily = Appearance.Font(chat);
+            selected.Foreground = Appearance.Brush(chat);
+            selected.FontSize = size;
+        }
         var text = _text;
         _text = null;
         Truncate(0);
@@ -156,7 +168,7 @@ internal sealed class MarkdownView : StackPanel
             Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
             FontSize = _size, MinHeight = 0, CaretBrush = Brushes.Transparent,
             // Set here so the Theme setting for typed text does not restyle a message.
-            FontFamily = Appearance.Font(Appearance.Current.ChatLook), Foreground = Appearance.Brush(Appearance.Current.ChatLook),
+            FontFamily = Appearance.Font(Appearance.Look("chat")), Foreground = Appearance.Brush(Appearance.Look("chat")),
             LineHeight = LineHeight(_size),
         };
         _selectionSource = _text;
@@ -399,8 +411,9 @@ internal sealed class MarkdownView : StackPanel
         code = code.TrimEnd('\r', '\n');
         var text = new SelectableTextBlock
         {
-            Text = code, FontFamily = Mono, FontSize = _size - 0.5, LineHeight = Math.Round(_size * 1.42),
-            TextWrapping = TextWrapping.NoWrap, Foreground = CodeText,
+            Text = code, Classes = { "code" }, FontFamily = Mono, FontSize = Appearance.Look("code").Size ?? _size - 0.5,
+            LineHeight = Math.Round((Appearance.Look("code").Size ?? _size) * 1.42),
+            TextWrapping = TextWrapping.NoWrap, Foreground = Appearance.Look("code").Color is null ? CodeText : Appearance.Brush(Appearance.Look("code")),
         };
         var label = new TextBlock { Text = "Copy", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
         var copy = new Button

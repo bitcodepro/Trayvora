@@ -56,6 +56,11 @@ internal static class PackageSmoke
             }
             finally { scratch.Delete(recursive: true); }
 
+            var folds = SourceSyntax.Folds("public class Sample\n{\n    string value = \"}\";\n}\n",
+                SourceSyntax.LanguageId("Sample.cs"), CancellationToken.None);
+            if (folds.Count != 1) throw new InvalidOperationException("The packaged source grammar could not identify the C# block.");
+            report["sourcePreview"] = "packaged C# grammar and folding verified";
+
             var runtime = WhisperFactory.GetRuntimeInfo();
             if (string.IsNullOrWhiteSpace(runtime) || !WhisperFactory.GetSupportedLanguages().Contains("en"))
                 throw new InvalidOperationException("Whisper native runtime probe failed.");

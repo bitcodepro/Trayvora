@@ -13,33 +13,16 @@ namespace VoiceAgent.Desktop;
 internal static class TrayvoraTheme
 {
     private static readonly Dictionary<string, SolidColorBrush> BrushesByToken = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, (string Dark, string Light)> Palette = new(StringComparer.Ordinal)
-    {
-        ["#0E1016"] = ("#181C1B", "#F7F8F5"), ["#12141C"] = ("#141A18", "#EAEFE9"),
-        ["#171A24"] = ("#202624", "#FFFFFF"), ["#1F2330"] = ("#28312C", "#EDF2EC"),
-        ["#272C3B"] = ("#323E37", "#DFEAE2"), ["#2A2F3E"] = ("#3C4941", "#CFDAD2"),
-        ["#E9ECF5"] = ("#EEF3EF", "#203029"), ["#8E96AB"] = ("#ACBCB2", "#4D6457"),
-        ["#5E667A"] = ("#95A79D", "#5B6F62"), ["#7C8CFF"] = ("#9BE5BA", "#09744F"),
-        ["#262B4D"] = ("#2B493A", "#D9EFE0"), ["#F0627A"] = ("#F78196", "#A12441"),
-        ["#4FD1A1"] = ("#80D8AD", "#116F4A"), ["#F5B65C"] = ("#F1BD72", "#855300"),
-        ["#6EA8FF"] = ("#8BC9BA", "#136A68"), ["#F19A6B"] = ("#F1AA82", "#9A481E"),
-        ["#B7BDCD"] = ("#CAD7CF", "#354F41"), ["#C9CEDD"] = ("#D2DDD6", "#354F41"),
-        ["#3A4054"] = ("#49594F", "#A5BAAC"), ["#2F3546"] = ("#39483F", "#CADFD2"),
-        ["#2D3360"] = ("#335343", "#C7E7D4"), ["#12151E"] = ("#1B221E", "#F7F9F6"),
-        ["#151924"] = ("#222B26", "#F1F5F1"), ["#141720"] = ("#1C2520", "#F4F7F3"),
-        ["#3D4785"] = ("#3C6352", "#9ED6B7"), ["#919FFF"] = ("#B2EFCB", "#076344"),
-        ["#6B7AF0"] = ("#81CCA0", "#055337"), ["#0E1130"] = ("#102A20", "#FFFFFF"),
-        ["#F6DECE"] = ("#4B352B", "#F6DECE"),
-        ["#E7F4EB"] = ("#233D31", "#E7F4EB"), ["#F9E6E0"] = ("#402C29", "#F9E6E0"),
-    };
     private static string? _themeFile;
+
+    internal static IBrush RoleBrush(string role) => Color(AppearanceProfile.ColorRoles[role]);
     public static bool IsLight { get; private set; }
 
     private static IBrush Color(string token)
     {
-        if (!Palette.TryGetValue(token, out var colors)) return Brush.Parse(token);
+        if (!AppearanceProfile.Palette.TryGetValue(token, out var colors)) return Brush.Parse(token);
         if (!BrushesByToken.TryGetValue(token, out var brush))
-            BrushesByToken[token] = brush = new SolidColorBrush(Avalonia.Media.Color.Parse(IsLight ? colors.Light : colors.Dark));
+            BrushesByToken[token] = brush = new SolidColorBrush(ResolveColor(token, colors));
         return brush;
     }
 
@@ -51,10 +34,14 @@ internal static class TrayvoraTheme
         { ApplyScheme(false); }
     }
 
-    public static void Select(bool light)
+    public static void Select(bool light) => Appearance.SelectTheme(light);
+
+    internal static void ApplyAppearance(bool light) => ApplyScheme(light);
+
+    private static Color ResolveColor(string token, (string Dark, string Light) defaults)
     {
-        ApplyScheme(light);
-        if (_themeFile is not null) SettingsFile.Write(_themeFile, light ? "light" : "dark");
+        var custom = AppearanceProfile.RolesByToken.TryGetValue(token, out var role) ? Appearance.Current.Theme(IsLight).Colors?.GetValueOrDefault(role) : null;
+        return Appearance.ParseColor(custom) ?? Avalonia.Media.Color.Parse(IsLight ? defaults.Light : defaults.Dark);
     }
 
     private static void ApplyScheme(bool light)
@@ -62,8 +49,7 @@ internal static class TrayvoraTheme
         IsLight = light;
         foreach (var (token, brush) in BrushesByToken)
         {
-            var (dark, bright) = Palette[token];
-            brush.Color = Avalonia.Media.Color.Parse(light ? bright : dark);
+            brush.Color = ResolveColor(token, AppearanceProfile.Palette[token]);
         }
         if (Avalonia.Application.Current is { } app)
             app.RequestedThemeVariant = light ? ThemeVariant.Light : ThemeVariant.Dark;
@@ -533,7 +519,7 @@ internal static class TrayvoraTheme
     }
 
     public static TextBlock Heading(string text) =>
-        new() { Text = text, FontWeight = FontWeight.SemiBold, FontSize = 15 };
+        new() { Text = text, FontWeight = FontWeight.SemiBold, Classes = { "heading" } };
 
     public static TextBlock Caption(string text) => new()
     {
@@ -598,6 +584,17 @@ internal static class TrayvoraTheme
     };
 
     public static Border Divider() => new() { Height = 1, Background = Border, Margin = new Thickness(0, 4) };
+
+    private static readonly Lazy<Geometry> RightChevron = new(() => Geometry.Parse("M 3,1 L 3.75,1 L 8.75,6 L 3.75,11 L 3,11 L 8,6 Z"));
+    private static readonly Lazy<Geometry> DownChevron = new(() => Geometry.Parse("M 1,3 L 1,3.75 L 6,8.75 L 11,3.75 L 11,3 L 6,8 Z"));
+
+    public static void SetTreeChevron(PathIcon icon, bool expanded)
+    {
+        var key = expanded ? "TreeViewItemExpandedChevronPathData" : "TreeViewItemCollapsedChevronPathData";
+        icon.Data = icon.TryFindResource(key, out var geometry) && geometry is Geometry standard
+            ? standard
+            : (expanded ? DownChevron : RightChevron).Value;
+    }
 
     /// <summary>Sidebar navigation button with an icon glyph and label.</summary>
     public static Button NavItem(string glyph, string label, string? hint = null)

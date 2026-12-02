@@ -74,7 +74,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         public string Path { get; } = path;
         public bool Directory { get; } = directory;
         public TreeViewItem Item { get; } = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
-        public TextBlock Badge { get; } = new() { FontSize = 11, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, MinWidth = 16, TextAlignment = TextAlignment.Right };
+        public TextBlock Badge { get; } = new() { FontSize = 11, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 0, 0, 0) };
         public List<Node> Children { get; set; } = [];
         public TreeViewItem? Placeholder { get; set; }
         public bool Attached { get; set; } = true;
@@ -324,9 +324,14 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         var icon = new PathIcon
         {
             Data = entry.Directory ? FolderIcon : FileIcon, Width = 13, Height = 13,
-            Foreground = entry.Directory ? TrayvoraTheme.Warning : TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center,
+            Foreground = entry.Directory ? TrayvoraTheme.Warning : TrayvoraTheme.Muted,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0),
         };
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 6, MinHeight = 24 };
+        var header = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
+            HorizontalAlignment = HorizontalAlignment.Left, MinHeight = 24,
+        };
         header.Children.Add(icon);
         Grid.SetColumn(label, 1);
         header.Children.Add(label);

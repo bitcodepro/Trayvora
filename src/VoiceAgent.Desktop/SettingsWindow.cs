@@ -8,7 +8,7 @@ using VoiceAgent.Codex;
 
 namespace VoiceAgent.Desktop;
 
-internal enum SettingsCategory { General, Shortcuts, Audio, ApiKeys, Agents }
+internal enum SettingsCategory { General, Appearance, Shortcuts, Audio, ApiKeys, Agents, Mcp }
 
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 internal sealed class SettingsWindow : Window
@@ -166,7 +166,8 @@ internal sealed class SettingsWindow : Window
             };
         }
 
-        Add(SettingsCategory.General, "General", "\uE771", LanguageCard(settingsDirectory), Appearance.Card());
+        Add(SettingsCategory.General, "General", "\uE771", LanguageCard(settingsDirectory));
+        Add(SettingsCategory.Appearance, "Appearance", "\uE790", Appearance.Card());
         Add(SettingsCategory.Shortcuts, "Shortcuts", "\uE765", voice.Shortcuts);
         var audio = new StackPanel { Spacing = 12 };
         if (playback is not null)
@@ -178,8 +179,9 @@ internal sealed class SettingsWindow : Window
         audio.Children.Add(voice.Audio);
         Add(SettingsCategory.Audio, "Audio", TrayvoraTheme.IconMic, audio);
         Add(SettingsCategory.ApiKeys, "API keys", "\uE72E", voice.ApiKeys);
-        Add(SettingsCategory.Agents, "Agents", "\uE8BD", SessionsCard(discussion),
-            TrayvoraTheme.Card(TrayvoraTheme.Heading("Codex MCP servers"), mcpStatus, mcpButton), KeyPhrases.Card());
+        Add(SettingsCategory.Agents, "Agents", "\uE8BD", SessionsCard(discussion), KeyPhrases.Card());
+        Add(SettingsCategory.Mcp, "MCP", "\uE8CE", AppearanceMcpSettings.Card(settingsDirectory ?? AppearanceProfile.Directory),
+            TrayvoraTheme.Card(TrayvoraTheme.Heading("Codex MCP servers"), mcpStatus, mcpButton));
 
         var sidebar = new Border
         {

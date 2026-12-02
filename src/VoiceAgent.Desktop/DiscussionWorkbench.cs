@@ -25,16 +25,16 @@ internal sealed partial class DiscussionWindow
     private readonly Button _sessionOptions = new() { Content = "Session options" };
     private readonly TextBlock _workspaceCaption = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Foreground = TrayvoraTheme.Muted };
     private readonly TextBlock _workspaceFooter = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, Foreground = TrayvoraTheme.Muted };
-    private readonly TextBlock _timelineDate = new() { FontFamily = new FontFamily("Consolas"), Foreground = TrayvoraTheme.Muted, FontSize = 11 };
+    private readonly TextBlock _timelineDate = new() { Classes = { "code" }, Foreground = TrayvoraTheme.Muted, FontSize = 11 };
     private readonly Grid _dateRow = new() { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10, Margin = new Thickness(23, 12, 23, 2), IsVisible = false };
     private Control? _codexBindingEditor;
     private Control? _claudeBindingEditor;
     private Control? _sessionOptionsEditor;
-    private static readonly IBrush Rail = Brush.Parse("#192D29");
-    private static readonly IBrush RailText = Brush.Parse("#EAF5EC");
-    private static readonly IBrush RailMuted = Brush.Parse("#ADBCB2");
-    private static readonly IBrush RailSelected = Brush.Parse("#30473B");
-    private static readonly IBrush RailAccent = Brush.Parse("#C4F29E");
+    private static IBrush Rail => TrayvoraTheme.RoleBrush("workspace-rail");
+    private static IBrush RailText => TrayvoraTheme.RoleBrush("rail-text");
+    private static IBrush RailMuted => TrayvoraTheme.RoleBrush("rail-muted");
+    private static IBrush RailSelected => TrayvoraTheme.RoleBrush("rail-selected");
+    private static IBrush RailAccent => TrayvoraTheme.RoleBrush("rail-accent");
 
     private static void RailButton(Button button, bool primary = false)
     {
@@ -62,6 +62,68 @@ internal sealed partial class DiscussionWindow
     internal Action<Control>? ShowAudioTools { set => _showAudioTools = value; }
     internal event Action? WorkbenchSettingsRequested;
     internal event Action? WorkbenchSetupRequested;
+
+    private void AddWorkbenchThemeStyles()
+    {
+        Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-sidebar"))
+        {
+            Setters = { new Setter(WidthProperty, 206.0), new Setter(Border.PaddingProperty, new Thickness(12, 20, 12, 15)) },
+        });
+        Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-header"))
+        {
+            Setters = { new Setter(Border.PaddingProperty, new Thickness(15, 7, 15, 9)) },
+        });
+        Styles.Add(new Style(s => s.OfType<StackPanel>().Class("discussion-sidebar-top"))
+        {
+            Setters = { new Setter(StackPanel.SpacingProperty, 12.0) },
+        });
+        Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-composer"))
+        {
+            Setters = { new Setter(Border.CornerRadiusProperty, new CornerRadius(12)) },
+        });
+
+        Selector Graphite(Selector? s) => s.OfType<Grid>().Class("graphite").Descendant();
+        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-sidebar"))
+        {
+            Setters =
+            {
+                new Setter(WidthProperty, 235.0),
+                new Setter(Border.PaddingProperty, new Thickness(10, 13, 10, 11)),
+                new Setter(Border.BorderThicknessProperty, new Thickness(0, 0, 1, 0)),
+            },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<StackPanel>().Class("discussion-sidebar-top"))
+        {
+            Setters = { new Setter(StackPanel.SpacingProperty, 8.0) },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-header"))
+        {
+            Setters = { new Setter(Border.PaddingProperty, new Thickness(14, 5, 14, 6)) },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<Border>().Class("discussion-composer"))
+        {
+            Setters = { new Setter(Border.CornerRadiusProperty, new CornerRadius(9)) },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail"))
+        {
+            Setters = { new Setter(Button.PaddingProperty, new Thickness(8, 4)), new Setter(Button.CornerRadiusProperty, new CornerRadius(5)) },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail-primary"))
+        {
+            Setters =
+            {
+                new Setter(Button.BackgroundProperty, TrayvoraTheme.AccentSoft), new Setter(Button.ForegroundProperty, RailText),
+                new Setter(Button.BorderBrushProperty, TrayvoraTheme.RoleBrush("accent-pressed")),
+                new Setter(Button.BorderThicknessProperty, new Thickness(1)),
+                new Setter(Button.PaddingProperty, new Thickness(10, 5)), new Setter(Button.CornerRadiusProperty, new CornerRadius(5)),
+            },
+        });
+        Styles.Add(new Style(s => Graphite(s).OfType<Button>().Class("workbench-rail").Class(":pointerover")
+            .Not(s => s.Class("selected")).Template().OfType<ContentPresenter>())
+        {
+            Setters = { new Setter(ContentPresenter.BackgroundProperty, TrayvoraTheme.Hover) },
+        });
+    }
 
     private Control BuildWorkbench()
     {
@@ -202,6 +264,10 @@ internal sealed partial class DiscussionWindow
             Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 0),
             Padding = new Thickness(14, 4), Child = _workspaceFooter,
         };
+        AddWorkbenchThemeStyles();
+        void RefreshWorkbenchTheme() => shell.Classes.Set("graphite", !TrayvoraTheme.IsLight);
+        RefreshWorkbenchTheme();
+        ActualThemeVariantChanged += (_, _) => RefreshWorkbenchTheme();
         _workbenchShell = shell;
         footer.Bind(IsVisibleProperty, _workspaceCaption.GetObservable(IsVisibleProperty));
         chat.SizeChanged += (_, _) => LayoutPreview();
@@ -231,6 +297,7 @@ internal sealed partial class DiscussionWindow
             right.Width = visible ? Math.Clamp(Bounds.Width * .23, 235, 340) : double.NaN;
             SyncExplorerActivity();
         }
+        _showDiscussionsRail = () => ToggleDiscussions(true);
         _foldDiscussions.Click += (_, _) => ToggleDiscussions(false);
         _expandDiscussions.Click += (_, _) => ToggleDiscussions(true);
         _foldExplorer.Click += (_, _) => { ToggleExplorer(false); _expandExplorer.Focus(); };
@@ -334,29 +401,61 @@ internal sealed partial class DiscussionWindow
         _explorer?.Dispose();
     }
 
-    private void InsertFileReview(DiscussionRoom? room, DiscussionTarget target, string quote)
+    private string? SubmitFileReview(DiscussionRoom? room, FileReviewRequest request)
     {
-        if (room is not null && !_items.Contains(room)) return;
-        if (room is not null && !ReferenceEquals(room, _room)) Open(room);
-        CloseCommandMode();
-        SelectReplyRoute(target);
-        PromptTemplates.InsertInto(_editor, quote);
-        _editor.Focus();
+        if (!ReferenceEquals(room, _room)) return "Open the original discussion to ask about this file.";
+        var agent = request.Target == DiscussionTarget.Claude ? DiscussionMember.Claude : DiscussionMember.Codex;
+        if (request.Question is not null && (InCommandMode || _commandCancel is not null))
+            return "Exit command mode to send a message.";
+        if (request.Question is not null && agent == DiscussionMember.Claude && (room is null ? defaultClaude() : room.Claude) is null)
+            return "Choose a Claude chat for this session first (Load Claude chats).";
+        if (CurrentRun?.Cancel.IsCancellationRequested == true && request.Question is not null) return "This discussion is stopping.";
+
+        CloseWorkbenchPreview(restoreFocus: request.Question is not null);
+        if (room is null && (request.Question is not null || request.Diff is not null))
+        {
+            NewRoom();
+            room = _room;
+            if (room is null) return "Could not create a session. Check access to the settings folder.";
+        }
+        if (request.Question is null)
+        {
+            CloseCommandMode();
+            SelectReplyRoute(request.Target);
+            if (request.Diff is not null) _draftDiff = request.Diff;
+            PromptTemplates.InsertInto(_editor, request.Text);
+            DraftChanged();
+            return null;
+        }
+
+        if (room is not { } active) return "Could not create a session. Check access to the settings folder.";
+        var text = request.Text.Trim();
+        if (active.Title == DiscussionStore.DefaultTitle && active.Messages.All(message => message.Command is not null))
+        {
+            active.Title = DiscussionStore.TitleFrom(request.Question);
+            _title.Text = active.Title;
+        }
+        var message = new DiscussionMessage(DiscussionMember.Boss, agent, text, DateTimeOffset.Now,
+            PendingFor: RecipientFlag(agent), PostId: Guid.NewGuid(), Diff: request.Diff);
+        var post = new UserPost(message, Append(active, message));
+        _ = RunAsync(active, [new Delivery(agent, DiscussionMember.Boss, text, null, Post: post)]);
+        return null;
     }
 
     internal void OpenExplorerFile(string path, string workspace)
     {
         var room = _room;
         ShowWorkbenchPreview(path, workspace, room is null ? null : AttachmentsFolder(room),
-            (target, quote) => InsertFileReview(room, target, quote), literalPath: true);
+            room, literalPath: true);
     }
 
     private void ShowWorkbenchPreview(string reference, string? workspace, string? attachments,
-        Action<DiscussionTarget, string> reply, bool literalPath = false)
+        DiscussionRoom? room, bool literalPath = false)
     {
+        string? Reply(FileReviewRequest request) => SubmitFileReview(room, request);
         if (_conversation is null || _workbenchShell is null)
         {
-            PreviewFile?.Invoke(reference, workspace, attachments, reply);
+            PreviewFile?.Invoke(reference, workspace, attachments, Reply);
             return;
         }
         var originalFocus = _previewTrigger ?? TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
@@ -366,19 +465,7 @@ internal sealed partial class DiscussionWindow
         _previewMaximized = stayMaximized;
         _previewPath = literalPath ? reference : null;
         var changed = literalPath && _explorer?.ChangedFiles.Any(file => string.Equals(file.Path, reference, StringComparison.OrdinalIgnoreCase)) == true;
-        var preview = new FilePreview(reference, workspace, attachments, (target, quote) =>
-        {
-            CloseWorkbenchPreview(restoreFocus: false);
-            reply(target, quote);
-        }, literalPath, preferDiff: changed, comment: (target, diff) =>
-        {
-            if (_room is null) NewRoom();
-            if (_room is null) return;
-            CloseWorkbenchPreview(restoreFocus: false);
-            _draftDiff = diff;
-            reply(target, diff.Quote);
-            DraftChanged();
-        });
+        var preview = new FilePreview(reference, workspace, attachments, Reply, literalPath, preferDiff: changed);
         preview.CloseRequested += () => { if (ReferenceEquals(preview, _workbenchPreview)) CloseWorkbenchPreview(); };
         _workbenchPreview = preview;
 

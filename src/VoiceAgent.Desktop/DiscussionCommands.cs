@@ -21,6 +21,7 @@ internal sealed partial class DiscussionWindow
     private readonly Button _runCommand = new() { Content = "Run command" };
     private IReadOnlyList<ClaudeChat> _resumeChoices = [];
     private CancellationTokenSource? _commandCancel;
+    private Guid? _commandRoomId;
     private string? _suggestionsFor;
     private bool _commandEnterDown;
     internal Func<string>? CurrentClaudeProfile { get; set; }
@@ -318,6 +319,7 @@ internal sealed partial class DiscussionWindow
 
         using var operation = new CancellationTokenSource();
         _commandCancel = operation;
+        _commandRoomId = room.Id;
         RunningChanged?.Invoke();
         _runCommand.IsEnabled = _commandInput.IsEnabled = _commandChoices.IsEnabled = false;
         UpdateComposer();
@@ -430,6 +432,7 @@ internal sealed partial class DiscussionWindow
         finally
         {
             _commandCancel = null;
+            _commandRoomId = null;
             RunningChanged?.Invoke();
             _runCommand.IsEnabled = _commandInput.IsEnabled = _commandChoices.IsEnabled = true;
             UpdateComposer();

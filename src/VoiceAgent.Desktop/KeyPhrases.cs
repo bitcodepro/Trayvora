@@ -122,7 +122,7 @@ internal static partial class KeyPhrases
         TextBox Box(string[] lines) => new()
         {
             Text = string.Join(Environment.NewLine, lines), AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap,
-            MinHeight = 150, MaxHeight = 260, FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            MinHeight = 150, MaxHeight = 260, Classes = { "code" },
         };
         var forward = Box(Current.ForwardLines);
         var discuss = Box(Current.DiscussLines);

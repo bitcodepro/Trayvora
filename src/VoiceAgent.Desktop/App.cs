@@ -16,6 +16,7 @@ internal sealed class App : Avalonia.Application
     public override void Initialize()
     {
         Styles.Add(new FluentTheme());
+        Styles.Add(new Avalonia.Markup.Xaml.Styling.StyleInclude((Uri?)null) { Source = SourceCodeView.StylesUri });
         TrayvoraTheme.Load(Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR") ?? Path.Combine(AppContext.BaseDirectory, "settings"));
         TrayvoraTheme.AddStyles(Styles);
         Appearance.Load(Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR") ?? Path.Combine(AppContext.BaseDirectory, "settings"));

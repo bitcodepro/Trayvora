@@ -1,0 +1,240 @@
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using Avalonia.VisualTree;
+using VoiceAgent.Desktop;
+using Xunit;
+
+namespace VoiceAgent.UnitTests;
+
+public sealed partial class DesktopEventsTests
+{
+    private static void VerifyDiscussionFolders()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-folders-");
+        var window = new Window { Width = 1120, Height = 720 };
+        try
+        {
+            var store = new DiscussionStore(directory.FullName);
+            var original = store.Create(null);
+            original.Title = "Original discussion";
+            original.Messages.Add(new(DiscussionMember.Boss, DiscussionMember.Codex, "Find this after a move", DateTimeOffset.Now));
+            store.Save(original);
+
+            Button? destination = null;
+            DragDropEffects? drop = null;
+            var view = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Folder management sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+            {
+                PerformDiscussionDragAsync = (_, data, effects) =>
+                {
+                    Assert.Equal(DragDropEffects.Move, effects);
+                    var target = Assert.IsType<Button>(destination);
+                    var over = new DragEventArgs(DragDrop.DragOverEvent, data, target, default, KeyModifiers.None);
+                    var result = new DragEventArgs(DragDrop.DropEvent, data, target, default, KeyModifiers.None);
+                    target.RaiseEvent(over);
+                    target.RaiseEvent(result);
+                    Assert.Equal(over.DragEffects, result.DragEffects);
+                    drop = result.DragEffects;
+                    return Task.FromResult(result.DragEffects);
+                },
+            };
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == original.Id);
+            Assert.Empty(store.ReadFolders().Folders);
+            Assert.False(File.Exists(Path.Combine(store.Directory, "folders.json")));
+            Assert.Equal(0, WaitForButton(view, original.Title).Margin.Left);
+
+            var folderInput = view.GetLogicalDescendants().OfType<TextBox>()
+                .Single(box => AutomationProperties.GetName(box) == "Folder name");
+            var composer = view.GetLogicalDescendants().OfType<TextBox>().Single(box => box.AcceptsReturn);
+            static void Press(Control source, Key key)
+            {
+                source.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key });
+                source.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = key });
+            }
+            void AddFolder(Control source, string name)
+            {
+                Assert.True(source.Focus());
+                Press(source, Key.F7);
+                PumpUntil(() => folderInput.IsFocused);
+                Assert.True(folderInput.IsFocused);
+                folderInput.Text = name;
+                Press(folderInput, Key.Enter);
+                Assert.False(folderInput.IsEffectivelyVisible);
+            }
+            Guid Folder(string name) => Assert.Single(store.ReadFolders().Folders, pair => pair.Value.Name == name).Key;
+            AddFolder(composer, "Projects");
+            var projects = Folder("Projects");
+            AddFolder(WaitForButton(view, "Projects"), "Backend");
+            var backend = Folder("Backend");
+            Assert.Equal(projects, store.ReadFolders().Folders[backend].Parent);
+
+            Assert.True(composer.Focus());
+            composer.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F4 });
+            var created = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            Assert.NotEqual(original.Id, created.Id);
+            Assert.Equal(backend, store.ReadFolders().FolderOf(created.Id));
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F4 });
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = Key.F4 });
+            Assert.Equal(2, store.Load().Count);
+
+            void Drag(string from, string to, DragDropEffects expected)
+            {
+                var source = WaitForButton(view, from);
+                destination = WaitForButton(view, to);
+                PumpUntil(() => source.Bounds.Width > 25 && destination.Bounds.Width > 0);
+                drop = null;
+                using var pointer = new Pointer(1, PointerType.Mouse, isPrimary: true);
+                var start = new Point(12, source.Bounds.Height / 2);
+                var moved = new Point(22, start.Y);
+                source.RaiseEvent(new PointerPressedEventArgs(source, pointer, source, start, 0,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
+                source.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, source, pointer, source, moved, 1,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+                PumpUntil(() => drop is not null);
+                if (source.IsAttachedToVisualTree()) source.RaiseEvent(new PointerReleasedEventArgs(source, pointer, source, moved, 2,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
+                Assert.Equal(expected, drop);
+            }
+            Drag("Projects", "Backend", DragDropEffects.None);
+            Drag(original.Title, "Backend", DragDropEffects.Move);
+            Assert.Equal(backend, store.ReadFolders().FolderOf(original.Id));
+            Drag("Backend", "Discussions root", DragDropEffects.Move);
+            var saved = new DiscussionStore(store.Directory).ReadFolders();
+            Assert.Equal(Guid.Empty, saved.Folders[backend].Parent);
+            Assert.Equal(backend, saved.FolderOf(original.Id));
+            Assert.Equal(backend, saved.FolderOf(created.Id));
+            Assert.Equal("Find this after a move", store.ReadRoom(original.Id).Messages.Single().Text);
+
+            var parentRow = WaitForButton(view, "Backend");
+            var newRow = WaitForButton(view, created.Title);
+            var oldRow = WaitForButton(view, original.Title);
+            var arrow = Assert.Single(parentRow.GetLogicalDescendants().OfType<PathIcon>());
+            var expandedChevron = Assert.IsAssignableFrom<Avalonia.Media.Geometry>(arrow.Data);
+            Assert.True(arrow.TryFindResource("TreeViewItemExpandedChevronPathData", out var explorerChevron));
+            Assert.Same(explorerChevron, expandedChevron);
+
+            static void Navigate(Button button, Key key, KeyModifiers modifiers = KeyModifiers.None) =>
+                button.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, KeyModifiers = modifiers });
+            static void SelectWithMouse(Button button, KeyModifiers modifiers)
+            {
+                using var pointer = new Pointer(2, PointerType.Mouse, isPrimary: true);
+                button.RaiseEvent(new PointerPressedEventArgs(button, pointer, button, new Point(12, 12), 0,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), modifiers, 1));
+            }
+
+            parentRow.Focus();
+            Navigate(parentRow, Key.Down);
+            Assert.True(newRow.IsFocused);
+            Assert.Contains("selected", newRow.Classes);
+            Navigate(newRow, Key.Down, KeyModifiers.Shift);
+            Assert.True(oldRow.IsFocused);
+            Assert.Contains("selected", oldRow.Classes);
+            Navigate(oldRow, Key.Up, KeyModifiers.Control);
+            Assert.True(newRow.IsFocused);
+            Assert.Contains("selected", oldRow.Classes);
+            Navigate(newRow, Key.Space, KeyModifiers.Control);
+            Assert.DoesNotContain("selected", newRow.Classes);
+            SelectWithMouse(newRow, KeyModifiers.Control);
+            Assert.Contains("selected", newRow.Classes);
+            Assert.Contains("selected", oldRow.Classes);
+            Assert.Equal(created.Id, view.CurrentRoom?.Id);
+
+            Drag(original.Title, "Projects", DragDropEffects.Move);
+            saved = store.ReadFolders();
+            Assert.Equal(projects, saved.FolderOf(original.Id));
+            Assert.Equal(projects, saved.FolderOf(created.Id));
+
+            // Shift-click selects the full visible range from the last anchor.
+            Navigate(WaitForButton(view, "Projects"), Key.Down);
+            SelectWithMouse(WaitForButton(view, original.Title), KeyModifiers.Shift);
+            Assert.Contains("selected", WaitForButton(view, created.Title).Classes);
+            Drag(created.Title, "Backend", DragDropEffects.Move);
+            saved = store.ReadFolders();
+            Assert.Equal(backend, saved.FolderOf(original.Id));
+            Assert.Equal(backend, saved.FolderOf(created.Id));
+
+            var folderButton = WaitForButton(view, "Backend");
+            folderButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => store.ReadFolders().Folders[backend].Collapsed &&
+                !view.GetLogicalDescendants().OfType<Button>().Any(button => AutomationProperties.GetName(button) == original.Title));
+            Assert.True(arrow.TryFindResource("TreeViewItemCollapsedChevronPathData", out var collapsedChevron));
+            Assert.Same(collapsedChevron, arrow.Data);
+            Assert.NotSame(expandedChevron, arrow.Data);
+            var search = view.GetLogicalDescendants().OfType<TextBox>().Single(box => box.PlaceholderText == "Search sessions and messages");
+            search.Text = "Find this after a move";
+            WaitForButton(view, original.Title);
+            Assert.True(store.ReadFolders().Folders[backend].Collapsed);
+            search.Clear();
+
+            var attachments = Directory.CreateDirectory(Path.Combine(store.Directory, "attachments", original.Id.ToString("N")));
+            var copy = Path.Combine(attachments.FullName, "copy.txt");
+            var shared = Path.Combine(attachments.FullName, "shared.txt");
+            var sourceFile = Path.Combine(directory.FullName, "original.txt");
+            File.WriteAllText(copy, "Remove this copy");
+            File.WriteAllText(shared, "A different chat still refers to this copy");
+            File.WriteAllText(sourceFile, "Original workspace file");
+            Pump(view.PendingSaves);
+            created.Messages.Add(new(DiscussionMember.Boss, DiscussionMember.Codex, shared, DateTimeOffset.Now));
+            store.Save(created);
+
+            void FolderAction(string folder, string action)
+            {
+                var menu = Assert.IsType<MenuFlyout>(WaitForButton(view, folder).ContextFlyout);
+                var item = Assert.Single(menu.Items.OfType<MenuItem>(), candidate => Equals(candidate.Header, action));
+                item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            }
+
+            Drag("Backend", "Projects", DragDropEffects.Move);
+            WaitForButton(view, "Backend").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(store.ReadFolders().Folders[backend].Collapsed);
+            Drag(created.Title, "Projects", DragDropEffects.Move);
+            FolderAction("Projects", "Remove folder only");
+            saved = store.ReadFolders();
+            Assert.False(saved.Folders.ContainsKey(projects));
+            Assert.Equal(Guid.Empty, saved.Folders[backend].Parent);
+            Assert.Equal(Guid.Empty, saved.FolderOf(created.Id));
+            Assert.Equal(backend, saved.FolderOf(original.Id));
+            Assert.True(File.Exists(copy));
+
+            AddFolder(WaitForButton(view, "Backend"), "Details");
+            var details = Folder("Details");
+            Drag(original.Title, "Details", DragDropEffects.Move);
+
+            Window Confirm()
+            {
+                FolderAction("Backend", "Delete folder and contents");
+                var dialog = Assert.Single(window.OwnedWindows);
+                Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text?.Contains("Folders: 2. Discussions: 1.") == true);
+                return dialog;
+            }
+            void ClickDialog(Window dialog, string action) =>
+                Assert.Single(dialog.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, action))
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            ClickDialog(Confirm(), "Cancel");
+            PumpUntil(() => window.OwnedWindows.Count == 0);
+            Assert.Equal(details, store.ReadFolders().FolderOf(original.Id));
+            Assert.True(File.Exists(copy));
+
+            ClickDialog(Confirm(), "Delete folder and contents");
+            PumpUntil(() => view.IsEnabled && !store.ReadFolders().Folders.ContainsKey(backend));
+            Assert.Empty(store.ReadFolders().Folders);
+            Assert.Equal([created.Id], store.ListHeaders().Select(room => room.Id));
+            Assert.False(File.Exists(copy));
+            Assert.True(File.Exists(shared));
+            Assert.True(File.Exists(sourceFile));
+        }
+        finally
+        {
+            window.Close();
+            DeleteClosedWorkspace(directory);
+        }
+    }
+}

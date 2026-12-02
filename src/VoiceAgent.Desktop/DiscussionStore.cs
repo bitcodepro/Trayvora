@@ -92,6 +92,25 @@ internal sealed class DiscussionStore(string directory)
 
     public string Directory { get; } = directory;
 
+    private const int FolderLayoutLimit = 2 * 1024 * 1024;
+    private string FolderLayoutFile => Path.Combine(Directory, "folders.json");
+
+    public DiscussionFolderLayout ReadFolders()
+    {
+        lock (Gate)
+        {
+            var saved = SettingsFile.Read<DiscussionFolderLayout>(FolderLayoutFile, FolderLayoutLimit);
+            if (saved is null && File.Exists(FolderLayoutFile))
+                throw new InvalidDataException("Invalid discussion folder layout.");
+            return saved is null ? DiscussionFolderLayout.Empty() : DiscussionFolderLayout.Normalize(saved);
+        }
+    }
+
+    public void SaveFolders(DiscussionFolderLayout layout)
+    {
+        lock (Gate) SettingsFile.Write(FolderLayoutFile, layout, FolderLayoutLimit);
+    }
+
     public DiscussionRoom Create(ClaudeChat? claude)
     {
         var room = new DiscussionRoom { Claude = claude };
@@ -231,26 +250,85 @@ internal sealed class DiscussionStore(string directory)
 
     public void Delete(Guid id)
     {
-        var file = FileFor(id);
         lock (Gate)
         {
-            Retry(() => { File.Delete(file); return true; });
-            Retry(() => { File.Delete(RecoveryFileFor(id)); return true; });
+            DeleteHistory(id);
             if (File.Exists(HeaderFile(id))) File.Delete(HeaderFile(id));
-            try { DeleteAttachments(id); }
+            if (!System.IO.Directory.Exists(AttachmentFolder(id))) return;
+            try
+            {
+                var otherRooms = LoadLocked();
+                if (otherRooms.Count == SavedRoomIds().Count()) DeleteAttachments(id, otherRooms);
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { ErrorLog.Write(error, "Cleaning session attachments"); }
         }
     }
 
-    private void DeleteAttachments(Guid id)
+    internal sealed record DeletionResult(HashSet<Guid> Removed, bool Complete);
+
+    public DeletionResult DeleteFolderRooms(IEnumerable<Guid> roomIds)
     {
-        var folder = Path.GetFullPath(Path.Combine(Directory, "attachments", id.ToString("N")));
+        lock (Gate)
+        {
+            var removed = new HashSet<Guid>();
+            var complete = true;
+            foreach (var id in roomIds)
+            {
+                try
+                {
+                    DeleteHistory(id);
+                    removed.Add(id);
+                    if (File.Exists(HeaderFile(id))) File.Delete(HeaderFile(id));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    ErrorLog.Write(error, "Deleting folder discussions");
+                }
+            }
+
+            var withAttachments = removed.Where(id => System.IO.Directory.Exists(AttachmentFolder(id))).ToArray();
+            if (withAttachments.Length == 0) return new(removed, complete);
+
+            // Load surviving messages once and keep copies that are still referenced by a surviving chat.
+            IReadOnlyList<DiscussionRoom> survivors;
+            try
+            {
+                survivors = LoadLocked();
+                if (survivors.Count != SavedRoomIds().Count()) return new(removed, false);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                ErrorLog.Write(error, "Checking surviving discussion attachments");
+                return new(removed, false);
+            }
+            foreach (var id in withAttachments)
+            {
+                try { DeleteAttachments(id, survivors); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    ErrorLog.Write(error, "Cleaning folder discussion attachments");
+                }
+            }
+            return new(removed, complete);
+        }
+    }
+
+    private void DeleteHistory(Guid id)
+    {
+        Retry(() => { File.Delete(FileFor(id)); return true; });
+        Retry(() => { File.Delete(RecoveryFileFor(id)); return true; });
+    }
+
+    private string AttachmentFolder(Guid id) => Path.GetFullPath(Path.Combine(Directory, "attachments", id.ToString("N")));
+
+    private void DeleteAttachments(Guid id, IReadOnlyList<DiscussionRoom> otherRooms)
+    {
+        var folder = AttachmentFolder(id);
         if (!System.IO.Directory.Exists(folder)) return;
         LocalActions.Workspace(folder);
-        var otherRooms = LoadLocked();
-        // Leave referenced files intact if a damaged saved session could not be read.
-        if (otherRooms.Count != SavedRoomIds().Count()) return;
         var root = folder + Path.DirectorySeparatorChar;
         foreach (var copy in System.IO.Directory.EnumerateFiles(folder))
         {

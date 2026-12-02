@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 namespace VoiceAgent.Codex;
 
 public enum CodexTurnStatus { Completed, Interrupted, Failed, Unknown }
+public enum CodexSignInStatus { SignedIn, Required, Unknown }
 
 /// <summary>Dispatch was deferred before sending. Wait outside the shared turn slot.</summary>
 public sealed class CodexDispatchDeferredException(Task resume) : Exception
@@ -79,6 +80,30 @@ public sealed partial class CodexSession(string dataDirectory)
 
             await resume.WaitAsync(cancel).ConfigureAwait(false);
         }
+    }
+
+    public async Task<CodexSignInStatus> CheckSignInAsync(CancellationToken ct)
+    {
+        var (connection, _, _) = OpenConnection();
+        await using var owned = connection;
+        await connection.InitializeAsync(ct).ConfigureAwait(false);
+        return await ReadSignInAsync(connection, requireChatGpt: true, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<CodexSignInStatus> ReadSignInAsync(ICodexConnection connection, bool requireChatGpt, CancellationToken ct)
+    {
+        var account = await connection.RequestAsync("account/read", new { refreshToken = false }, ct).ConfigureAwait(false);
+        return ClassifySignIn(account, requireChatGpt);
+    }
+
+    internal static CodexSignInStatus ClassifySignIn(JsonElement data, bool requireChatGpt)
+    {
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("account", out var account) ||
+            !data.TryGetProperty("requiresOpenaiAuth", out var requires) || requires.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return CodexSignInStatus.Unknown;
+        var type = CodexTurnEvents.String(account, "type");
+        if (requireChatGpt) return requires.GetBoolean() && type == "chatgpt" ? CodexSignInStatus.SignedIn : CodexSignInStatus.Required;
+        return type is not null || !requires.GetBoolean() ? CodexSignInStatus.SignedIn : CodexSignInStatus.Required;
     }
 
     public async Task<IReadOnlyList<string>> ConfiguredMcpServersAsync()
@@ -196,12 +221,11 @@ public sealed partial class CodexSession(string dataDirectory)
         using var setup = CancellationTokenSource.CreateLinkedTokenSource(cancel, sessionDeadline.Token);
         var token = setup.Token;
         await connection.InitializeAsync(token).ConfigureAwait(false);
-        var account = await connection.RequestAsync("account/read", new { refreshToken = false }, token).ConfigureAwait(false);
-        if (!account.TryGetProperty("account", out var identity) || identity.ValueKind != JsonValueKind.Object ||
-            identity.GetProperty("type").GetString() != "chatgpt" || !account.GetProperty("requiresOpenaiAuth").GetBoolean())
-        {
+        var account = await ReadSignInAsync(connection, requireChatGpt: true, token).ConfigureAwait(false);
+        if (account == CodexSignInStatus.Required)
             throw new InvalidOperationException("Sign in with ChatGPT in the Trayvora Codex profile, then retry.");
-        }
+        if (account != CodexSignInStatus.SignedIn)
+            throw new InvalidDataException("Codex could not confirm the profile's sign-in status.");
 
         VerifyConfig(await ReadConfigAsync(connection, workspace, token).ConfigureAwait(false), revqora);
 

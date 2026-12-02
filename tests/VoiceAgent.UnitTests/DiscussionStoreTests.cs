@@ -51,6 +51,88 @@ public sealed class DiscussionStoreTests
     }
 
     [Fact]
+    public void FolderAttachmentCleanupCanBeRetriedAfterTheDiscussionFilesAreGone()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var directory = Directory.CreateTempSubdirectory("trayvora-folder-cleanup-");
+        try
+        {
+            var store = new DiscussionStore(directory.FullName);
+            var discussion = store.Create(null);
+            var attachment = Path.Combine(Directory.CreateDirectory(Path.Combine(directory.FullName,
+                "attachments", discussion.Id.ToString("N"))).FullName, "locked.txt");
+            File.WriteAllText(attachment, "fixture");
+            using (File.Open(attachment, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var partial = store.DeleteFolderRooms([discussion.Id]);
+                Assert.Contains(discussion.Id, partial.Removed);
+                Assert.False(partial.Complete);
+                Assert.Empty(store.Load());
+                Assert.True(File.Exists(attachment));
+            }
+            Assert.True(store.DeleteFolderRooms([discussion.Id]).Complete);
+            Assert.False(File.Exists(attachment));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void MovingAGroupKeepsTheContentsOfSelectedFoldersAndRejectsConflicts()
+    {
+        var parent = Guid.NewGuid();
+        var child = Guid.NewGuid();
+        var target = Guid.NewGuid();
+        var conflict = Guid.NewGuid();
+        var nestedRoom = Guid.NewGuid();
+        var looseRoom = Guid.NewGuid();
+        var layout = new DiscussionFolderLayout(new()
+        {
+            [parent] = new("Feature", Guid.Empty),
+            [child] = new("Details", parent),
+            [target] = new("Target", Guid.Empty, Collapsed: true),
+            [conflict] = new("feature", target),
+        }, new() { [nestedRoom] = child });
+        var roots = layout.TopLevelSelection([new(parent, true), new(child, true), new(nestedRoom, false), new(looseRoom, false)]);
+        Assert.Equal(2, roots.Length);
+        Assert.Contains(new DiscussionRowKey(parent, true), roots);
+        Assert.Contains(new DiscussionRowKey(looseRoom, false), roots);
+        Assert.False(layout.CanMove(roots, child));
+        Assert.False(layout.CanMove(roots, target));
+        layout.Folders.Remove(conflict);
+        Assert.True(layout.CanMove(roots, target));
+        var moved = layout.Move(roots, target);
+        Assert.Equal(target, moved.Folders[parent].Parent);
+        Assert.Equal(parent, moved.Folders[child].Parent);
+        Assert.Equal(child, moved.FolderOf(nestedRoom));
+        Assert.Equal(target, moved.FolderOf(looseRoom));
+        Assert.False(moved.Folders[target].Collapsed);
+        Assert.Equal(Guid.Empty, layout.FolderOf(looseRoom));
+    }
+
+    [Fact]
+    public void RemovingOnlyAFolderKeepsChildrenAndDisambiguatesSiblingNames()
+    {
+        var parent = Guid.NewGuid();
+        var removed = Guid.NewGuid();
+        var promoted = Guid.NewGuid();
+        var sibling = Guid.NewGuid();
+        var direct = Guid.NewGuid();
+        var nested = Guid.NewGuid();
+        var layout = new DiscussionFolderLayout(new()
+        {
+            [parent] = new("Parent", Guid.Empty),
+            [removed] = new("Removed", parent),
+            [sibling] = new("Details", parent),
+            [promoted] = new("details", removed),
+        }, new() { [direct] = removed, [nested] = promoted });
+        var result = layout.RemoveOnly(removed);
+        Assert.False(result.Folders.ContainsKey(removed));
+        Assert.Equal(new DiscussionFolder("details (2)", parent), result.Folders[promoted]);
+        Assert.Equal(parent, result.FolderOf(direct));
+        Assert.Equal(promoted, result.FolderOf(nested));
+    }
+
+    [Fact]
     public void CorruptFilesAreSkipped()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-discussions-");

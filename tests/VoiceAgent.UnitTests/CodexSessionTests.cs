@@ -9,6 +9,18 @@ public sealed class CodexSessionTests : IDisposable
 {
     private readonly DirectoryInfo _folder = Directory.CreateTempSubdirectory("voiceagent-codex-");
 
+    [Theory]
+    [InlineData("""{"account":null,"requiresOpenaiAuth":true}""", true, CodexSignInStatus.Required)]
+    [InlineData("""{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}""", true, CodexSignInStatus.SignedIn)]
+    [InlineData("""{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}""", true, CodexSignInStatus.Required)]
+    [InlineData("""{"account":null,"requiresOpenaiAuth":false}""", false, CodexSignInStatus.SignedIn)]
+    [InlineData("""{"account":{"type":"chatgpt"}}""", true, CodexSignInStatus.Unknown)]
+    public void SignInStatusDependsOnTheSelectedRoute(string response, bool requireChatGpt, CodexSignInStatus expected)
+    {
+        using var json = JsonDocument.Parse(response);
+        Assert.Equal(expected, CodexSession.ClassifySignIn(json.RootElement, requireChatGpt));
+    }
+
     [Fact]
     public async Task ReplacesMissingSavedThreadBeforeSendingExactlyOneTurn()
     {

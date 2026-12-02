@@ -36,7 +36,7 @@ internal sealed class ActivityView : ToolPage
         foreach (var entry in entries)
         {
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*"), ColumnSpacing = 12 };
-            var time = new TextBlock { Text = entry.Time.ToString("dd.MM HH:mm:ss"), Foreground = TrayvoraTheme.Muted, FontFamily = new FontFamily("Consolas") };
+            var time = new TextBlock { Text = entry.Time.ToString("dd.MM HH:mm:ss"), Foreground = TrayvoraTheme.Muted, Classes = { "code" } };
             var kind = new TextBlock { Text = entry.Kind, FontWeight = FontWeight.SemiBold, MinWidth = 90 };
             var text = new TextBlock { Text = entry.Text, TextWrapping = TextWrapping.Wrap };
             Grid.SetColumn(kind, 1);

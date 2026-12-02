@@ -73,6 +73,9 @@ public sealed class UiLanguageTests
         Assert.True(map.Count > 300);
         Assert.True(map.ContainsKey("Record with preview"));
         Assert.True(map.ContainsKey("Get started"));
+        Assert.Equal("Що це?", map["What is it?"]);
+        Assert.Equal("Як це працює?", map["How does it work?"]);
+        Assert.Equal("Вибрати Claude", map["Use Claude"]);
         Assert.Empty(UiLanguage.LoadMap("xx"));
     }
 }

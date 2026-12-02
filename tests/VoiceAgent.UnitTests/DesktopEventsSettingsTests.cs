@@ -62,8 +62,23 @@ public sealed partial class DesktopEventsTests
                 Assert.Equal(SpeechSettings.Hint(replacementKey), speech.Current.KeyHint);
                 Assert.DoesNotContain(replacementKey, File.ReadAllText(Path.Combine(directory.FullName, "speech.json")));
 
-                SelectSettingsCategory(window, "Agents");
+                SelectSettingsCategory(window, "Appearance");
+                Assert.Contains(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Typography");
+
+                SelectSettingsCategory(window, "MCP");
                 Assert.True(SettingsButton(window, "Read MCP configuration").IsEnabled);
+                var config = Assert.Single(VisibleSettingsControls(window).OfType<TextBox>(),
+                    box => box.Text?.Contains("[mcp_servers.trayvora_appearance]", StringComparison.Ordinal) == true);
+                Assert.True(config.IsReadOnly);
+                Assert.Contains("--appearance-mcp", config.Text);
+                Assert.Contains(directory.FullName.Replace("\\", "\\\\", StringComparison.Ordinal), config.Text);
+                var permit = Assert.Single(VisibleSettingsControls(window).OfType<CheckBox>(),
+                    box => Equals(box.Content, "Allow appearance changes from MCP"));
+                Assert.False(permit.IsChecked == true);
+                permit.IsChecked = true;
+                Assert.True(AppearanceProfile.CanWrite(directory.FullName));
+                permit.IsChecked = false;
+                Assert.False(AppearanceProfile.CanWrite(directory.FullName));
                 Assert.DoesNotContain(VisibleSettingsControls(window).OfType<TextBox>(), box => box.PasswordChar != '\0');
 
                 SelectSettingsCategory(window, "General");
@@ -94,6 +109,58 @@ public sealed partial class DesktopEventsTests
     private static SettingsWindow CreateSettingsWindow(SpeechSettings speech, string directory, Expander playback) =>
         new(VoiceHotkeys.Default(HotkeyShortcut.Default), _ => null, new CodexSession(directory), speech, () => { },
             new DiscussionSettings(directory), directory, playback);
+
+    private static void VerifyAppearanceReload()
+    {
+        var directory = Directory.CreateTempSubdirectory("trayvora-live-theme-");
+        var window = new Window();
+        var wasLight = TrayvoraTheme.IsLight;
+        try
+        {
+            Appearance.Load(directory.FullName);
+            Appearance.Install(Avalonia.Application.Current!.Styles);
+            var combo = new ComboBox { ItemsSource = new[] { "One", "Two" }, SelectedIndex = 0 };
+            TrayvoraTheme.StyleControls(combo);
+            var workbench = new DiscussionWindow(new DiscussionStore(Path.Combine(directory.FullName, "discussions")),
+                (_, _, _, _, _, _) => throw new InvalidOperationException("Theme test sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null);
+            workbench.Initialize();
+            DockPanel.SetDock(combo, Dock.Top);
+            window.Content = new DockPanel { Children = { combo, workbench } };
+            window.Show();
+            var rail = workbench.GetLogicalDescendants().OfType<Border>().Single(panel => panel.Classes.Contains("discussion-sidebar"));
+            TrayvoraTheme.Select(false);
+            PumpUntil(() => rail.Width == 235);
+            Assert.Equal(235, rail.Width);
+            Assert.Equal(Avalonia.Media.Color.Parse("#181B21"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(rail.Background).Color);
+
+            AppearanceProfile.SetAccess(directory.FullName, true);
+            AppearanceProfile.Update(directory.FullName, current => current with
+            {
+                Dark = new(Colors: new() { ["background"] = "#171128" }),
+                Light = new(Colors: new() { ["background"] = "#FFF4E9" },
+                    Text: new() { ["dropdowns"] = new("Georgia", 18, "#312047") }),
+                ActiveTheme = "light",
+            }, agent: true);
+
+            PumpUntil(() => TrayvoraTheme.IsLight && combo.FontSize == 18);
+            Assert.True(TrayvoraTheme.IsLight);
+            Assert.Equal("Georgia", combo.FontFamily.Name);
+            Assert.Equal(206, rail.Width);
+            Assert.Equal(18, combo.FontSize);
+            Assert.Equal(Avalonia.Media.Color.Parse("#FFF4E9"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            TrayvoraTheme.Select(false);
+            Assert.Equal(Avalonia.Media.Color.Parse("#171128"), Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(TrayvoraTheme.Background).Color);
+            Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
+        }
+        finally
+        {
+            window.Close();
+            Appearance.Load(null);
+            TrayvoraTheme.Select(wasLight);
+            directory.Delete(recursive: true);
+        }
+    }
 
     private static IEnumerable<Control> VisibleSettingsControls(Window window) =>
         // This fixture has no control templates. ScrollViewer content has logical parents even if it has no visual parent.

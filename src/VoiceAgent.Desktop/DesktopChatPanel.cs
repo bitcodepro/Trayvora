@@ -140,6 +140,8 @@ internal sealed class DesktopChatPanel : StackPanel
     /// <summary>The Codex Desktop profile folder (CODEX_HOME) Trayvora reads chats from.</summary>
     public string Profile => _options.Profile;
 
+    public Task<CodexSignInStatus> CheckSignInAsync(string profile, CancellationToken ct) => _client.CheckSignInAsync(profile, ct);
+
     /// <summary>Creates a Codex Desktop chat in <paramref name="workspace"/> with its first message.</summary>
     public Task<(DesktopChat Chat, DesktopTurn? Turn)> StartChatAsync(string profile, string workspace, string title, string text,
         CancellationToken ct, ReplyStream stream, IReadOnlyList<string> files, Func<DesktopChat, Task<Guid>> saveDelivery, Func<string, Task> onTurnStarted) =>

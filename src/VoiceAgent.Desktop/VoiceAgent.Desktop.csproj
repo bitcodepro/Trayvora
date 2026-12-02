@@ -18,6 +18,7 @@
     <PackageReference Include="Avalonia.Desktop" />
     <PackageReference Include="Avalonia.Themes.Fluent" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="AvaloniaEdit.TextMate" />
     <PackageReference Include="Markdig" />
     <EmbeddedResource Include="../../integrations/vscode/extension.js" LogicalName="Trayvora.IDE.extension.js" />
     <EmbeddedResource Include="../../integrations/vscode/package.json" LogicalName="Trayvora.IDE.package.json" />

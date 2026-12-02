@@ -19,7 +19,13 @@ A Windows tray app for talking to coding agents by voice. Trayvora transcribes s
   - history of requests;
   - an activity log of shortcut presses;
   - an error log: every error of the last 7 days with where it happened and which chat or session.
-- **Settings.** Open **Settings** from the Discussions sidebar or tray. Use the left navigation to switch between **General**, **Shortcuts**, **Audio**, **API keys** and **Agents**. In **Audio → Discussion dictation**, choose the recognizer for chat dictation. **Playback settings** controls the voice and speed used to read replies. Agent sign-in is available through **Get started**.
+- **Settings.** Open **Settings** from the Discussions sidebar or tray. Use the left navigation to switch between **General**, **Appearance**, **Shortcuts**, **Audio**, **API keys**, **Agents**, and **MCP**. In **Audio → Discussion dictation**, choose the recognizer for chat dictation. **Playback settings** controls the voice and speed used to read replies. Agent sign-in is available through **Get started**.
+
+## Customize appearance
+
+The built-in Dark appearance uses graphite panels, blue accents and a denser discussions sidebar. **Settings → Appearance** edits Dark and Light separately. Choose a palette area, set its color, or use the RGB picker. Typography lets you set fonts, sizes and text colors for the interface, chat, input, menus, dropdowns, headings, and code. **Use this theme** switches the active theme. Changes save immediately.
+
+**Settings → MCP → Copy Codex configuration** copies a local stdio server block with the executable and settings paths. Paste it into Codex configuration or give the block to Codex to register. The server provides **get_appearance** and **set_appearance**. Enable **Allow appearance changes from MCP** to let an agent apply a requested design. Trayvora picks up those changes while open. The MCP requires no API key.
 
 ## Install on Windows
 
@@ -31,9 +37,16 @@ For a portable copy, download `trayvora-win-x64.zip`, extract it to a writable f
 
 ## Interactive controls
 
+- **Discussions** is pinned at the top of the main sidebar. Open **Modes & tools** for the other modes, history, audio, terminal, setup and accounts. **Settings** stays at the bottom of the sidebar while the list scrolls.
+- **New folder** creates a folder in the Discussions sidebar. Press **F7** to create a folder, or focus an existing folder and press **F7** for a subfolder. Select a folder and press **F4** to start a discussion in it. The **New discussion** button starts a discussion at the root.
+- Use **Ctrl+click** to toggle a discussion or folder and **Shift+click** to select a visible range. Drag one of the selected rows to move the group. **Up/Down** moves the selection, **Shift+Up/Down** extends it, **Ctrl+Up/Down** moves focus, and **Ctrl+Space** toggles a row. **Enter** opens the focused discussion or toggles the folder.
+- Drag discussions and folders onto another folder or onto the **Discussions** heading to move them to the root. The context menu also offers **Move to folder**. The portable copy saves the layout in `settings/discussions/folders.json` beside the executable.
+- **Remove folder only** moves its discussions and subfolders up one level. **Delete folder and contents** asks for confirmation and removes the full tree, saved discussions, and their attachment copies from Trayvora. Original files, shared copies still in use, and provider sessions are kept.
+
 - **Open Trayvora** in the tray opens Discussions. Use the Codex and Claude chips in the header to choose their chats, and **Session options** for export and other session actions. **Chat** sends messages to the chosen recipient. **Codex CLI** and **Claude CLI** run supported slash commands in the same composer and show their results in the discussion. Switch back to **Chat** to continue the draft. **Send to** selects the recipient and **Then** selects who should respond next. **Dictate** records directly into the draft. **Audio tools** opens file transcription and speech playback.
 - **Explorer** shows the bound agent workspaces and any local folders you add. **Show only changes** filters the tree to Git changes in the working tree. Use the arrows to collapse the discussion list and Explorer independently. **Collapse header** leaves more vertical space for messages. Use **Light** and **Dark** to change the saved color scheme.
-- Open a file or local image from Explorer or a discussion to preview it over the conversation. Drag the left edge to resize, choose **Maximize** for the full workspace, or press **Esc** to return to the draft. Changed source files support unified and split comparisons with Git `HEAD`. **Prev change** and **Next change** navigate changes, and **Ask Codex** or **Ask Claude** quotes into a draft.
+- Open a file or local image from Explorer or a discussion to preview it over the conversation. Drag the left edge to resize, choose **Maximize** for the full workspace, or press **Esc** to return to the draft. Changed source files support unified and split comparisons with Git `HEAD`. **Prev change** and **Next change** navigate changes. Select text in Source or a diff for the question toolbar. The arrow on **Ask Codex** selects Codex or Claude for that preview. **What is it?** and **How does it work?** send a localized question and the selected text to the chosen agent. **Ask Codex** or **Ask Claude** opens a draft where you can write your own question. The same actions are available below the file.
+- **Source** is a read-only code viewer with line numbers and syntax highlighting. Use the gutter to fold blocks, **Collapse all** or **Expand all** to change every block, and **Go to line** to jump within a file. C#, Python, Rust, JavaScript, TypeScript, CSS, HTML, XML, YAML, JSON and SQL have bundled grammars. Files with unrecognized extensions use basic highlighting when opened from Explorer or chosen explicitly.
 
 - The line under a working agent shows its current reported step. Click it to expand the work log. **Open step file** previews a reported file inside the agent’s workspace. Use **Ask about this step** to quote it into the composer. Select an earlier line in **Work log** to ask about that event instead.
 - Hover over a reply for **Review**. The other agent receives a snapshot, then sends its findings to the author. Either can ask for a **Needs your decision** choice during a discussion. Your choice is saved and sent to both agents.

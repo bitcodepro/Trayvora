@@ -327,7 +327,7 @@ internal sealed class VoiceSettingsPanel
         var record = new Button
         {
             Content = initial.ToString(), MinWidth = 108, MinHeight = 34, Padding = new Thickness(9, 3),
-            FontFamily = new FontFamily("Consolas"), VerticalAlignment = VerticalAlignment.Top,
+            Classes = { "code" }, VerticalAlignment = VerticalAlignment.Top,
         };
         ToolTip.SetTip(record, "Click, then press the key combination. Esc cancels.");
         AutomationProperties.SetName(record, $"Record shortcut: {caption}");

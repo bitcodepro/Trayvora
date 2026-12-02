@@ -438,6 +438,13 @@ public sealed class DesktopChatClient(string scratchDirectory)
         return turns;
     }
 
+    public async Task<CodexSignInStatus> CheckSignInAsync(string profile, CancellationToken ct)
+    {
+        await using var connection = Connect(profile);
+        await connection.InitializeAsync(ct).ConfigureAwait(false);
+        return await CodexSession.ReadSignInAsync(connection, requireChatGpt: false, ct).ConfigureAwait(false);
+    }
+
     private AppServerConnection Connect(string profile)
     {
         if (!Path.IsPathFullyQualified(profile) || !Directory.Exists(Path.Combine(profile, "sessions")))

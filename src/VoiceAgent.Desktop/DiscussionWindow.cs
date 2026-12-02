@@ -111,6 +111,7 @@ internal sealed partial class DiscussionWindow(
     // Session list
     // Plain rows instead of a virtualized ListBox: no container recycling while sessions update.
     private readonly StackPanel _roomRows = new() { Spacing = 2 };
+    private TextBox? _roomRenameEditor;
     private readonly ScrollViewer _rooms = new() { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
     private readonly Button _newRoom = new() { Content = "+  New discussion", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _roomSearch = new() { PlaceholderText = "Search sessions and messages" };
@@ -143,7 +144,6 @@ internal sealed partial class DiscussionWindow(
     private readonly Border _confirm = new() { IsVisible = false };
     private IReadOnlyList<DesktopChat> _desktopItems = [];
     private IReadOnlyList<ClaudeChat> _claudeItems = [];
-    private readonly Dictionary<DiscussionMember, (Border Dot, TextBlock State)> _presence = [];
 
     // Messages and composer
     private readonly StackPanel _messages = new() { Name = "DiscussionTimeline", Spacing = 12, Margin = new Thickness(23, 10, 23, 8) };
@@ -172,6 +172,7 @@ internal sealed partial class DiscussionWindow(
     private readonly ProgressBar _level = new() { Minimum = 0, Maximum = 100, IsVisible = false, Margin = new Thickness(4, 0) };
     private CancellationTokenSource? _dictationStop;
     private CancellationTokenSource? _dictationCancel;
+    private Guid? _dictationRoomId;
     private bool _dictationTranscribing;
     private readonly Button _toCodex = TrayvoraTheme.Chip("Codex");
     private readonly Button _toClaude = TrayvoraTheme.Chip("Claude");
@@ -311,7 +312,7 @@ internal sealed partial class DiscussionWindow(
         _relayCodex.Click += (_, _) => SelectReplyRoute(DiscussionTarget.Codex, relay: true);
         _relayClaude.Click += (_, _) => SelectReplyRoute(DiscussionTarget.Claude, relay: true);
         _noRelay.Click += (_, _) => SelectReplyRoute(_target);
-        _discuss.Click += (_, _) => SelectReplyRoute(_target, discuss: true);
+        _discuss.Click += (_, _) => SelectReplyRoute(_target, discuss: !_discussTogether);
         TrayvoraTheme.StyleControls(_collapse);
         TrayvoraTheme.Ghost(_collapse);
         _collapse.Click += (_, _) => { _headerCollapsed = !_headerCollapsed; UpdateHeader(); };
@@ -396,12 +397,25 @@ internal sealed partial class DiscussionWindow(
         }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         KeyDown += (_, args) =>
         {
-            if (args.Key == Key.Escape && InCommandMode) { CloseCommandMode(); args.Handled = true; }
+            if (HandleDiscussionFolderShortcut(args)) args.Handled = true;
+            else if (args.Key == Key.F2 && args.KeyModifiers == KeyModifiers.None && !InCommandMode
+                && _workbenchPreview is null && _roomRows.IsEffectivelyVisible
+                && _room is { } room && FindRoomRow(room.Id) is { } row)
+            {
+                args.Handled = true;
+                StartRename(room.Id, row);
+            }
+            else if (args.Key == Key.Escape && InCommandMode) { CloseCommandMode(); args.Handled = true; }
             else if (args.Key == Key.Escape && _dictationCancel is { } dictation) { dictation.Cancel(); args.Handled = true; }
             else if (args.Key == Key.Escape) { BackRequested?.Invoke(); args.Handled = true; }
         };
 
+        AddHandler(KeyUpEvent, (_, args) =>
+        {
+            if (args.Key == Key.F4) _createDiscussionKeyHeld = false;
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
         TrackVisits();
+        TrackAgentPresence();
         Content = BuildWorkbench();
 
         _draftTimer.Tick += (_, _) => FlushDraft();
@@ -410,7 +424,7 @@ internal sealed partial class DiscussionWindow(
         AttachedToVisualTree += (_, _) => Dispatcher.UIThread.Post(() => _editor.Focus(), DispatcherPriority.Background);
     }
 
-    public Action<string, string?, string?, Action<DiscussionTarget, string>>? PreviewFile { get; set; }
+    public Action<string, string?, string?, Func<FileReviewRequest, string?>>? PreviewFile { get; set; }
     internal bool PreciseDeliveryStages { get; set; }
     internal Func<string, Guid, string, CancellationToken, Task<DesktopTurn?>>? CheckRemoteTurn { get; set; }
     public Func<string, Guid, Guid, CancellationToken, Task<DesktopTurn?>>? CheckDelivery { get; set; }
@@ -635,13 +649,13 @@ internal sealed partial class DiscussionWindow(
         DockPanel.SetDock(_foldDiscussions, Dock.Right);
         var top = new StackPanel
         {
-            Spacing = 12,
+            Classes = { "discussion-sidebar-top" },
             Children =
             {
                 brandRow,
                 _newRoom,
                 _roomSearch,
-                new TextBlock { Text = "DISCUSSIONS", FontSize = 10, FontWeight = FontWeight.SemiBold, LetterSpacing = 1.3, Foreground = RailMuted, Margin = new Thickness(7, 2) },
+                BuildDiscussionHeading(),
                 _roomsEmpty,
             },
         };
@@ -661,19 +675,19 @@ internal sealed partial class DiscussionWindow(
         grid.Children.AddRange([top, _rooms, footer]);
         return new Border
         {
-            Width = 206,
+            Classes = { "discussion-sidebar" },
             Background = Rail,
-            Padding = new Thickness(12, 20, 12, 15),
+            BorderBrush = TrayvoraTheme.Border,
             Child = grid,
         };
     }
 
-    private Control RoomItem(DiscussionRoom room)
+    private static Grid RoomItem()
     {
-        var marker = TrayvoraTheme.Dot(_runs.ContainsKey(room.Id) || ReferenceEquals(room, _room) ? RailAccent : RailMuted, 6);
+        var marker = TrayvoraTheme.Dot(RailMuted, 6);
         var title = new TextBlock
         {
-            Text = room.Title, FontSize = 13, Foreground = RailText,
+            FontSize = 13, Foreground = RailText,
             VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
         };
         Grid.SetColumn(title, 1);
@@ -690,19 +704,7 @@ internal sealed partial class DiscussionWindow(
 
     private Control BuildHeader()
     {
-        var participants = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
-        foreach (var member in new[] { DiscussionMember.Boss, DiscussionMember.Codex, DiscussionMember.Claude })
-        {
-            var dot = TrayvoraTheme.Dot(TrayvoraTheme.Success, 7);
-            var state = TrayvoraTheme.Hint(member == DiscussionMember.Boss ? "You" : "ready");
-            _presence[member] = (dot, state);
-            if (member != DiscussionMember.Boss)
-                participants.Children.Add(new StackPanel
-                {
-                    Orientation = Orientation.Horizontal, Spacing = 4,
-                    Children = { dot, TrayvoraTheme.Hint(DisplayName(member)), state },
-                });
-        }
+        var participants = BuildAgentPresence();
 
         var top = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 6 };
         var appearance = TrayvoraTheme.Row(_lightTheme, _darkTheme, _collapse);
@@ -764,13 +766,13 @@ internal sealed partial class DiscussionWindow(
         var confirmText = new TextBlock
         {
             Text = "Delete this session and its saved messages? The Codex and Claude chats themselves are kept.",
-            TextWrapping = TextWrapping.Wrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = Brush.Parse("#FFC2CC"),
+            TextWrapping = TextWrapping.Wrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = TrayvoraTheme.RoleBrush("error-text"),
         };
         var confirmButtons = TrayvoraTheme.Row(no, yes);
         Grid.SetColumn(confirmButtons, 1);
         confirmGrid.Children.AddRange([confirmText, confirmButtons]);
-        _confirm.Background = Brush.Parse("#2A1A22");
-        _confirm.BorderBrush = Brush.Parse("#5A2635");
+        _confirm.Background = TrayvoraTheme.RoleBrush("error-bg");
+        _confirm.BorderBrush = TrayvoraTheme.RoleBrush("error-border");
         _confirm.BorderThickness = new Thickness(1);
         _confirm.CornerRadius = new CornerRadius(10);
         _confirm.Padding = new Thickness(12, 8);
@@ -778,10 +780,10 @@ internal sealed partial class DiscussionWindow(
 
         return new Border
         {
+            Classes = { "discussion-header" },
             Background = TrayvoraTheme.Surface,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(15, 7, 15, 9),
             Child = new StackPanel { Spacing = 5, Children = { top, _details, _confirm } },
         };
     }
@@ -799,6 +801,7 @@ internal sealed partial class DiscussionWindow(
         UpdateBindingChip(_claudeBinding, "Claude", _room?.Claude?.Title);
         if (_room is { } current && _contextPage == "brief") UpdateBriefReceipts(current);
         UpdateExplorerWorkspace();
+        RefreshAgentPresence();
     }
 
     private static void UpdateBindingChip(Button button, string agent, string? title)
@@ -851,7 +854,7 @@ internal sealed partial class DiscussionWindow(
             var room = _room;
             if (room is null) return;
             var folder = AttachmentsFolder(room);
-            ShowWorkbenchPreview(path, folder, folder, (target, quote) => InsertFileReview(room, target, quote), literalPath: true);
+            ShowWorkbenchPreview(path, folder, folder, room, literalPath: true);
         };
         Attachments.HandlePaste(_editor);
 
@@ -891,7 +894,7 @@ internal sealed partial class DiscussionWindow(
             Background = TrayvoraTheme.Surface,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
+            Classes = { "discussion-composer" },
             Padding = new Thickness(0, 8, 0, 0),
             Child = new StackPanel { Spacing = 6, Children = { BuildInputModes(), messageInput, commandInput } },
         };
@@ -971,6 +974,13 @@ internal sealed partial class DiscussionWindow(
         {
             _items = [];
             _status.Text = "Could not read saved sessions.";
+        }
+        try { _folderLayout = await Task.Run(store.ReadFolders); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            _folderLayoutAvailable = false;
+            ErrorLog.Write(error, "Reading discussion folders");
+            ShowFolderStatus("Could not read discussion folders.");
         }
         await OpenSavedAsync(_items.FirstOrDefault());
         IsEnabled = true;
@@ -1065,38 +1075,90 @@ internal sealed partial class DiscussionWindow(
 
     private void RefreshListNow()
     {
-        _items =_items.OrderByDescending(room => room.Updated).ToList();
-        _roomRows.Children.Clear();
-        var query = _roomSearch.Text;
-        foreach (var room in _items)
+        if (_roomRenameEditor is not null) return;
+        _items = _items.OrderByDescending(room => room.Updated).ToList();
+        var query = _roomSearch.Text?.Trim() ?? "";
+        var ordered = VisibleDiscussionRows(query).ToArray();
+        var visibleKeys = ordered.Select(entry => entry.Key).ToHashSet();
+        _selectedDiscussionRows?.IntersectWith(visibleKeys);
+        var rows = _roomRows.Children;
+        foreach (var row in rows.OfType<Button>().Where(row => row.Tag is DiscussionRowKey key && !visibleKeys.Contains(key)).ToArray())
+            rows.Remove(row);
+
+        // Retain the rows during updates so menus, keyboard focus and drag targets keep working.
+        var existing = rows.OfType<Button>().ToDictionary(row => (DiscussionRowKey)row.Tag!);
+        for (var i = 0; i < ordered.Length; i++)
         {
-            if (room.IndexedPreview is null ? !RoomMatches(room, query) && !ReferenceEquals(room, _room) : !string.IsNullOrWhiteSpace(query) && !Matches(room.Title, query) && !_searchHits.Contains(room.Id)) continue;
-            var row = new Button { Content = RoomItem(room) };
-            RailButton(row);
-            ToolTip.SetTip(row, room.Title + " · " + When(room.Updated) + "\n" + room.Preview);
-            TrayvoraTheme.SetSelected(row, ReferenceEquals(room, _room));
-            Avalonia.Automation.AutomationProperties.SetName(row, room.Title);
-            row.Click += async (_, _) => { if (!ReferenceEquals(room, _room)) await OpenSavedAsync(room); };
-            var rename = new MenuItem { Header = "Rename", InputGesture = new KeyGesture(Key.F2) };
-            rename.Click += (_, _) => StartRename(room, row);
-            row.ContextMenu = new ContextMenu { Items = { rename } };
-            row.KeyDown += (_, args) =>
+            var (key, depth, room) = ordered[i];
+            if (!existing.TryGetValue(key, out var row))
             {
-                if (args.Key != Key.F2) return;
-                args.Handled = true;
-                StartRename(room, row);
-            };
-            _roomRows.Children.Add(row);
+                row = key.IsFolder ? CreateFolderRow(key.Id) : CreateRoomRow(key.Id);
+                rows.Insert(i, row);
+            }
+            else if (!ReferenceEquals(rows[i], row))
+            {
+                rows.Move(rows.IndexOf(row), i);
+            }
+
+            row.Margin = new Thickness(Math.Min(depth, 6) * 12, 0, 0, 0);
+            if (room is not null) UpdateRoomRow(row, room);
+            else UpdateFolderRow(row, key.Id, query.Length > 0);
         }
-        _roomsEmpty.IsVisible = _items.Count == 0;
+        _roomsEmpty.IsVisible = _items.Count == 0 && _folderLayout.Folders.Count == 0;
     }
 
-    private void NewRoom()
+    private void UpdateRoomRow(Button row, DiscussionRoom room)
     {
+        var selected = ReferenceEquals(room, _room);
+        var content = (Grid)row.Content!;
+        ((Border)content.Children[0]).Background = selected || _runs.ContainsKey(room.Id) ? RailAccent : RailMuted;
+        ((TextBlock)content.Children[1]).Text = room.Title;
+        ToolTip.SetTip(row, room.Title + " · " + When(room.Updated) + "\n" + room.Preview);
+        TrayvoraTheme.SetSelected(row, _selectedDiscussionRows?.Contains(new(room.Id, IsFolder: false)) ?? selected);
+        Avalonia.Automation.AutomationProperties.SetName(row, room.Title);
+    }
+
+    private Button? FindDiscussionRow(DiscussionRowKey key) =>
+        _roomRows.Children.OfType<Button>().FirstOrDefault(row => Equals(row.Tag, key));
+
+    private Button? FindRoomRow(Guid id) => FindDiscussionRow(new(id, IsFolder: false));
+
+    private Button CreateRoomRow(Guid id)
+    {
+        var key = new DiscussionRowKey(id, IsFolder: false);
+        var row = new Button { Tag = key, Content = RoomItem() };
+        RailButton(row);
+        row.Click += async (_, _) =>
+        {
+            SelectSingleDiscussionRow(key);
+            if (_items.Find(room => room.Id == id) is { } room && !ReferenceEquals(room, _room))
+                await OpenSavedAsync(room);
+        };
+        var rename = new MenuItem { Header = "Rename", InputGesture = new KeyGesture(Key.F2) };
+        rename.Click += (_, _) => StartRename(id, row);
+        var menu = new MenuFlyout { Items = { rename } };
+        AddMoveMenu(menu, key);
+        row.ContextFlyout = menu;
+        ConfigureDiscussionRowInput(row, key);
+        row.KeyDown += (_, args) =>
+        {
+            if (args.Key != Key.F2 || args.KeyModifiers != KeyModifiers.None) return;
+            args.Handled = true;
+            StartRename(id, row);
+        };
+        return row;
+    }
+
+    private void NewRoom(Guid folder = default)
+    {
+        if (_deletingDiscussionFolder || folder != Guid.Empty && _folderEdit is not null) return;
         try
         {
             var room = store.Create(defaultClaude());
             _items.Insert(0, room);
+            if (folder != Guid.Empty && !MoveDiscussion(new(room.Id, IsFolder: false), folder))
+                ShowFolderStatus("The discussion was created at the root. Its folder could not be saved.");
+            SelectSingleDiscussionRow(new(room.Id, IsFolder: false));
             if (_room is null) room.Draft = ReadDraft();
             Open(room);
             if (room.Draft is { } draft && (draft.Text.Length > 0 || draft.Files.Length > 0)) DraftChanged();
@@ -1154,6 +1216,7 @@ internal sealed partial class DiscussionWindow(
         CloseCommandMode();
         FlushDraft();
         _room = room;
+        _selectedFolder = room is null ? Guid.Empty : _folderLayout.FolderOf(room.Id);
         StartVisit(room);
         foreach (var panel in new[] { _codexBindingEditor, _claudeBindingEditor, _sessionOptionsEditor })
             if (panel is not null) panel.IsVisible = false;
@@ -1305,27 +1368,31 @@ internal sealed partial class DiscussionWindow(
     }
 
     /// <summary>Turns a session row into a text box: Enter or leaving it saves the name, Escape keeps the old one.</summary>
-    private async void StartRename(DiscussionRoom room, Button row)
+    private async void StartRename(Guid id, Button row)
     {
+        if (_folderEdit is not null || _roomRenameEditor is not null || _items.Find(item => item.Id == id) is not { } room) return;
         if (room.IndexedPreview is not null)
         {
             try
             {
                 var full = await Task.Run(() => store.ReadRoom(room.Id));
                 var i = _items.IndexOf(room);
-                if (i < 0) return;
+                if (i < 0 || _folderEdit is not null || _roomRenameEditor is not null || !_roomRows.Children.Contains(row)) return;
                 _items[i] = room = full;
             }
             catch (Exception error) { _status.Text = error.Message; return; }
         }
-        var box = new TextBox { Text = room.Title, MaxLength = 120, MinWidth = 120 };
+        var index = _roomRows.Children.IndexOf(row);
+        if (index < 0) return;
+        var box = new TextBox { Text = room.Title, MaxLength = 120, MinWidth = 120, Margin = row.Margin };
         TrayvoraTheme.StyleControls(box);
         Avalonia.Automation.AutomationProperties.SetName(box, "Session name");
         var done = false;
-        void Finish(bool save)
+        void Finish(bool save, bool restoreFocus)
         {
             if (done) return;
             done = true;
+            _roomRenameEditor = null;
             var title = (box.Text ?? "").Trim();
             if (save && title.Length > 0 && title != room.Title)
             {
@@ -1333,19 +1400,21 @@ internal sealed partial class DiscussionWindow(
                 _ = Persist(room);
                 if (ReferenceEquals(room, _room)) _title.Text = title;
             }
+            var editorIndex = _roomRows.Children.IndexOf(box);
+            if (editorIndex >= 0) _roomRows.Children[editorIndex] = row;
             RefreshListNow();
+            if (restoreFocus && _roomRows.Children.Contains(row)) row.Focus();
         }
         box.KeyDown += (_, args) =>
         {
-            if (args.Key == Key.Enter) { args.Handled = true; Finish(true); }
-            else if (args.Key == Key.Escape) { args.Handled = true; Finish(false); }
+            if (args.Key == Key.Enter) { args.Handled = true; Finish(true, restoreFocus: true); }
+            else if (args.Key == Key.Escape) { args.Handled = true; Finish(false, restoreFocus: true); }
         };
-        box.LostFocus += (_, _) => Finish(true);
-        // Swap the row for the box (not inside the button, which would treat Space and Enter as clicks).
-        var index = _roomRows.Children.IndexOf(row);
-        if (index < 0) return;
+        box.LostFocus += (_, _) => Finish(true, restoreFocus: false);
+        // Swap the row for the box so Enter and Space are handled by the text editor.
+        _roomRenameEditor = box;
         _roomRows.Children[index] = box;
-        Avalonia.Threading.Dispatcher.UIThread.Post(() => { box.Focus(); box.SelectAll(); }, Avalonia.Threading.DispatcherPriority.Input);
+        Dispatcher.UIThread.Post(() => { if (box.Focus()) box.SelectAll(); }, DispatcherPriority.Input);
     }
 
     private void RenameRoom()
@@ -1696,6 +1765,7 @@ internal sealed partial class DiscussionWindow(
         using var cancel = new CancellationTokenSource();
         _dictationStop = stopRecording;
         _dictationCancel = cancel;
+        _dictationRoomId = origin.Id;
         var started = DateTime.Now;
         _level.Value = 0;
         _level.IsVisible = true;
@@ -1757,6 +1827,7 @@ internal sealed partial class DiscussionWindow(
         {
             _dictationStop = null;
             _dictationCancel = null;
+            _dictationRoomId = null;
             _dictationTranscribing = false;
             _level.IsVisible = false;
             UpdateMic();
@@ -1765,7 +1836,7 @@ internal sealed partial class DiscussionWindow(
 
     private async Task PostAsync(bool queueSeparately = false)
     {
-        if (InCommandMode || _commandCancel is not null) return;
+        if (_deletingDiscussionFolder || InCommandMode || _commandCancel is not null) return;
         var attached = Attachments.Files.ToArray();
         if (Attachments.Copying || CurrentRun?.Cancel.IsCancellationRequested == true
             || (string.IsNullOrWhiteSpace(_editor.Text) && attached.Length == 0)) return;
@@ -1958,6 +2029,7 @@ internal sealed partial class DiscussionWindow(
                 run.Cancel.Dispose();
                 RunningChanged?.Invoke();
                 Changed(room);
+                if (ReferenceEquals(room, _room)) RefreshAgentPresence(force: true);
                 RunFinished?.Invoke(room, run.Outcome);
                 if (ReferenceEquals(room, _room) && run.Outcome is not null) _status.Text = run.Outcome;
             }
@@ -2234,8 +2306,7 @@ internal sealed partial class DiscussionWindow(
     private void ShowRunState()
     {
         var live = CurrentRun?.Live;
-        foreach (var member in new[] { DiscussionMember.Codex, DiscussionMember.Claude })
-            SetPresence(member, live?.ContainsKey(member) == true);
+        UpdateAgentPresence();
         foreach (var agent in _live.Keys.ToArray())
         {
             if (live is not null && live.TryGetValue(agent, out var stream) && ReferenceEquals(stream, _live[agent].Stream)) continue;
@@ -2315,13 +2386,6 @@ internal sealed partial class DiscussionWindow(
             && message.Command is null && message.DeliveryId is null && message.Sender != DiscussionMember.Boss
             && message.To is null or DiscussionMember.Boss && message.Text.Length > 0)
             _ = speak(message.Text);
-    }
-
-    private void SetPresence(DiscussionMember member, bool thinking)
-    {
-        if (!_presence.TryGetValue(member, out var item)) return;
-        item.Dot.Background = thinking ? TrayvoraTheme.Warning : TrayvoraTheme.Success;
-        item.State.Text = thinking ? "answering…" : "ready";
     }
 
     private void AddLive(DiscussionMember agent, ReplyStream stream)
@@ -2495,15 +2559,15 @@ internal sealed partial class DiscussionWindow(
                 {
                     new Border
                     {
-                        Background = Brush.Parse("#2A1A22"), BorderBrush = Brush.Parse("#5A2635"), BorderThickness = new Thickness(1),
+                        Background = TrayvoraTheme.RoleBrush("error-bg"), BorderBrush = TrayvoraTheme.RoleBrush("error-border"), BorderThickness = new Thickness(1),
                         CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 8),
                         Child = new StackPanel
                         {
                             Spacing = 3,
                             Children =
                             {
-                                new TextBlock { Text = $"{DisplayName(message.Sender)} did not answer · {failedAt:HH:mm}", FontSize = 12, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#FF9DAE") },
-                                new SelectableTextBlock { Text = message.Text, FontSize = 12.5, Foreground = Brush.Parse("#FFC2CC"), TextWrapping = TextWrapping.Wrap },
+                                new TextBlock { Text = $"{DisplayName(message.Sender)} did not answer · {failedAt:HH:mm}", FontSize = 12, FontWeight = FontWeight.SemiBold, Foreground = TrayvoraTheme.RoleBrush("error-heading") },
+                                new SelectableTextBlock { Text = message.Text, FontSize = 12.5, Foreground = TrayvoraTheme.RoleBrush("error-text"), TextWrapping = TextWrapping.Wrap },
                             },
                         },
                     },
@@ -2551,7 +2615,7 @@ internal sealed partial class DiscussionWindow(
         if (message.Final)
             meta.Children.Add(new Border
             {
-                Background = Brush.Parse("#173A2E"), CornerRadius = new CornerRadius(8), Padding = new Thickness(7, 1),
+                Background = TrayvoraTheme.RoleBrush("success-bg"), CornerRadius = new CornerRadius(8), Padding = new Thickness(7, 1),
                 Child = new TextBlock { Text = "✓ final answer", FontSize = 11, Foreground = TrayvoraTheme.Success },
             });
         if (message.RelayTo is { } relayTarget)
@@ -2580,7 +2644,7 @@ internal sealed partial class DiscussionWindow(
         var time = new TextBlock
         {
             Text = local.Date == DateTime.Today ? local.ToString("HH:mm") : local.ToString("dd.MM HH:mm"),
-            FontSize = 10.5, Foreground = TrayvoraTheme.Faint, FontFamily = new FontFamily("Consolas"),
+            FontSize = 10.5, Foreground = TrayvoraTheme.Faint, Classes = { "code" },
             VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0),
         };
 
@@ -2662,7 +2726,7 @@ internal sealed partial class DiscussionWindow(
 
     private Control UserMessage(DiscussionMessage message)
     {
-        var text = new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, FontSize = 15, LineHeight = 22 };
+        var text = new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, Classes = { "chat-text" } };
         if (_room is not { } room) return text;
         var folder = AttachmentsFolder(room);
         var files = ComposerAttachments.FilesIn(message.Text, folder);
@@ -2681,7 +2745,7 @@ internal sealed partial class DiscussionWindow(
             var link = TrayvoraTheme.Chip(Path.GetFileName(path) + " ↗");
             link.HorizontalAlignment = HorizontalAlignment.Left;
             ToolTip.SetTip(link, path);
-            link.Click += (_, _) => ShowWorkbenchPreview(path, folder, folder, (target, quote) => InsertFileReview(room, target, quote), literalPath: true);
+            link.Click += (_, _) => ShowWorkbenchPreview(path, folder, folder, room, literalPath: true);
             body.Children.Add(link);
         }
         return body;
@@ -2697,7 +2761,7 @@ internal sealed partial class DiscussionWindow(
             OpenFile = path =>
             {
                 if (room is null) return;
-                ShowWorkbenchPreview(path, workspace, attachments, (to, quote) => InsertFileReview(room, to, quote));
+                ShowWorkbenchPreview(path, workspace, attachments, room);
             },
         };
     }
@@ -2753,7 +2817,7 @@ internal sealed partial class DiscussionWindow(
             if (label is not null) content.Children.Add(new TextBlock { Text = label, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center });
             var button = new Button { Content = content, Padding = new Thickness(7, 3), MinHeight = 0 };
             TrayvoraTheme.Ghost(button);
-            if (danger) button.Foreground = Brush.Parse("#FF9DAE");
+            if (danger) button.Foreground = TrayvoraTheme.RoleBrush("error-heading");
             ToolTip.SetTip(button, name);
             Avalonia.Automation.AutomationProperties.SetName(button, name);
             button.Click += async (_, _) => await action();
