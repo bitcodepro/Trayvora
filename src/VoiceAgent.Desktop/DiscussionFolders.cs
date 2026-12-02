@@ -35,7 +35,7 @@ internal sealed partial class DiscussionWindow
     {
         var root = new Button
         {
-            Content = new TextBlock { Text = "DISCUSSIONS", FontSize = 10, LetterSpacing = 1.3, FontWeight = FontWeight.SemiBold, Foreground = RailMuted },
+            Content = new TextBlock { Text = "SESSIONS", FontSize = 10, LetterSpacing = 1.3, FontWeight = FontWeight.SemiBold, Foreground = RailMuted },
         };
         RailButton(root);
         AutomationProperties.SetName(root, "Discussions root");
@@ -49,7 +49,7 @@ internal sealed partial class DiscussionWindow
         };
         EnableDiscussionDrop(root, Guid.Empty);
 
-        var add = new Button { Content = "New folder" };
+        var add = new Button { Content = ComposerIcon("\uE8F4") };
         RailButton(add);
         AutomationProperties.SetName(add, "New folder");
         ToolTip.SetTip(add, "New folder (F7)");
@@ -339,14 +339,15 @@ internal sealed partial class DiscussionWindow
         }
     }
 
-    private void UpdateFolderRow(Button row, Guid id, bool searching)
+    private void UpdateFolderRow(Button row, Guid id, bool searching, int discussions)
     {
         var folder = _folderLayout.Folders[id];
         var expanded = searching || !folder.Collapsed;
-        var content = (StackPanel)row.Content!;
+        var content = (Grid)row.Content!;
         TrayvoraTheme.SetTreeChevron((PathIcon)content.Children[0], expanded);
         ((Avalonia.Controls.Shapes.Path)content.Children[1]).Data = expanded ? OpenFolderOutline.Value : FolderOutline.Value;
         ((TextBlock)content.Children[2]).Text = folder.Name;
+        ((TextBlock)content.Children[3]).Text = discussions.ToString(System.Globalization.CultureInfo.CurrentCulture);
         ToolTip.SetTip(row, _folderLayout.FolderPath(id));
         TrayvoraTheme.SetSelected(row, _selectedDiscussionRows?.Contains(new(id, IsFolder: true)) ?? (_selectedFolder == id));
         AutomationProperties.SetName(row, folder.Name);
@@ -354,7 +355,8 @@ internal sealed partial class DiscussionWindow
 
     private Button CreateFolderRow(Guid id)
     {
-        var label = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis };
+        var label = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        var count = new TextBlock { FontSize = 11, Foreground = RailMuted, VerticalAlignment = VerticalAlignment.Center };
         var glyph = new Avalonia.Controls.Shapes.Path
         {
             Stroke = RailMuted, StrokeThickness = 1.1, Stretch = Stretch.Uniform,
@@ -366,7 +368,12 @@ internal sealed partial class DiscussionWindow
             VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
         };
         var key = new DiscussionRowKey(id, IsFolder: true);
-        var row = new Button { Tag = key, Content = TrayvoraTheme.Row(arrow, glyph, label) };
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto"), ColumnSpacing = 6 };
+        Grid.SetColumn(glyph, 1);
+        Grid.SetColumn(label, 2);
+        Grid.SetColumn(count, 3);
+        header.Children.AddRange([arrow, glyph, label, count]);
+        var row = new Button { Tag = key, Content = header, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         RailButton(row);
         row.Click += (_, _) =>
         {

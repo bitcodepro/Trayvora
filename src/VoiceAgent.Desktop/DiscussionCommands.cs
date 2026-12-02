@@ -81,18 +81,16 @@ internal sealed partial class DiscussionWindow
         {
             mode.Classes.Add("workbench-mode");
             mode.FontSize = 12;
-            mode.Padding = new Thickness(10, 4);
-            mode.CornerRadius = new CornerRadius(8);
+            mode.Padding = new Thickness(12, 3);
+            mode.MinHeight = 26;
+            mode.CornerRadius = new CornerRadius(5);
             mode.BorderThickness = new Thickness(1);
         }
-        WithWorkbenchIcon(_chatMode, TrayvoraTheme.IconChat, TrayvoraTheme.CodexColor);
-        WithWorkbenchIcon(_commandCodex, "\uE756");
-        WithWorkbenchIcon(_commandClaude, "\uE756");
         SetInputModeSelection();
         return new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(3), Background = TrayvoraTheme.PanelFill, Margin = new Thickness(12, 0, 12, 0),
+            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(2), Background = TrayvoraTheme.Surface, Margin = new Thickness(11, 0, 11, 0),
             Child = new StackPanel
             {
                 Orientation = Orientation.Horizontal, Spacing = 3,

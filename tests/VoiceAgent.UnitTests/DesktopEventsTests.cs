@@ -218,6 +218,28 @@ public sealed partial class DesktopEventsTests
             signedIn = true;
             view.RefreshAgentPresence(force: true);
             WaitForButton(view, "Codex ready");
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "Ready to work with multiple agents");
+            Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
+            var heading = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => AutomationProperties.GetName(box) == "Discussion title");
+            Assert.Equal(room.Title, heading.Text);
+            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Context"));
+            var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
+            var workspaceExplorer = Assert.Single(view.GetLogicalDescendants().OfType<WorkspaceExplorer>());
+            activity.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.False(workspaceExplorer.IsEffectivelyVisible);
+            context.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(workspaceExplorer.IsEffectivelyVisible);
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Control });
+            Assert.True(Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box =>
+                AutomationProperties.GetName(box) == "Search sessions and messages").IsFocused);
+
+            Click("Close discussion tab");
+            Assert.Null(view.CurrentRoom);
+            Assert.False(heading.IsEffectivelyVisible);
+            Click(room.Title);
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            Assert.True(heading.IsEffectivelyVisible);
+
             Button VisiblePanelControl(string name)
             {
                 var button = WaitForButton(view, name);
@@ -351,11 +373,13 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => view.GetLogicalDescendants().OfType<Image>().Any(image => image.Source is not null));
             Assert.Contains(view.GetLogicalDescendants().OfType<Image>(), image => image.Source is not null);
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
-            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Light"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var viewMenu = view.GetLogicalDescendants().OfType<Menu>().Single().Items.OfType<MenuItem>()
+                .Single(item => Equals(item.Header, "View"));
+            viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Light theme"))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Assert.True(TrayvoraTheme.IsLight);
-            view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Dark"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Dark theme"))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Assert.False(TrayvoraTheme.IsLight);
             view.Pause();
             Pump(view.PendingSaves);

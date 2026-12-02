@@ -167,7 +167,7 @@ public sealed partial class DesktopEventsTests
             Assert.True(arrow.TryFindResource("TreeViewItemCollapsedChevronPathData", out var collapsedChevron));
             Assert.Same(collapsedChevron, arrow.Data);
             Assert.NotSame(expandedChevron, arrow.Data);
-            var search = view.GetLogicalDescendants().OfType<TextBox>().Single(box => box.PlaceholderText == "Search sessions and messages");
+            var search = view.GetLogicalDescendants().OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "Search sessions and messages");
             search.Text = "Find this after a move";
             WaitForButton(view, original.Title);
             Assert.True(store.ReadFolders().Folders[backend].Collapsed);

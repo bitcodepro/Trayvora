@@ -139,7 +139,7 @@ public sealed partial class DesktopEventsTests
             {
                 var button = WaitForButton(workbench, $"Configure {agent} chat");
                 var content = Assert.IsType<Grid>(button.Content);
-                var caption = Assert.Single(content.Children.OfType<TextBlock>(), text => text.Text == $"Choose {agent} chat");
+                var caption = Assert.Single(content.Children.OfType<TextBlock>(), text => text.Text == agent);
                 var chevron = Assert.Single(content.Children.OfType<PathIcon>());
                 PumpUntil(() => chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
                 Assert.True(chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);

@@ -1,0 +1,184 @@
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+
+namespace VoiceAgent.Desktop;
+
+internal sealed partial class DiscussionWindow
+{
+    private readonly Border _openSessionTab = new();
+    private readonly Button _toggleContext = new();
+    private Action? _toggleContextPanel;
+    private Action? _showContextPanel;
+    private Action? _toggleSessionsPanel;
+
+    private static PathIcon BindingChevron() => new()
+    {
+        Data = TrayvoraTheme.ChevronDown, Width = 9, Height = 6,
+        Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+    };
+
+    private static Button ChromeButton(string glyph, string label, Action action)
+    {
+        var button = new Button
+        {
+            Content = ComposerIcon(glyph), Width = 29, MinHeight = 26,
+            Padding = new Thickness(0), CornerRadius = new CornerRadius(5),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        TrayvoraTheme.Ghost(button);
+        AutomationProperties.SetName(button, label);
+        ToolTip.SetTip(button, label);
+        button.Click += (_, _) => action();
+        return button;
+    }
+
+    private void FocusSessionSearch()
+    {
+        _showDiscussionsRail?.Invoke();
+        _roomSearch.Focus();
+        _roomSearch.SelectAll();
+    }
+
+    private Control BuildSessionSearch()
+    {
+        _roomSearch.PlaceholderText = "Search sessions…";
+        _roomSearch.Padding = new Thickness(28, 5, 53, 5);
+        _roomSearch.MinHeight = 33;
+        AutomationProperties.SetName(_roomSearch, "Search sessions and messages");
+        var search = ComposerIcon("\uE721");
+        search.HorizontalAlignment = HorizontalAlignment.Left;
+        search.Margin = new Thickness(8, 0);
+        search.Foreground = RailMuted;
+        search.IsHitTestVisible = false;
+        var shortcut = new Border
+        {
+            Background = TrayvoraTheme.Elevated, CornerRadius = new CornerRadius(4),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(4, 2), Margin = new Thickness(0, 0, 6, 0),
+            IsHitTestVisible = false, Child = new TextBlock { Text = "Ctrl K", FontSize = 10, Foreground = RailMuted },
+        };
+        return new Grid { Children = { _roomSearch, search, shortcut } };
+    }
+
+    private Control BuildWorkbenchMenu()
+    {
+        static MenuItem Item(string label, Action action, KeyGesture? gesture = null)
+        {
+            var item = new MenuItem { Header = label, InputGesture = gesture };
+            item.Click += (_, _) => action();
+            return item;
+        }
+
+        static MenuItem Group(string label, params MenuItem[] items) => new() { Header = label, ItemsSource = items };
+        var menu = new Menu
+        {
+            Background = Brushes.Transparent,
+            VerticalAlignment = VerticalAlignment.Center,
+            Items =
+            {
+                Group("File", Item("New discussion", () => NewRoom(_selectedFolder)), Item("Open folder", OpenWorkspaceFolder),
+                    Item("Back to Trayvora", () => BackRequested?.Invoke())),
+                Group("Edit", Item("Find discussions", FocusSessionSearch, new KeyGesture(Key.K, KeyModifiers.Control)),
+                    Item("Rename discussion", () => { if (_room is not null) { _title.Focus(); _title.SelectAll(); } })),
+                Group("View", Item("Dark theme", () => SetWorkbenchTheme(false)), Item("Light theme", () => SetWorkbenchTheme(true)),
+                    Item("Toggle agent toolbar", ToggleHeader)),
+                Group("Tools", Item("Codex CLI", () => SetWorkbenchInputMode(DiscussionMember.Codex)),
+                    Item("Claude CLI", () => SetWorkbenchInputMode(DiscussionMember.Claude)),
+                    Item("Settings", () => WorkbenchSettingsRequested?.Invoke())),
+                Group("Window", Item("Toggle session list", () => _toggleSessionsPanel?.Invoke()),
+                    Item("Toggle context", () => _toggleContextPanel?.Invoke())),
+                Group("Help", Item("Get started", () => WorkbenchSetupRequested?.Invoke())),
+            },
+        };
+        return new Border
+        {
+            Background = TrayvoraTheme.Sidebar, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(8, 1),
+            Child = menu,
+        };
+    }
+
+    private void SetWorkbenchInputMode(DiscussionMember agent)
+    {
+        var button = agent == DiscussionMember.Claude ? _commandClaude : _commandCodex;
+        if (button.IsEnabled && _commandAgent != agent)
+            button.IsChecked = true;
+    }
+
+    private void OpenWorkspaceFolder()
+    {
+        if (_explorer is not { } explorer) return;
+        _showContextPanel?.Invoke();
+        _ = explorer.AddFoldersAsync();
+    }
+
+    private void ToggleHeader()
+    {
+        _headerCollapsed = !_headerCollapsed;
+        UpdateHeader();
+    }
+
+    private Control BuildSessionTabs()
+    {
+        _title.Padding = new Thickness(1, 1);
+        _title.MinHeight = 25;
+        _title.FontSize = 13;
+        _title.FontWeight = FontWeight.Normal;
+        _title.MaxWidth = 250;
+        ToolTip.SetTip(_title, "Click to rename");
+        AutomationProperties.SetName(_title, "Discussion title");
+        var name = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 7 };
+        var icon = ComposerIcon(TrayvoraTheme.IconChat);
+        icon.Foreground = TrayvoraTheme.Muted;
+        var close = ChromeButton("\uE711", "Close discussion tab", () =>
+        {
+            _selectedDiscussionRows = null;
+            _discussionSelectionAnchor = null;
+            Open(null);
+            _editor.Focus();
+        });
+        Grid.SetColumn(_title, 1);
+        Grid.SetColumn(close, 2);
+        name.Children.AddRange([icon, _title, close]);
+        _openSessionTab.Background = TrayvoraTheme.Elevated;
+        _openSessionTab.BorderBrush = TrayvoraTheme.Border;
+        _openSessionTab.BorderThickness = new Thickness(1, 1, 1, 0);
+        _openSessionTab.CornerRadius = new CornerRadius(7, 7, 0, 0);
+        _openSessionTab.Padding = new Thickness(8, 0, 1, 0);
+        _openSessionTab.MinWidth = 150;
+        _openSessionTab.MaxWidth = 312;
+        _openSessionTab.IsVisible = false;
+        _openSessionTab.Child = name;
+        var add = ChromeButton("\uE710", "New discussion tab", () => NewRoom(_selectedFolder));
+        var tabs = TrayvoraTheme.Row(_openSessionTab, add);
+        return new Border
+        {
+            MinHeight = 35, Background = TrayvoraTheme.Background, BorderBrush = TrayvoraTheme.Border,
+            BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(8, 4, 8, 0), Child = tabs,
+        };
+    }
+
+    private void OpenSelectedAgentTerminal() =>
+        OpenCommandConsole(_commandAgent ?? (_target == DiscussionTarget.Claude ? DiscussionMember.Claude : DiscussionMember.Codex));
+
+    private Control BuildAgentToolbar(Control details)
+    {
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Top };
+        if (openTerminal is not null)
+            actions.Children.Add(ChromeButton("\uE756", "Open terminal", OpenSelectedAgentTerminal));
+        _toggleContext.Content = ComposerIcon("\uE8A9");
+        _toggleContext.Width = 29;
+        _toggleContext.MinHeight = 26;
+        _toggleContext.Padding = new Thickness(0);
+        TrayvoraTheme.Ghost(_toggleContext);
+        _toggleContext.Click += (_, _) => _toggleContextPanel?.Invoke();
+        actions.Children.AddRange([_toggleContext, _collapse]);
+        DockPanel.SetDock(actions, Dock.Right);
+        return new DockPanel { Children = { actions, details } };
+    }
+
+}

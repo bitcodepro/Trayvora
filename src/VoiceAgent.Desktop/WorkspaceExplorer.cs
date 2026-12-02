@@ -28,9 +28,10 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private string[] _workspace = [];
     private Task _save = Task.CompletedTask;
     private readonly TreeView _tree = new() { ClipToBounds = true };
-    private readonly CheckBox _changes = new() { Content = "Show only changes", FontSize = 12 };
+    private readonly CheckBox _includeWorkspace = new() { Content = "Show session workspace", IsChecked = true, FontSize = 12 };
+    private readonly CheckBox _changes = new() { Content = "Recent changes (0)", FontSize = 12 };
     private readonly TextBlock _notice = new() { FontSize = 12, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(10, 4) };
-    private readonly Button _add = SmallButton("+ Add folder", "Add folder");
+    private readonly Button _add = SmallButton("+", "Add folder");
     private readonly Button _refresh = SmallButton("↻", "Refresh folders and Git status");
     private readonly Border _emptyContext;
     private readonly DispatcherTimer _watchTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
@@ -87,7 +88,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private sealed record Entry(string Path, bool Directory, string? Status = null);
     private sealed record FolderItems(IReadOnlyList<Entry> Items, string? Notice = null, bool Traversable = true);
 
-    public WorkspaceExplorer(Action<string, string> openFile, string? settingsDirectory = null)
+    public WorkspaceExplorer(Action<string, string> openFile, string? settingsDirectory = null, Action? openTerminal = null)
     {
         _openFile = openFile;
         _settingsFile = Path.Combine(settingsDirectory ?? Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR")
@@ -95,7 +96,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
         var title = new TextBlock
         {
-            Text = "WORKSPACE FOLDERS", FontSize = 10, LetterSpacing = 1.2,
+            Text = "WORKSPACE", FontSize = 11, LetterSpacing = 1.1,
             Foreground = TrayvoraTheme.Muted, VerticalAlignment = VerticalAlignment.Center,
         };
         var toolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 3, Margin = new Thickness(10, 7, 7, 3) };
@@ -104,35 +105,49 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         toolbar.Children.Add(_add);
         Grid.SetColumn(_refresh, 2);
         toolbar.Children.Add(_refresh);
-        var count = new TextBlock { Foreground = TrayvoraTheme.Muted, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
-        ChangedFilesUpdated += () => count.Text = $"{ChangedFiles.Count} changed";
-        count.Text = "0 changed";
-        var filter = new DockPanel { LastChildFill = true, Children = { count, _changes } };
-        DockPanel.SetDock(count, Dock.Right);
-        var filterFrame = new Border
+        ChangedFilesUpdated += () => _changes.Content = $"Recent changes ({ChangedFiles.Count})";
+        AutomationProperties.SetName(_changes, "Show only changes");
+        ToolTip.SetTip(_changes, "Filter the tree to changed files.");
+        ToolTip.SetTip(_includeWorkspace, "Show folders bound to this session in the file tree.");
+        var contextOptions = new StackPanel
         {
-            BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 1),
-            Margin = new Thickness(10, 6), Padding = new Thickness(0, 3), Child = filter,
+            Spacing = 4, Children =
+            {
+                new TextBlock { Text = "SESSION CONTEXT", FontSize = 11, LetterSpacing = 1.0, Foreground = TrayvoraTheme.Muted },
+                _includeWorkspace, _changes,
+            },
         };
-
-        var outer = new DockPanel();
-        var header = new StackPanel { Children = { toolbar, filterFrame } };
-        DockPanel.SetDock(header, Dock.Top);
-        outer.Children.Add(header);
-        DockPanel.SetDock(_notice, Dock.Bottom);
-        outer.Children.Add(_notice);
-        _emptyContext = TrayvoraTheme.Card(TrayvoraTheme.Heading("No project context"),
-            TrayvoraTheme.Hint("Add a workspace folder above to browse files and review Git changes."));
-        _emptyContext.VerticalAlignment = VerticalAlignment.Top;
-        _emptyContext.Margin = new Thickness(12, 18, 12, 8);
-        outer.Children.Add(new Grid { Children = { _tree, _emptyContext } });
-        Content = new Border { Child = outer, ClipToBounds = true };
-
-        _add.FontSize = 12;
-        _add.Padding = new Thickness(5, 1);
+        if (openTerminal is not null)
+        {
+            var terminal = new Button { Content = "Open terminal", FontSize = 12, Padding = new Thickness(4, 2) };
+            TrayvoraTheme.Ghost(terminal);
+            terminal.Click += (_, _) => openTerminal();
+            contextOptions.Children.Add(terminal);
+        }
+        var details = new Border
+        {
+            BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 1, 0, 0),
+            Margin = new Thickness(12, 16, 12, 0), Padding = new Thickness(0, 10, 0, 0), Child = contextOptions,
+        };
+        _emptyContext = new Border
+        {
+            Padding = new Thickness(9), Child = TrayvoraTheme.Hint("Add a workspace folder to browse files and review changes."),
+        };
+        var fileTree = new Border
+        {
+            Background = TrayvoraTheme.Surface, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6), Margin = new Thickness(9, 0), Padding = new Thickness(2, 3),
+            Child = new Grid { Children = { _tree, _emptyContext } }, MaxHeight = 350,
+        };
+        Content = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = new StackPanel { Children = { toolbar, fileTree, details, _notice } },
+        };
         _add.IsEnabled = false;
         _add.Click += async (_, _) => await AddFoldersAsync();
         _refresh.Click += (_, _) => RefreshAll();
+        _includeWorkspace.IsCheckedChanged += (_, _) => ReconcileRoots();
         _changes.IsCheckedChanged += (_, _) => RefreshAll();
         _watchTimer.Tick += (_, _) => RefreshChangedRoots();
         AttachedToVisualTree += (_, _) => { _attached = true; UpdateWatchers(); };
@@ -211,11 +226,9 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         }
     }
 
-    private async Task AddFoldersAsync()
+    internal async Task AddFoldersAsync()
     {
-        if (TopLevel.GetTopLevel(this)?.StorageProvider is not { CanPickFolder: true } storage) return;
-        _add.FontSize = 12;
-        _add.Padding = new Thickness(5, 1);
+        if (!_add.IsEnabled || TopLevel.GetTopLevel(this)?.StorageProvider is not { CanPickFolder: true } storage) return;
         _add.IsEnabled = false;
         try
         {
@@ -278,7 +291,8 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
     private void ReconcileRoots()
     {
-        var wanted = _workspace.Concat(_added).Distinct(Paths).ToArray();
+        var wanted = (_includeWorkspace.IsChecked == true ? _workspace : [])
+            .Concat(_added).Distinct(Paths).ToArray();
         foreach (var path in _roots.Keys.Except(wanted, Paths).ToArray())
         {
             var root = _roots[path];
