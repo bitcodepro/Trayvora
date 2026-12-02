@@ -12,11 +12,12 @@ internal static class ClaudeToolPrompts
     {
         public TaskCompletionSource Receipt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int SendOrder { get; set; }
+        public bool Replayed { get; set; }
     }
 
     public static async Task<Completion> RunAsync(TextWriter stdin, TextReader stdout, string prompt, ClaudeStreamParser parser,
         Confirm confirm, CancellationToken ct, CancellationToken softStop = default, ReplyStream? stream = null,
-        TimeSpan? updateIdleTimeout = null)
+        Func<CancellationToken, Task>? waitForUpdateIdle = null)
     {
         async Task WriteAsync(object value)
         {
@@ -44,9 +45,34 @@ internal static class ClaudeToolPrompts
         var sentUpdates = 0;
         var firstResultSeen = false;
         var updateTimedOut = false;
-        var idleTimeout = updateIdleTimeout ?? TimeSpan.FromSeconds(30);
-        using var updateIdle = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        var pickupDeadline = Task.Delay(Timeout.InfiniteTimeSpan, updateIdle.Token);
+        waitForUpdateIdle ??= token => Task.Delay(TimeSpan.FromSeconds(30), token);
+        CancellationTokenSource? updateIdle = null;
+        Task? pickupDeadline = null;
+
+        void PauseIdle()
+        {
+            updateIdle?.Cancel();
+            updateIdle?.Dispose();
+            updateIdle = null;
+            pickupDeadline = null;
+        }
+
+        void RestartIdle()
+        {
+            if (!firstResultSeen || awaitingResult.Count == 0 || interruptId is not null ||
+                decision is not null || waiting.Count > 0) return;
+            PauseIdle();
+            updateIdle = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            pickupDeadline = waitForUpdateIdle(updateIdle.Token);
+        }
+
+        bool CheckIdleTimeout()
+        {
+            if (pickupDeadline?.IsCompletedSuccessfully != true) return false;
+            stream?.Note("Claude did not report a result for the remaining task updates.");
+            updateTimedOut = true;
+            return true;
+        }
         async Task SendFollowUp(string text, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -54,10 +80,11 @@ internal static class ClaudeToolPrompts
             if (!inbox.Writer.TryWrite(update)) throw new AgentNotSentException("Claude has finished this task.");
             await update.Receipt.Task.WaitAsync(token).ConfigureAwait(false);
         }
-        bool Acknowledge(JsonElement id, bool answered)
+        bool Acknowledge(JsonElement id, bool answered, bool replayed = false)
         {
             if (id.ValueKind != JsonValueKind.String || !Guid.TryParse(id.GetString(), out var uuid) ||
                 !awaitingResult.TryGetValue(uuid, out var update)) return false;
+            update.Replayed |= replayed;
             update.Receipt.TrySetResult();
             if (answered) awaitingResult.Remove(uuid);
             return true;
@@ -84,16 +111,11 @@ internal static class ClaudeToolPrompts
                 ct.ThrowIfCancellationRequested();
                 var signal = await Task.WhenAny(next, decision ?? noDecision,
                     interruptId is null ? stopSignal : noDecision, interruptId is null ? available : noDecision,
-                    pickupDeadline).ConfigureAwait(false);
+                    pickupDeadline ?? noDecision).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                if (updateIdle.IsCancellationRequested)
-                {
-                    stream?.Note("Claude did not report a result for the remaining task updates.");
-                    updateTimedOut = true;
-                    break;
-                }
                 if (interruptId is null && softStop.IsCancellationRequested)
                 {
+                    PauseIdle();
                     dialog?.Cancel();
                     dialog?.Dispose();
                     dialog = null;
@@ -103,6 +125,7 @@ internal static class ClaudeToolPrompts
                     interruptId = Guid.NewGuid().ToString();
                     await WriteAsync(new { type = "control_request", request_id = interruptId, request = new { subtype = "interrupt" } }).ConfigureAwait(false);
                 }
+                else if (signal != next && CheckIdleTimeout()) break;
                 else if (signal == available && inbox.Reader.TryRead(out var update))
                 {
                     available = inbox.Reader.WaitToReadAsync(lifetime.Token).AsTask();
@@ -124,15 +147,22 @@ internal static class ClaudeToolPrompts
                     dialog!.Dispose();
                     dialog = null;
                     pending = null;
+                    RestartIdle();
                     continue;
                 }
                 var line = await next.ConfigureAwait(false);
                 if (line is null) break;
                 JsonElement data;
                 try { data = JsonSerializer.Deserialize<JsonElement>(line); }
-                catch (JsonException) { parser.Accept(line); next = stdout.ReadLineAsync(ct).AsTask(); continue; }
+                catch (JsonException)
+                {
+                    parser.Accept(line);
+                    if (CheckIdleTimeout()) break;
+                    next = stdout.ReadLineAsync(ct).AsTask();
+                    continue;
+                }
                 var type = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("type", out var kind) ? kind.ToString() : "";
-                if (type == "user" && data.TryGetProperty("uuid", out var replay)) Acknowledge(replay, answered: false);
+                if (type == "user" && data.TryGetProperty("uuid", out var replay)) Acknowledge(replay, answered: false, replayed: true);
                 var matchedUpdate = false;
                 if (type is "result" or "assistant" or "stream_event")
                 {
@@ -143,11 +173,10 @@ internal static class ClaudeToolPrompts
                     }
                     else if (data.TryGetProperty("user_message_uuid", out var single))
                         matchedUpdate = Acknowledge(single, answered: type == "result");
-
-                    // Only activity tied to a pending update can extend the idle window.
-                    if (firstResultSeen && matchedUpdate && type != "result")
-                        updateIdle.CancelAfter(idleTimeout);
                 }
+                if (firstResultSeen && type != "result" && (matchedUpdate ||
+                    IsLegacyActivity(data, type) && awaitingResult.Values.MinBy(update => update.SendOrder)?.Replayed == true))
+                    RestartIdle();
                 if (type == "control_response" && interruptId is not null && data.TryGetProperty("response", out var response)
                     && response.ValueKind == JsonValueKind.Object &&
                     response.TryGetProperty("request_id", out var responseId) && responseId.GetString() == interruptId)
@@ -165,6 +194,7 @@ internal static class ClaudeToolPrompts
                         tool.GetString() is { } name && name.StartsWith("mcp__", StringComparison.Ordinal) &&
                         request.TryGetProperty("input", out var input) && input.ValueKind == JsonValueKind.Object)
                     {
+                        PauseIdle();
                         waiting.Add((id, name, input));
                     }
                     else await Deny(id).ConfigureAwait(false);
@@ -172,7 +202,7 @@ internal static class ClaudeToolPrompts
                 else if (type == "control_cancel_request" && data.TryGetProperty("request_id", out var cancelled))
                 {
                     var id = cancelled.GetString();
-                    waiting.RemoveAll(item => item.Id == id);
+                    var removed = waiting.RemoveAll(item => item.Id == id) > 0;
                     if (id == pending && dialog is not null)
                     {
                         parser.PermissionStatus(pendingTool!, "Permission request closed");
@@ -181,7 +211,9 @@ internal static class ClaudeToolPrompts
                         dialog = null;
                         decision = null;
                         pending = null;
+                        removed = true;
                     }
+                    if (removed) RestartIdle();
                 }
                 else
                 {
@@ -200,16 +232,19 @@ internal static class ClaudeToolPrompts
                             if (awaitingResult.Count == 0) break;
                             matchedUpdate = true;
                         }
-                        if (!firstResultSeen || matchedUpdate) updateIdle.CancelAfter(idleTimeout);
+                        var restart = !firstResultSeen || matchedUpdate;
                         firstResultSeen = true;
+                        if (restart) RestartIdle();
                         if (!string.IsNullOrWhiteSpace(parser.Result)) previousResults.Add(parser.Result);
                     }
                 }
+                if (CheckIdleTimeout()) break;
                 next = stdout.ReadLineAsync(ct).AsTask();
             }
         }
         finally
         {
+            PauseIdle();
             if (stream is not null) stream.Steer = null;
             inbox.Writer.TryComplete();
             foreach (var update in awaitingResult.Values) update.Receipt.TrySetCanceled();
@@ -224,5 +259,40 @@ internal static class ClaudeToolPrompts
         }
         parser.IncludePreviousResults(previousResults);
         return updateTimedOut ? Completion.UpdateTimedOut : interruptAccepted ? Completion.Interrupted : Completion.Finished;
+    }
+
+    // Legacy CLI events have no input IDs. Only real main-turn output after a replay can renew its idle window.
+    private static bool IsLegacyActivity(JsonElement data, string type)
+    {
+        if (type is not ("assistant" or "stream_event" or "tool_progress") ||
+            data.TryGetProperty("user_message_uuids", out _) || data.TryGetProperty("user_message_uuid", out _) ||
+            (data.TryGetProperty("parent_tool_use_id", out var parent) && parent.ValueKind != JsonValueKind.Null)) return false;
+
+        static string? ReadText(JsonElement value, string name) =>
+            value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String
+                ? field.GetString() : null;
+        static bool WorkBlock(JsonElement block) => ReadText(block, "type") switch
+        {
+            "text" or "text_delta" => !string.IsNullOrEmpty(ReadText(block, "text")),
+            "tool_use" or "server_tool_use" => !string.IsNullOrEmpty(ReadText(block, "name")),
+            "input_json_delta" => !string.IsNullOrEmpty(ReadText(block, "partial_json")),
+            _ => false,
+        };
+
+        if (type == "assistant")
+            return (!data.TryGetProperty("error", out var error) || error.ValueKind == JsonValueKind.Null) &&
+                data.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.Object &&
+                message.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array &&
+                content.EnumerateArray().Any(WorkBlock);
+
+        if (type == "tool_progress")
+            return !string.IsNullOrEmpty(ReadText(data, "tool_use_id")) && !string.IsNullOrEmpty(ReadText(data, "tool_name"));
+        return data.TryGetProperty("event", out var item) && item.ValueKind == JsonValueKind.Object &&
+            (ReadText(item, "type") switch
+            {
+                "content_block_start" => item.TryGetProperty("content_block", out var block) && WorkBlock(block),
+                "content_block_delta" => item.TryGetProperty("delta", out var delta) && WorkBlock(delta),
+                _ => false,
+            });
     }
 }

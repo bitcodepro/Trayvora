@@ -139,7 +139,7 @@ public sealed class ClaudeChatsTests
         var stream = new ReplyStream();
         var parser = new ClaudeStreamParser(stream);
         var run = ClaudeToolPrompts.RunAsync(stdin, output, "first", parser, (_, _, _) => Task.FromResult(false),
-            bound.Token, stream: stream, updateIdleTimeout: TimeSpan.FromMilliseconds(250));
+            bound.Token, stream: stream, waitForUpdateIdle: token => Task.Delay(TimeSpan.FromMilliseconds(250), token));
         var initial = await packets.Reader.ReadAsync(bound.Token);
         var update = stream.Steer!("correction", bound.Token);
         var sent = await packets.Reader.ReadAsync(bound.Token);
@@ -156,6 +156,111 @@ public sealed class ClaudeChatsTests
         Assert.Equal("original answer", parser.Result);
         Assert.Contains("remaining task updates", stream.Notes);
         Assert.Null(stream.Steer);
+    }
+
+    [Theory]
+    [InlineData("allow")]
+    [InlineData("deny")]
+    [InlineData("cancel")]
+    public async Task McpPermissionPausesTheIdleWindowUntilThePromptCloses(string outcome)
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var output = new CliOutput();
+        var packets = System.Threading.Channels.Channel.CreateUnbounded<System.Text.Json.JsonElement>();
+        var input = new CliInput(packet => packets.Writer.TryWrite(packet.Clone()));
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        var permissionShown = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var windows = new IdleWindows();
+        var run = ClaudeToolPrompts.RunAsync(input, output, "first", parser, (name, _, ct) =>
+        {
+            Assert.Equal("mcp__example__lookup", name);
+            permissionShown.SetResult(ct);
+            return decision.Task.WaitAsync(ct);
+        }, bound.Token, stream: stream, waitForUpdateIdle: windows.Start);
+
+        await packets.Reader.ReadAsync(bound.Token);
+        var update = stream.Steer!("check another fact", bound.Token);
+        var sent = await packets.Reader.ReadAsync(bound.Token);
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "user", uuid = sent.GetProperty("uuid").GetGuid(), isReplay = true }));
+        await update.WaitAsync(bound.Token);
+        output.Write("""{"type":"result","result":"original answer"}""");
+        var originalWindow = await windows.NextAsync(bound.Token);
+
+        output.Write("""{"type":"control_request","request_id":"permit","request":{"subtype":"can_use_tool","tool_name":"mcp__example__lookup","input":{}}}""");
+        var promptToken = await permissionShown.Task.WaitAsync(bound.Token);
+        Assert.True(originalWindow.Token.IsCancellationRequested);
+        originalWindow.Elapsed.SetResult();
+        Assert.False(run.IsCompleted);
+
+        if (outcome == "cancel")
+            output.Write("""{"type":"control_cancel_request","request_id":"permit"}""");
+        else
+        {
+            decision.SetResult(outcome == "allow");
+            var packet = await packets.Reader.ReadAsync(bound.Token);
+            var response = packet.GetProperty("response");
+            Assert.Equal("permit", response.GetProperty("request_id").GetString());
+            Assert.Equal(outcome, response.GetProperty("response").GetProperty("behavior").GetString());
+        }
+
+        var resumedWindow = await windows.NextAsync(bound.Token);
+        Assert.Equal(outcome == "cancel", promptToken.IsCancellationRequested);
+        Assert.False(resumedWindow.Token.IsCancellationRequested);
+        output.Write("""{"type":"result","result":"follow-up answer"}""");
+
+        Assert.Equal(ClaudeToolPrompts.Completion.Finished, await run.WaitAsync(bound.Token));
+        Assert.Equal("original answer\n\nfollow-up answer", parser.Result);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"assistant","message":{"content":[{"type":"text","text":"working on the update"}]}}""")]
+    [InlineData("""{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__example__lookup"}}}""")]
+    public async Task LegacyWorkAfterReplayRenewsTheIdleWindow(string activity)
+    {
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var output = new CliOutput();
+        var packets = System.Threading.Channels.Channel.CreateUnbounded<System.Text.Json.JsonElement>();
+        var input = new CliInput(packet => packets.Writer.TryWrite(packet.Clone()));
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        var windows = new IdleWindows();
+        var run = ClaudeToolPrompts.RunAsync(input, output, "first", parser, (_, _, _) => Task.FromResult(false),
+            bound.Token, stream: stream, waitForUpdateIdle: windows.Start);
+
+        await packets.Reader.ReadAsync(bound.Token);
+        var update = stream.Steer!("correction", bound.Token);
+        var sent = await packets.Reader.ReadAsync(bound.Token);
+        output.Write(System.Text.Json.JsonSerializer.Serialize(new { type = "user", uuid = sent.GetProperty("uuid").GetGuid(), isReplay = true }));
+        await update.WaitAsync(bound.Token);
+        output.Write("""{"type":"result","result":"original answer"}""");
+        var originalWindow = await windows.NextAsync(bound.Token);
+
+        output.Write(activity);
+        var renewedWindow = await windows.NextAsync(bound.Token);
+        Assert.True(originalWindow.Token.IsCancellationRequested);
+        Assert.False(renewedWindow.Token.IsCancellationRequested);
+        renewedWindow.Elapsed.SetResult();
+
+        Assert.Equal(ClaudeToolPrompts.Completion.UpdateTimedOut, await run.WaitAsync(bound.Token));
+        Assert.Equal("original answer", parser.Result);
+    }
+
+    private sealed class IdleWindows
+    {
+        private readonly System.Threading.Channels.Channel<(CancellationToken Token, TaskCompletionSource Elapsed)> _started =
+            System.Threading.Channels.Channel.CreateUnbounded<(CancellationToken, TaskCompletionSource)>();
+
+        public Task Start(CancellationToken token)
+        {
+            var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _started.Writer.TryWrite((token, elapsed));
+            return elapsed.Task.WaitAsync(token);
+        }
+
+        public ValueTask<(CancellationToken Token, TaskCompletionSource Elapsed)> NextAsync(CancellationToken token) =>
+            _started.Reader.ReadAsync(token);
     }
 
     private sealed class CliInput(Action<System.Text.Json.JsonElement> send) : StringWriter
