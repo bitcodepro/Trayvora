@@ -703,10 +703,11 @@ internal sealed class VoiceOverlay : Window
                     var profile = _sharedChat.Profile;
                     if (room.CodexChatId == Guid.Empty && room.NewCodexFolder is { } folder)
                     {
+                        var pending = stream.DecisionAudience?.Codex;
                         var created = await _sharedChat.StartChatAsync(profile, folder, DiscussionStore.TitleFrom(message), message, ct, stream, files,
                             chat => Dispatcher.UIThread.InvokeAsync(async () =>
                             {
-                                if (!await _discussion!.BindDesktopChatAsync(room, chat))
+                                if (!await _discussion!.BindDesktopChatAsync(room, chat, pending))
                                     throw new AgentNotSentException("Could not save the new Desktop chat before sending.");
                                 var id = (await _discussion.StartDesktopDeliveryAsync(room, profile, stream.PostId, stream)).Id;
                                 stream.DesktopDeliveryId = id;

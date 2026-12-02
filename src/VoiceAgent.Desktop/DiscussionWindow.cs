@@ -57,7 +57,7 @@ internal sealed partial class DiscussionWindow(
     private const double BubbleWidth = 860;
     private const string OwnThreadTitle = "Own Trayvora thread for this session";
 
-    private sealed record Delivery(DiscussionMember To, DiscussionMember From, string Text, DiscussionMember? ForwardedFrom, bool Relay = false, DiscussionPlan? Discuss = null, IReadOnlyList<string>? Files = null, UserPost? Post = null, DecisionAudience? DecisionReplyTo = null);
+    private sealed record Delivery(DiscussionMember To, DiscussionMember From, string Text, DiscussionMember? ForwardedFrom, bool Relay = false, DiscussionPlan? Discuss = null, IReadOnlyList<string>? Files = null, UserPost? Post = null);
 
     private enum DeliveryStage { Pending, Unconfirmed, Confirmed, NotSent }
 
@@ -337,14 +337,16 @@ internal sealed partial class DiscussionWindow(
         async Task NewCodexAsync(bool pick)
         {
             if (_room is not { } room) return;
-            var selection = (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder);
+            var selection = (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId);
             if (await NewFolderAsync(pick, "Folder for the new Codex chat", room.Claude?.Workspace) is not { } folder
                 || !_items.Contains(room) || _runs.ContainsKey(room.Id)
-                || selection != (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder)) return;
+                || selection != (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId)) return;
             room.CodexDesktop = true;
             room.CodexChatId = Guid.Empty;
             room.CodexWorkspace = folder;
             room.NewCodexFolder = folder;
+            room.NewCodexBindingId = Guid.NewGuid();
+            room.CodexBindingOrigin = null;
             room.CodexChatTitle = $"New Codex Desktop chat · {Path.GetFileName(folder)}";
             _ = Persist(room);
             if (ReferenceEquals(room, _room))
@@ -453,16 +455,34 @@ internal sealed partial class DiscussionWindow(
         return delivery;
     }
 
-    internal Task<bool> BindDesktopChatAsync(DiscussionRoom room, DesktopChat chat)
+    internal Task<bool> BindDesktopChatAsync(DiscussionRoom room, DesktopChat chat, DecisionRoute? pending)
     {
+        if (room.IsDeleted || chat.Id == Guid.Empty || pending?.PendingChat is null ||
+            pending != DecisionRouteFor(room, DiscussionMember.Codex)) return Task.FromResult(false);
+
         room.CodexChatId = chat.Id;
         room.CodexChatTitle = $"Codex Desktop · {chat.Title}";
         room.CodexWorkspace = chat.Workspace;
         room.NewCodexFolder = null;
+        room.NewCodexBindingId = null;
+        room.CodexBindingOrigin = pending;
+        for (var i = 0; i < room.Messages.Count; i++)
+        {
+            var message = room.Messages[i];
+            var audience = WithRealizedCodexRoute(room, message.DecisionAudience);
+            var decision = WithRealizedCodexRoute(room, message.Decision?.Audience);
+            if (audience == message.DecisionAudience && decision == message.Decision?.Audience) continue;
+            room.Messages[i] = message with
+            {
+                DecisionAudience = audience,
+                Decision = message.Decision is { } request ? request with { Audience = decision } : null,
+            };
+        }
         if (ReferenceEquals(room, _room))
         {
             FillCodexChoices();
             UpdateHeader();
+            RefreshTimeline(room);
         }
         return Persist(room);
     }
@@ -1338,6 +1358,7 @@ internal sealed partial class DiscussionWindow(
             ParentRoom = room.ParentRoom, AsideAgent = room.AsideAgent, LastViewed = room.LastViewed,
             Claude = room.Claude, Draft = room.Draft, Messages = [.. room.Messages],
             ClaudePermissions = room.ClaudePermissions, NewCodexFolder = room.NewCodexFolder, CodexWorkspace = room.CodexWorkspace,
+            NewCodexBindingId = room.NewCodexBindingId, CodexBindingOrigin = room.CodexBindingOrigin,
         };
         // Later snapshots may be queued before a successful recovery reaches the UI. Apply the same
         // committed change to those snapshots so a draft or another agent's reply cannot restore the marker.
@@ -1502,6 +1523,8 @@ internal sealed partial class DiscussionWindow(
         if (_switching || _room is not { } room || _codexChat.SelectedItem is not CodexChatOption option
             || (option.Id == room.CodexChatId && option.Desktop == room.CodexDesktop)) return;
         room.NewCodexFolder = null;
+        room.NewCodexBindingId = null;
+        room.CodexBindingOrigin = null;
         room.CodexWorkspace = _desktopItems.FirstOrDefault(item => item.Id == option.Id)?.Workspace;
         room.CodexChatId = option.Id;
         room.CodexDesktop = option.Desktop;
@@ -2086,7 +2109,9 @@ internal sealed partial class DiscussionWindow(
                     throw new IOException("Could not save the queued message. The request was not sent.");
                 void EnsureDecisionRoute()
                 {
-                    if (delivery.DecisionReplyTo is { } audience && !DecisionAudienceMatches(room, audience))
+                    if (delivery.Post?.Message is not { ResolvesDecision: not null, PostId: { } id }) return;
+                    var saved = room.Messages.Find(message => message.PostId == id);
+                    if (saved?.DecisionAudience is not { } audience || !DecisionRouteMatches(room, audience, agent))
                         throw new AgentNotSentException("The original chats or profiles changed before this decision was sent.");
                 }
 
@@ -2149,7 +2174,8 @@ internal sealed partial class DiscussionWindow(
                     }
                 }
                 answer = await turn;
-                if (agent == DiscussionMember.Codex) codexDecisionRoute ??= stream.DecisionAudience?.Codex;
+                if (agent == DiscussionMember.Codex && codexDecisionRoute is null or { PendingChat: not null })
+                    codexDecisionRoute = stream.DecisionAudience?.Codex;
                 if (!confirmed) await SetPostDelivery(room, delivery, DeliveryStage.Confirmed);
                 if (!confirmed && briefVersion > 0 && (answer is not null || stream.Receipt.IsCompletedSuccessfully))
                     RecordBriefReceipt(room, agent, briefVersion, stream.AgentProfile);
@@ -2219,7 +2245,7 @@ internal sealed partial class DiscussionWindow(
                     Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog), completedDesktop);
                 return;
             }
-            if (DecisionRequest.Parse(body, audience: stream.DecisionAudience) is { } decision)
+            if (DecisionRequest.Parse(body, audience: WithRealizedCodexRoute(room, stream.DecisionAudience)) is { } decision)
             {
                 stop = true;
                 outcome = "This discussion needs your decision.";
@@ -2879,13 +2905,22 @@ internal sealed partial class DiscussionWindow(
         {
             Add("×", "Remove from queue", "Keep the message in history and cancel its waiting deliveries",
                 () => ChangeQueuedAsync(message, edit: false));
-            if (message.Sender == DiscussionMember.Boss)
+            if (message.Sender == DiscussionMember.Boss && message.ResolvesDecision is null)
                 Add("", "Edit queued message", "Move the waiting message to the editor", () => ChangeQueuedAsync(message, edit: true));
         }
         if (message.NotSentTo != DeliveryRecipients.None && message.PendingFor == DeliveryRecipients.None
             && message.UnconfirmedFor == DeliveryRecipients.None && message.Sender == DiscussionMember.Boss)
-            Add("↻", "Retry unsent message", "Load the message into the editor with its original recipients",
-                () => { RestorePostDraft(message, message.NotSentTo); return Task.CompletedTask; });
+        {
+            if (message.ResolvesDecision is not null)
+            {
+                if (_room is { } decisionRoom && message.PostId is { } decisionPost)
+                    Add("↻", "Retry unsent decision", "Send only to the original chats that did not receive this decision",
+                        () => RetryDecisionAsync(decisionRoom, decisionPost));
+            }
+            else
+                Add("↻", "Retry unsent message", "Load the message into the editor with its original recipients",
+                    () => { RestorePostDraft(message, message.NotSentTo); return Task.CompletedTask; });
+        }
         if (!message.Failed)
         {
             // Reply: the message is quoted in the text box, where you can edit it and add your answer before sending.
@@ -2962,7 +2997,7 @@ internal sealed partial class DiscussionWindow(
                 var request = marker.DeliveryPostId is { } postId ? room.Messages.Find(message => message.PostId == postId) : null;
                 var recipients = request?.DiscussWith is null ? DeliveryRecipients.Codex : DeliveryRecipients.Codex | DeliveryRecipients.Claude;
                 var decision = turn.Status == "completed" && !string.IsNullOrEmpty(turn.Answer)
-                    ? DecisionRequest.Parse(StripAddress(turn.Answer), recipients, marker.DecisionAudience) : null;
+                    ? DecisionRequest.Parse(StripAddress(turn.Answer), recipients, WithRealizedCodexRoute(room, marker.DecisionAudience)) : null;
                 replacement = replacement with
                 {
                     Decision = decision, ActivityAt = DateTimeOffset.UtcNow, DeliveryId = null, Text = decision?.Question ?? (string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer),
@@ -3009,6 +3044,7 @@ internal sealed partial class DiscussionWindow(
         if (_room is not { } room || CurrentRun is not { } run || message.PostId is not { } post) return;
         var index = room.Messages.FindIndex(item => item.PostId == post);
         if (index < 0 || room.Messages[index] is not { PendingFor: not DeliveryRecipients.None } current) return;
+        if (edit && current.ResolvesDecision is not null) return;
         if (edit && (!string.IsNullOrWhiteSpace(_editor.Text) || Attachments.Files.Count > 0))
         {
             _status.Text = "Clear or send the current draft before editing the queued message.";

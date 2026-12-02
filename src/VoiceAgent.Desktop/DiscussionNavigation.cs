@@ -136,6 +136,7 @@ internal sealed partial class DiscussionWindow
         {
             branch.CodexDesktop = true;
             branch.NewCodexFolder = workspace;
+            branch.NewCodexBindingId = Guid.NewGuid();
         }
         else branch.CodexChatId = branch.Id;
         var quote = $"Side question about this message from {DisplayName(source.Sender)}:\n\n{source.Text}\n\nMy question: ";

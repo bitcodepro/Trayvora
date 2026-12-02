@@ -111,14 +111,41 @@ internal sealed partial class DiscussionWindow
             Files: ComposerAttachments.FilesIn(source.Text, AttachmentsFolder(room)), Post: post)]);
     }
 
-    private DecisionRoute? DecisionRouteFor(DiscussionRoom room, DiscussionMember agent) =>
-        BoundThread(room, agent) is { } thread && thread != Guid.Empty
-            ? new(thread, agent == DiscussionMember.Codex && room.CodexDesktop, CurrentAgentProfile?.Invoke(room, agent))
+    private DecisionRoute? DecisionRouteFor(DiscussionRoom room, DiscussionMember agent)
+    {
+        var desktop = agent == DiscussionMember.Codex && room.CodexDesktop;
+        var profile = CurrentAgentProfile?.Invoke(room, agent);
+        if (BoundThread(room, agent) is { } thread && thread != Guid.Empty)
+            return new(thread, desktop, profile);
+        return desktop && room.NewCodexBindingId is { } pending && room.NewCodexFolder is { } folder
+            ? new(Guid.Empty, true, profile, pending, folder)
             : null;
+    }
 
-    private bool DecisionAudienceMatches(DiscussionRoom room, DecisionAudience audience) =>
-        DecisionAgents(audience.Recipients).All(agent =>
-            audience.Route(agent) is { } expected && expected == DecisionRouteFor(room, agent));
+    private static DecisionAudience? WithRealizedCodexRoute(DiscussionRoom room, DecisionAudience? audience) =>
+        audience?.Codex is { PendingChat: not null } pending && pending == room.CodexBindingOrigin &&
+        room.CodexDesktop && room.CodexChatId != Guid.Empty
+            ? audience with { Codex = new(room.CodexChatId, true, pending.Profile) }
+            : audience;
+
+    private bool DecisionRouteMatches(DiscussionRoom room, DecisionAudience audience, DiscussionMember agent) =>
+        audience.Recipients.HasFlag(RecipientFlag(agent)) &&
+        WithRealizedCodexRoute(room, audience)?.Route(agent) is { } expected && expected == DecisionRouteFor(room, agent);
+
+    private bool CheckDecisionAudience(DiscussionRoom room, DecisionAudience? audience, DiscussionMember[] targets)
+    {
+        if (audience is null || targets.Any(agent => audience.Route(agent) is null))
+        {
+            _status.Text = "The original chat or profile was not saved for this decision. Ask for the decision again.";
+            return false;
+        }
+        if (targets.Any(agent => !DecisionRouteMatches(room, audience, agent)))
+        {
+            _status.Text = "Select the original chats and profiles before replying to this decision.";
+            return false;
+        }
+        return Ready(room, targets);
+    }
 
     internal static DiscussionMember[] DecisionAgents(DiscussionMember author, DecisionRequest decision) =>
         DecisionAgents(decision.Audience?.Recipients ??
@@ -155,7 +182,7 @@ internal sealed partial class DiscussionWindow
         if (!ReferenceEquals(room, _room) || room.Messages.Any(message => message.ResolvesDecision == decision.Id) ||
             CurrentRun?.Cancel.IsCancellationRequested == true || targets.Length == 0) return;
 
-        var audience = decision.Audience;
+        var audience = WithRealizedCodexRoute(room, decision.Audience);
         if (audience is null && targets.Length == 1 && targets[0] == request.Sender &&
             request.ThreadId is { } thread && thread != Guid.Empty &&
             (request.DeliveryProfile is not null || CurrentAgentProfile?.Invoke(room, request.Sender) is null))
@@ -165,24 +192,36 @@ internal sealed partial class DiscussionWindow
                 ? new(DeliveryRecipients.Codex, route, null)
                 : new(DeliveryRecipients.Claude, null, route);
         }
-        if (audience is null || targets.Any(agent => audience.Route(agent) is null))
-        {
-            _status.Text = "The original chat or profile was not saved for this decision. Ask for the decision again.";
-            return;
-        }
-        if (!DecisionAudienceMatches(room, audience))
-        {
-            _status.Text = "Select the original chats and profiles before replying to this decision.";
-            return;
-        }
-        if (!Ready(room, targets)) return;
+        if (!CheckDecisionAudience(room, audience, targets)) return;
         var text = $"Decision on “{decision.Question}”: {option}";
         var pending = targets.Aggregate(DeliveryRecipients.None, (flags, agent) => flags | RecipientFlag(agent));
         var message = new DiscussionMessage(DiscussionMember.Boss, targets.Length == 1 ? targets[0] : null, text, DateTimeOffset.Now,
-            ResolvesDecision: decision.Id, PendingFor: pending, PostId: Guid.NewGuid());
+            ResolvesDecision: decision.Id, PendingFor: pending, PostId: Guid.NewGuid(), DecisionAudience: audience);
         var post = new UserPost(message, Append(room, message));
         RefreshTimeline(room);
-        await RunAsync(room, targets.Select(agent =>
-            new Delivery(agent, DiscussionMember.Boss, text, null, Post: post, DecisionReplyTo: audience)));
+        await SendDecisionAsync(room, targets, post);
     }
+
+    private async Task RetryDecisionAsync(DiscussionRoom room, Guid postId)
+    {
+        if (!ReferenceEquals(room, _room) || CurrentRun?.Cancel.IsCancellationRequested == true) return;
+        if (CurrentRun?.RemovedPosts.Contains(postId) == true)
+        {
+            _status.Text = "Wait for the queue to finish removing this decision before retrying.";
+            return;
+        }
+        var index = room.Messages.FindIndex(message => message.PostId == postId);
+        if (index < 0 || room.Messages[index] is not
+            { ResolvesDecision: not null, Sender: DiscussionMember.Boss, PendingFor: DeliveryRecipients.None,
+                UnconfirmedFor: DeliveryRecipients.None, NotSentTo: not DeliveryRecipients.None } message) return;
+
+        var targets = DecisionAgents(message.NotSentTo);
+        if (targets.Length == 0 || !CheckDecisionAudience(room, message.DecisionAudience, targets)) return;
+        var update = message with { PendingFor = message.NotSentTo, NotSentTo = DeliveryRecipients.None };
+        var post = new UserPost(update, ReplaceMessage(room, index, update));
+        await SendDecisionAsync(room, targets, post);
+    }
+
+    private Task SendDecisionAsync(DiscussionRoom room, DiscussionMember[] targets, UserPost post) =>
+        RunAsync(room, targets.Select(agent => new Delivery(agent, DiscussionMember.Boss, post.Message.Text, null, Post: post)));
 }

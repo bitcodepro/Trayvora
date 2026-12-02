@@ -56,6 +56,10 @@ internal sealed class DiscussionRoom
     /// <summary>Folder for a Codex Desktop chat that is created with the next message (CodexChatId is empty until then).</summary>
     public string? CodexWorkspace { get; set; }
     public string? NewCodexFolder { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? NewCodexBindingId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DecisionRoute? CodexBindingOrigin { get; set; }
 
     public string? ClaudeEffort { get; set; }
     public string? ClaudeModel { get; set; }
@@ -145,6 +149,8 @@ internal sealed class DiscussionStore(string directory)
             room.Messages ??= [];
             if (room.CodexDesktop && room.NewCodexFolder is not null && room.CodexChatId == room.Id) room.CodexChatId = Guid.Empty;
             else if (room.CodexChatId == Guid.Empty && !room.CodexDesktop) room.CodexChatId = room.Id;
+            if (room.CodexDesktop && room.CodexChatId == Guid.Empty && room.NewCodexFolder is not null)
+                room.NewCodexBindingId ??= Guid.NewGuid();
             var primary = FileFor(id);
             if (saved != primary && TryRestorePrimary(saved, primary)) Index(room, new FileInfo(primary));
             return room;

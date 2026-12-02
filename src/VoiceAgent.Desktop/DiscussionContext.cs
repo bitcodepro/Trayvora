@@ -4,7 +4,7 @@ using System.Text;
 namespace VoiceAgent.Desktop;
 
 internal sealed record BriefReceipt(int Version, Guid? Thread, string? Profile);
-internal sealed record DecisionRoute(Guid Thread, bool Desktop, string? Profile);
+internal sealed record DecisionRoute(Guid Thread, bool Desktop, string? Profile, Guid? PendingChat = null, string? Workspace = null);
 internal sealed record DecisionAudience(DeliveryRecipients Recipients, DecisionRoute? Codex, DecisionRoute? Claude)
 {
     internal DecisionRoute? Route(DiscussionMember agent) => agent == DiscussionMember.Codex ? Codex : Claude;

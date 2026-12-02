@@ -2,6 +2,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using VoiceAgent.Codex;
 using VoiceAgent.Desktop;
 using Xunit;
 
@@ -9,6 +10,159 @@ namespace VoiceAgent.UnitTests;
 
 public sealed partial class DesktopEventsTests
 {
+    private static void ClickDecisionButton(DiscussionWindow view, string label) =>
+        Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button =>
+            Equals(button.Content, label) || button.Content is TextBlock text && text.Text == label)
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static void VerifyPendingDesktopDecision(bool bindFirst)
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-pending-decision-");
+        var window = new Window { Width = 1000, Height = 700 };
+        DiscussionWindow? view = null;
+        try
+        {
+            const string codexProfile = "desktop-profile";
+            var store = new DiscussionStore(folder.FullName);
+            var room = store.Create(new ClaudeChat(Guid.NewGuid(), folder.FullName, "Claude fixture"));
+            room.CodexDesktop = true;
+            room.CodexChatId = Guid.Empty;
+            room.NewCodexFolder = folder.FullName;
+            store.Save(room);
+
+            var created = new DesktopChat(Guid.NewGuid(), "Created for this discussion", folder.FullName);
+            var calls = new List<(DiscussionMember Agent, string Prompt, Guid Chat)>();
+            view = new DiscussionWindow(store, async (agent, prompt, target, stream, _, _) =>
+            {
+                if (agent == DiscussionMember.Codex && target.CodexChatId == Guid.Empty)
+                {
+                    var pending = Assert.IsType<DecisionRoute>(stream.DecisionAudience?.Codex);
+                    Assert.True(await view!.BindDesktopChatAsync(target, created, pending));
+                }
+                if (stream.BeforeDispatch is { } dispatch) await dispatch();
+                var chat = agent == DiscussionMember.Codex ? target.CodexChatId : target.Claude!.Id;
+                calls.Add((agent, prompt, chat));
+                return prompt.Contains("Choose before Codex joins", StringComparison.Ordinal)
+                    ? "Boss: Decision needed: Continue with the new chat?\nOption: Continue together\nOption: Wait"
+                    : "Recorded.";
+            }, () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+            {
+                CurrentAgentProfile = (_, agent) => agent == DiscussionMember.Codex ? codexProfile : "claude-profile",
+                PreciseDeliveryStages = true,
+            };
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            var active = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            var editor = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => box.AcceptsReturn && box.IsEffectivelyVisible);
+            void Send(string text)
+            {
+                editor.Text = text;
+                WaitForButton(view, "Send").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+
+            ClickDecisionButton(view, "Claude");
+            ClickDecisionButton(view, "Discuss together");
+            Send("Choose before Codex joins");
+            PumpUntil(() => !view.IsRunning && active.Messages.Any(message => message.Decision is not null));
+            Pump(view.PendingSaves);
+            var saved = store.ReadRoom(room.Id);
+            Assert.Equal(Guid.Empty, saved.CodexChatId);
+            var id = Assert.IsType<Guid>(saved.NewCodexBindingId);
+            Assert.Equal(new DecisionRoute(Guid.Empty, true, codexProfile, id, folder.FullName),
+                Assert.Single(saved.Messages, message => message.Decision is not null).Decision!.Audience!.Codex);
+            Assert.Equal(DiscussionMember.Claude, Assert.Single(calls).Agent);
+
+            active.NewCodexBindingId = Guid.NewGuid();
+            ClickDecisionButton(view, "Continue together");
+            Assert.Single(calls);
+            Assert.DoesNotContain(active.Messages, message => message.ResolvesDecision is not null);
+            active.NewCodexBindingId = id;
+
+            if (bindFirst)
+            {
+                ClickDecisionButton(view, "Codex");
+                ClickDecisionButton(view, "Reply to me");
+                Send("Open the selected Desktop chat");
+                PumpUntil(() => !view.IsRunning && active.CodexChatId == created.Id);
+            }
+
+            ClickDecisionButton(view, "Continue together");
+            PumpUntil(() => !view.IsRunning && calls.Count(call => call.Prompt.Contains("Decision on", StringComparison.Ordinal)) == 2);
+            Pump(view.PendingSaves);
+            var replies = calls.Where(call => call.Prompt.Contains("Decision on", StringComparison.Ordinal)).ToArray();
+            Assert.Equal(created.Id, Assert.Single(replies, call => call.Agent == DiscussionMember.Codex).Chat);
+            Assert.Equal(room.Claude!.Id, Assert.Single(replies, call => call.Agent == DiscussionMember.Claude).Chat);
+            var after = store.ReadRoom(room.Id);
+            var expected = new DecisionRoute(created.Id, true, codexProfile);
+            Assert.Equal(expected, Assert.Single(after.Messages, message => message.Decision is not null).Decision!.Audience!.Codex);
+            var resolution = Assert.Single(after.Messages, message => message.ResolvesDecision is not null);
+            Assert.Equal(expected, resolution.DecisionAudience!.Codex);
+            Assert.Equal(DeliveryRecipients.None, resolution.PendingFor | resolution.UnconfirmedFor | resolution.NotSentTo);
+        }
+        finally
+        {
+            if (view is not null) { Pump(view.StopAndSaveAsync()); view.DisposeWorkbench(); }
+            window.Close();
+            DeleteClosedWorkspace(folder);
+        }
+    }
+
+    private static void VerifyRetryDecision()
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-retry-decision-");
+        var window = new Window { Width = 1000, Height = 700 };
+        DiscussionWindow? view = null;
+        try
+        {
+            const string choice = "Decision on “Which check?”: Run the tests";
+            var store = new DiscussionStore(folder.FullName);
+            var room = store.Create(new ClaudeChat(Guid.NewGuid(), folder.FullName, "Other Claude chat"));
+            var originalCodex = Guid.NewGuid();
+            var audience = new DecisionAudience(DeliveryRecipients.Codex | DeliveryRecipients.Claude,
+                new(originalCodex, false, null), new(Guid.NewGuid(), false, "original-claude"));
+            var postId = Guid.NewGuid();
+            room.Messages.Add(new(DiscussionMember.Boss, null, choice, DateTimeOffset.Now,
+                PostId: postId, ResolvesDecision: Guid.NewGuid(), NotSentTo: DeliveryRecipients.Codex, DecisionAudience: audience));
+            store.Save(room);
+
+            var calls = new List<(DiscussionMember Agent, Guid Chat)>();
+            view = new DiscussionWindow(store, (agent, _, target, _, _, _) =>
+            {
+                calls.Add((agent, target.CodexChatId));
+                return Task.FromResult<string?>("Recorded.");
+            }, () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null);
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            var active = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            var row = HoverMessage(view, window, choice);
+            var retry = WaitForButton(row, "Send only to the original chats that did not receive this decision");
+            void ClickRetry() => retry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ClickRetry();
+            Assert.Empty(calls);
+            Assert.Equal(DeliveryRecipients.Codex, Assert.Single(active.Messages).NotSentTo);
+
+            active.CodexChatId = originalCodex;
+            ClickRetry();
+            PumpUntil(() => !view.IsRunning && calls.Count == 1);
+            Pump(view.PendingSaves);
+            Assert.Equal((DiscussionMember.Codex, originalCodex), Assert.Single(calls));
+            var saved = Assert.Single(store.ReadRoom(room.Id).Messages, message => message.ResolvesDecision is not null);
+            Assert.Equal(postId, saved.PostId);
+            Assert.Equal(audience, saved.DecisionAudience);
+            Assert.Equal(DeliveryRecipients.None, saved.PendingFor | saved.UnconfirmedFor | saved.NotSentTo);
+        }
+        finally
+        {
+            if (view is not null) { Pump(view.StopAndSaveAsync()); view.DisposeWorkbench(); }
+            window.Close();
+            DeleteClosedWorkspace(folder);
+        }
+    }
+
     private static void VerifyDecisionRouting()
     {
         var directory = Directory.CreateTempSubdirectory("trayvora-decision-");
