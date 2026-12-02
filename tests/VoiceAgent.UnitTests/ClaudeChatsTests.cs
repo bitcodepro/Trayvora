@@ -154,7 +154,6 @@ public sealed class ClaudeChatsTests
 
         Assert.Equal(ClaudeToolPrompts.Completion.UpdateTimedOut, await run.WaitAsync(bound.Token));
         Assert.Equal("original answer", parser.Result);
-        Assert.Contains("remaining task updates", stream.Notes);
         Assert.Null(stream.Steer);
     }
 

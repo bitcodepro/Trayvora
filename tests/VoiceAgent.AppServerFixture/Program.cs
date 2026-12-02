@@ -21,12 +21,19 @@ public static class Program
         var update = Read();
         if (update.GetProperty("priority").GetString() != "next") return 1;
         var uuid = update.GetProperty("uuid").GetGuid();
-        const string original = """{"type":"result","result":"Original answer."}""";
+        var text = scenario switch
+        {
+            "timeout-relay" => "Codex: Original answer.",
+            "timeout-decision" => "Boss: Decision needed: Which check?\nOption: Run unit tests\nOption: Run integration tests",
+            _ => "Original answer.",
+        };
+        var original = JsonSerializer.Serialize(new { type = "result", result = text });
         if (scenario == "stop") Console.WriteLine(original);
         Console.WriteLine(JsonSerializer.Serialize(new { type = "user", uuid, isReplay = true }));
         if (scenario != "stop") Console.WriteLine(original);
         if (scenario == "complete")
             Console.WriteLine(JsonSerializer.Serialize(new { type = "result", result = "Follow-up answer.", user_message_uuid = uuid }));
+        if (scenario is "timeout-relay" or "timeout-decision") return Hang();
         if (scenario == "stop")
         {
             var interrupt = Read();

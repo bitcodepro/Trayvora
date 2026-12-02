@@ -70,7 +70,6 @@ internal static class ClaudeToolPrompts
         bool CheckIdleTimeout()
         {
             if (pickupDeadline?.IsCompletedSuccessfully != true) return false;
-            stream?.Note("Claude did not report a result for the remaining task updates.");
             updateTimedOut = true;
             return true;
         }

@@ -13,7 +13,7 @@ internal enum ClaudePermissions { Ask, AllowEdits, AllowAll }
 
 internal static class ClaudeChats
 {
-    internal sealed class UnansweredUpdatesException() : IOException("Claude Code exited before answering all task updates.");
+    internal sealed class UnansweredUpdatesException(string message) : IOException(message);
 
     internal static string Mode(ClaudePermissions permissions) => permissions switch
     {
@@ -246,7 +246,7 @@ internal static class ClaudeChats
     /// </summary>
     public static async Task<string> SendAsync(string executable, string profile, ClaudeChat chat, string prompt, CancellationToken ct, ReplyStream? stream = null,
         ClaudePermissions permissions = ClaudePermissions.Ask, string? readableFolder = null, ClaudeToolPrompts.Confirm? confirm = null,
-        string? effort = null, string? model = null)
+        string? effort = null, string? model = null, Func<CancellationToken, Task>? waitForUpdateIdle = null)
     {
         executable = FindExecutable(executable);
 
@@ -295,9 +295,10 @@ internal static class ClaudeChats
             {
                 using var hardStop = CancellationTokenSource.CreateLinkedTokenSource(stream.Emergency);
                 using var deadline = ct.Register(() => hardStop.CancelAfter(TimeSpan.FromSeconds(8)));
-                completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser, confirm, hardStop.Token, ct, stream);
+                completion = await ClaudeToolPrompts.RunAsync(process.StandardInput, process.StandardOutput, prompt, parser,
+                    confirm, hardStop.Token, ct, stream, waitForUpdateIdle);
                 if (completion == ClaudeToolPrompts.Completion.UpdateTimedOut)
-                    return parser.Result ?? throw new IOException("Claude did not report a result for the remaining task updates.");
+                    throw UnansweredUpdates("Claude did not report a result for the remaining task updates.");
                 if (completion == ClaudeToolPrompts.Completion.Interrupted)
                 {
                     stream.StopConfirmed = true;
@@ -319,10 +320,7 @@ internal static class ClaudeChats
             if (!process.HasExited) await process.WaitForExitAsync(ct);
             var errors = await stderr;
             if (completion == ClaudeToolPrompts.Completion.UpdatesUnanswered && process.ExitCode == 0 && !parser.Failed)
-            {
-                if (!string.IsNullOrWhiteSpace(parser.Result)) stream?.Replace(parser.Result);
-                throw new UnansweredUpdatesException();
-            }
+                throw UnansweredUpdates("Claude Code exited before answering all task updates.");
             if (process.ExitCode != 0 || parser.Failed || parser.Result is null)
                 throw new IOException(ErrorLog.Redact(FailureMessage(parser.Result, errors, parser.Other)));
             return parser.Result;
@@ -336,7 +334,12 @@ internal static class ClaudeChats
                 if (ct.IsCancellationRequested && stream is not null && stream.StopOutcome is null)
                     stream.StopOutcome = "Claude process stopped. Remote work may still be running.";
             }
+        }
 
+        UnansweredUpdatesException UnansweredUpdates(string message)
+        {
+            if (!string.IsNullOrWhiteSpace(parser.Result)) stream?.Replace(parser.Result);
+            return new UnansweredUpdatesException(message);
         }
     }
 }

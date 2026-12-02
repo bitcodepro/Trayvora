@@ -49,6 +49,8 @@ public sealed partial class DesktopEventsTests
                 VerifyOverlay();
                 VerifyOverlayNavigation();
                 VerifySessions();
+                VerifyClaudeFollowUpTimeout("timeout-relay");
+                VerifyClaudeFollowUpTimeout("timeout-decision");
                 VerifyDiscussionRename();
                 VerifyDiscussionFolders();
                 VerifyWorkbenchPreview();
@@ -959,6 +961,84 @@ public sealed partial class DesktopEventsTests
             finally { terminal.Stop(); }
         }
         finally { DeleteClosedWorkspace(directory); }
+    }
+
+    private static void VerifyClaudeFollowUpTimeout(string scenario)
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-claude-follow-up-");
+        var window = new Window { Width = 1000, Height = 700 };
+        DiscussionWindow? view = null;
+        try
+        {
+            var store = new DiscussionStore(folder.FullName);
+            var claude = new ClaudeChat(Guid.NewGuid(), folder.FullName, "Claude fixture");
+            var room = store.Create(claude);
+            var timerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var idleElapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executable = Path.ChangeExtension(typeof(AppServerFixture.Program).Assembly.Location, ".exe");
+            var profile = Path.Combine(folder.FullName, "profile");
+            var calls = new List<DiscussionMember>();
+            view = new DiscussionWindow(store, async (agent, _, _, stream, _, token) =>
+            {
+                calls.Add(agent);
+                if (agent == DiscussionMember.Codex) return "Unexpected relay";
+                return await ClaudeChats.SendAsync(executable, profile, claude, scenario, token, stream,
+                    confirm: (_, _, _) => throw new InvalidOperationException("Unexpected tool prompt"),
+                    waitForUpdateIdle: ct =>
+                    {
+                        timerStarted.SetResult();
+                        return idleElapsed.Task.WaitAsync(ct);
+                    });
+            }, () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => claude)
+            {
+                SupportsLiveInput = true,
+                CurrentAgentProfile = (_, _) => profile,
+            };
+            view.Initialize();
+            window.Content = view;
+            window.Show();
+            PumpUntil(() => view.CurrentRoom?.Id == room.Id);
+            var active = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            Assert.Equal(room.Id, active.Id);
+            ClickDecisionButton(view, "Claude");
+            WaitForButton(view, "Pass the reply on to Codex").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var editor = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => box.AcceptsReturn && box.IsEffectivelyVisible);
+            editor.Text = "Review this";
+            WaitForButton(view, "Send").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => calls.Count == 1);
+            Assert.Equal(DiscussionMember.Claude, Assert.Single(calls));
+            Assert.Equal(DiscussionMember.Codex, Assert.Single(active.Messages).RelayTo);
+
+            // Explicit addressing keeps this update in Claude's active turn while Relay remains selected.
+            editor.Text = "Claude: Keep the public API";
+            editor.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            Pump(timerStarted.Task);
+            PumpUntil(() => active.Messages.Any(m => m.TaskUpdate && m.UnconfirmedFor == DeliveryRecipients.None));
+            var update = Assert.Single(active.Messages, message => message.TaskUpdate);
+            Assert.Equal(DeliveryRecipients.None, update.UnconfirmedFor);
+
+            idleElapsed.SetResult();
+            PumpUntil(() => !view.IsRunning);
+            Assert.False(view.IsRunning);
+            Pump(view.PendingSaves);
+
+            Assert.Equal(DiscussionMember.Claude, Assert.Single(calls));
+            var saved = store.ReadRoom(room.Id);
+            Assert.DoesNotContain(saved.Messages, message => message.Decision is not null || message.To == DiscussionMember.Codex);
+            var partial = Assert.Single(saved.Messages, message => message.Sender == DiscussionMember.Claude && message.Interrupted);
+            Assert.Equal(DiscussionMember.Boss, partial.To);
+            Assert.Equal(scenario == "timeout-relay" ? "Codex: Original answer." :
+                "Boss: Decision needed: Which check?\nOption: Run unit tests\nOption: Run integration tests", partial.Text);
+            var warning = Assert.Single(saved.Messages, message => message.Sender == DiscussionMember.Claude && message.Failed);
+            Assert.Equal("Claude did not report a result for the remaining task updates.", warning.Text);
+            Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == warning.Text);
+        }
+        finally
+        {
+            if (view is not null) { Pump(view.StopAndSaveAsync()); view.DisposeWorkbench(); }
+            window.Close();
+            DeleteClosedWorkspace(folder);
+        }
     }
 
     private static void VerifySessions()
