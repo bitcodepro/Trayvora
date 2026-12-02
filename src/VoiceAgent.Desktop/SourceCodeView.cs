@@ -82,6 +82,7 @@ internal sealed class SourceCodeView : TextEditor, IDisposable
             foreach (var fold in _folding.AllFoldings)
                 if (fold.IsFolded && fold.StartOffset < end && fold.EndOffset > start) fold.IsFolded = false;
         Select(start, end - start);
+        if (start == end) CaretOffset = start;
         ScrollToLine(Document.GetLineByOffset(start).LineNumber);
     }
 

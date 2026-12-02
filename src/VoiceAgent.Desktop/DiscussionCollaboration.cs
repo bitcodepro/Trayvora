@@ -111,10 +111,21 @@ internal sealed partial class DiscussionWindow
             Files: ComposerAttachments.FilesIn(source.Text, AttachmentsFolder(room)), Post: post)]);
     }
 
-    internal static DiscussionMember[] DecisionAgents(DiscussionMember author, DecisionRequest decision)
+    private DecisionRoute? DecisionRouteFor(DiscussionRoom room, DiscussionMember agent) =>
+        BoundThread(room, agent) is { } thread && thread != Guid.Empty
+            ? new(thread, agent == DiscussionMember.Codex && room.CodexDesktop, CurrentAgentProfile?.Invoke(room, agent))
+            : null;
+
+    private bool DecisionAudienceMatches(DiscussionRoom room, DecisionAudience audience) =>
+        DecisionAgents(audience.Recipients).All(agent =>
+            audience.Route(agent) is { } expected && expected == DecisionRouteFor(room, agent));
+
+    internal static DiscussionMember[] DecisionAgents(DiscussionMember author, DecisionRequest decision) =>
+        DecisionAgents(decision.Audience?.Recipients ??
+            (decision.Recipients == DeliveryRecipients.None ? RecipientFlag(author) : decision.Recipients));
+
+    private static DiscussionMember[] DecisionAgents(DeliveryRecipients recipients)
     {
-        // Old saved requests have no audience. Their author is the only known recipient.
-        var recipients = decision.Recipients == DeliveryRecipients.None ? RecipientFlag(author) : decision.Recipients;
         return new[] { DiscussionMember.Codex, DiscussionMember.Claude }
             .Where(agent => recipients.HasFlag(RecipientFlag(agent))).ToArray();
     }
@@ -142,12 +153,29 @@ internal sealed partial class DiscussionWindow
     {
         var targets = DecisionAgents(request.Sender, decision);
         if (!ReferenceEquals(room, _room) || room.Messages.Any(message => message.ResolvesDecision == decision.Id) ||
-            CurrentRun?.Cancel.IsCancellationRequested == true || targets.Length == 0 || !Ready(room, targets)) return;
-        if (request.ThreadId is { } original && original != BoundThread(room, request.Sender))
+            CurrentRun?.Cancel.IsCancellationRequested == true || targets.Length == 0) return;
+
+        var audience = decision.Audience;
+        if (audience is null && targets.Length == 1 && targets[0] == request.Sender &&
+            request.ThreadId is { } thread && thread != Guid.Empty &&
+            (request.DeliveryProfile is not null || CurrentAgentProfile?.Invoke(room, request.Sender) is null))
         {
-            _status.Text = "Select the original chat before replying to this question.";
+            var route = new DecisionRoute(thread, request.DesktopThread, request.DeliveryProfile);
+            audience = request.Sender == DiscussionMember.Codex
+                ? new(DeliveryRecipients.Codex, route, null)
+                : new(DeliveryRecipients.Claude, null, route);
+        }
+        if (audience is null || targets.Any(agent => audience.Route(agent) is null))
+        {
+            _status.Text = "The original chat or profile was not saved for this decision. Ask for the decision again.";
             return;
         }
+        if (!DecisionAudienceMatches(room, audience))
+        {
+            _status.Text = "Select the original chats and profiles before replying to this decision.";
+            return;
+        }
+        if (!Ready(room, targets)) return;
         var text = $"Decision on “{decision.Question}”: {option}";
         var pending = targets.Aggregate(DeliveryRecipients.None, (flags, agent) => flags | RecipientFlag(agent));
         var message = new DiscussionMessage(DiscussionMember.Boss, targets.Length == 1 ? targets[0] : null, text, DateTimeOffset.Now,
@@ -155,6 +183,6 @@ internal sealed partial class DiscussionWindow
         var post = new UserPost(message, Append(room, message));
         RefreshTimeline(room);
         await RunAsync(room, targets.Select(agent =>
-            new Delivery(agent, DiscussionMember.Boss, text, null, Post: post)));
+            new Delivery(agent, DiscussionMember.Boss, text, null, Post: post, DecisionReplyTo: audience)));
     }
 }

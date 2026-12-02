@@ -57,7 +57,7 @@ internal sealed partial class DiscussionWindow(
     private const double BubbleWidth = 860;
     private const string OwnThreadTitle = "Own Trayvora thread for this session";
 
-    private sealed record Delivery(DiscussionMember To, DiscussionMember From, string Text, DiscussionMember? ForwardedFrom, bool Relay = false, DiscussionPlan? Discuss = null, IReadOnlyList<string>? Files = null, UserPost? Post = null);
+    private sealed record Delivery(DiscussionMember To, DiscussionMember From, string Text, DiscussionMember? ForwardedFrom, bool Relay = false, DiscussionPlan? Discuss = null, IReadOnlyList<string>? Files = null, UserPost? Post = null, DecisionAudience? DecisionReplyTo = null);
 
     private enum DeliveryStage { Pending, Unconfirmed, Confirmed, NotSent }
 
@@ -429,18 +429,20 @@ internal sealed partial class DiscussionWindow(
     internal Func<string, Guid, string, CancellationToken, Task<DesktopTurn?>>? CheckRemoteTurn { get; set; }
     public Func<string, Guid, Guid, CancellationToken, Task<DesktopTurn?>>? CheckDelivery { get; set; }
 
-    public async Task<DesktopTurn?> SubmitDesktopDeliveryAsync(DiscussionRoom room, string profile, Func<DesktopDelivery, Task<DesktopTurn?>> submit, Guid? postId = null)
+    public async Task<DesktopTurn?> SubmitDesktopDeliveryAsync(DiscussionRoom room, string profile, Func<DesktopDelivery, Task<DesktopTurn?>> submit, Guid? postId = null, ReplyStream? stream = null)
     {
-        var delivery = await StartDesktopDeliveryAsync(room, profile, postId);
+        var delivery = await StartDesktopDeliveryAsync(room, profile, postId, stream);
         return await submit(delivery);
     }
 
-    internal async Task<DesktopDelivery> StartDesktopDeliveryAsync(DiscussionRoom room, string profile, Guid? postId = null)
+    internal async Task<DesktopDelivery> StartDesktopDeliveryAsync(DiscussionRoom room, string profile, Guid? postId = null, ReplyStream? stream = null)
     {
         var delivery = new DesktopDelivery(profile, room.CodexChatId, Guid.NewGuid());
+        if (stream?.DecisionAudience is { } audience && delivery.ThreadId != Guid.Empty)
+            stream.DecisionAudience = audience with { Codex = new(delivery.ThreadId, true, profile) };
         var saved = await Append(room, new DiscussionMessage(DiscussionMember.Codex, DiscussionMember.Boss,
             $"Submitting to {room.CodexChatTitle ?? "Codex Desktop"}…", DateTimeOffset.Now, DeliveryId: delivery.Id, DeliveryProfile: delivery.Profile, DeliveryPostId: postId,
-            Diff: postId.HasValue ? room.Messages.Find(m => m.PostId == postId)?.Diff : null));
+            Diff: postId.HasValue ? room.Messages.Find(m => m.PostId == postId)?.Diff : null, DecisionAudience: stream?.DecisionAudience));
         if (!saved)
         {
             room.Messages.RemoveAll(message => message.DeliveryId == delivery.Id);
@@ -1993,6 +1995,8 @@ internal sealed partial class DiscussionWindow(
         var token = run.Cancel.Token;
         var claudeProfile = CurrentAgentProfile?.Invoke(room, DiscussionMember.Claude);
         var codexProfile = CurrentAgentProfile?.Invoke(room, DiscussionMember.Codex);
+        var codexDecisionRoute = DecisionRouteFor(room, DiscussionMember.Codex);
+        var claudeDecisionRoute = DecisionRouteFor(room, DiscussionMember.Claude);
         if (ReferenceEquals(room, _room)) _status.Text = "";
         Changed(room);
         var replies = 0;
@@ -2080,6 +2084,13 @@ internal sealed partial class DiscussionWindow(
                 turnToken.ThrowIfCancellationRequested();
                 if (delivery.Post is { } post && !await post.Saved)
                     throw new IOException("Could not save the queued message. The request was not sent.");
+                void EnsureDecisionRoute()
+                {
+                    if (delivery.DecisionReplyTo is { } audience && !DecisionAudienceMatches(room, audience))
+                        throw new AgentNotSentException("The original chats or profiles changed before this decision was sent.");
+                }
+
+                EnsureDecisionRoute();
                 var briefVersion = room.BriefVersion;
                 var withBrief = WithBrief(room, delivery.Text);
                 var (body, file) = await Task.Run(() => ForAgentWithFile(withBrief, AttachmentsFolder(room), $"{delivery.From}-to-{agent}"));
@@ -2102,6 +2113,7 @@ internal sealed partial class DiscussionWindow(
                         turnToken.ThrowIfCancellationRequested();
                         if (CurrentAgentProfile?.Invoke(room, agent) != profile)
                             throw new AgentNotSentException("The agent profile changed while the request was queued.");
+                        EnsureDecisionRoute();
                         if (!await SetPostDelivery(room, delivery, DeliveryStage.Unconfirmed))
                             throw new AgentNotSentException("Could not update the queued message. The request was not sent.");
                         if (run.QueueResume is null) break;
@@ -2110,6 +2122,7 @@ internal sealed partial class DiscussionWindow(
                     }
                     if (CurrentAgentProfile?.Invoke(room, agent) != profile)
                         throw new AgentNotSentException("The agent profile changed before dispatch.");
+                    EnsureDecisionRoute();
                     turnToken.ThrowIfCancellationRequested();
                     dispatched = true;
                 }
@@ -2117,6 +2130,13 @@ internal sealed partial class DiscussionWindow(
                 if (PreciseDeliveryStages)
                     stream.BeforeDispatch = () => Dispatcher.UIThread.InvokeAsync(BeginDispatch);
                 else await BeginDispatch();
+                EnsureDecisionRoute();
+                var recipients = delivery.Discuss is { } discussion
+                    ? RecipientFlag(discussion.Lead) | RecipientFlag(discussion.Partner) : RecipientFlag(agent);
+                var senderRoute = DecisionRouteFor(room, agent);
+                stream.DecisionAudience = new(recipients,
+                    recipients.HasFlag(DeliveryRecipients.Codex) ? agent == DiscussionMember.Codex ? senderRoute : codexDecisionRoute : null,
+                    recipients.HasFlag(DeliveryRecipients.Claude) ? agent == DiscussionMember.Claude ? senderRoute : claudeDecisionRoute : null);
                 var turn = send(agent, prompt, room, stream, files, turnToken);
                 var confirmed = false;
                 if (delivery.Post is not null)
@@ -2129,6 +2149,7 @@ internal sealed partial class DiscussionWindow(
                     }
                 }
                 answer = await turn;
+                if (agent == DiscussionMember.Codex) codexDecisionRoute ??= stream.DecisionAudience?.Codex;
                 if (!confirmed) await SetPostDelivery(room, delivery, DeliveryStage.Confirmed);
                 if (!confirmed && briefVersion > 0 && (answer is not null || stream.Receipt.IsCompletedSuccessfully))
                     RecordBriefReceipt(room, agent, briefVersion, stream.AgentProfile);
@@ -2198,10 +2219,7 @@ internal sealed partial class DiscussionWindow(
                     Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog), completedDesktop);
                 return;
             }
-            var decisionRecipients = delivery.Discuss is { } discussion
-                ? RecipientFlag(discussion.Lead) | RecipientFlag(discussion.Partner)
-                : RecipientFlag(agent);
-            if (DecisionRequest.Parse(body, decisionRecipients) is { } decision)
+            if (DecisionRequest.Parse(body, audience: stream.DecisionAudience) is { } decision)
             {
                 stop = true;
                 outcome = "This discussion needs your decision.";
@@ -2944,7 +2962,7 @@ internal sealed partial class DiscussionWindow(
                 var request = marker.DeliveryPostId is { } postId ? room.Messages.Find(message => message.PostId == postId) : null;
                 var recipients = request?.DiscussWith is null ? DeliveryRecipients.Codex : DeliveryRecipients.Codex | DeliveryRecipients.Claude;
                 var decision = turn.Status == "completed" && !string.IsNullOrEmpty(turn.Answer)
-                    ? DecisionRequest.Parse(StripAddress(turn.Answer), recipients) : null;
+                    ? DecisionRequest.Parse(StripAddress(turn.Answer), recipients, marker.DecisionAudience) : null;
                 replacement = replacement with
                 {
                     Decision = decision, ActivityAt = DateTimeOffset.UtcNow, DeliveryId = null, Text = decision?.Question ?? (string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer),

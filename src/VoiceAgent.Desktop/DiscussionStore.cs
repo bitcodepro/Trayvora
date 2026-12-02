@@ -23,7 +23,8 @@ internal sealed record DiscussionMessage(DiscussionMember Sender, DiscussionMemb
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ActivityAt = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DecisionRequest? Decision = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ResolvesDecision = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DiffComment? Diff = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DiffComment? Diff = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DecisionAudience? DecisionAudience = null);
 
 internal sealed record DiscussionDraft(string Text, string[] Files, DiscussionWindow.DiscussionTarget To, bool RelayCodex, bool RelayClaude, bool Discuss = false, DiffComment? Diff = null);
 

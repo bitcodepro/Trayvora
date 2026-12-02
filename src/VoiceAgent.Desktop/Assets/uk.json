@@ -1,5 +1,8 @@
 {
   "New folder": "Нова папка",
+  "Select the original chats and profiles before replying to this decision.": "Перш ніж відповісти на це рішення, виберіть початкові чати й профілі.",
+  "The original chat or profile was not saved for this decision. Ask for the decision again.": "Початковий чат або профіль для цього рішення не збережено. Попросіть агента знову надіслати запит на рішення.",
+  "The original chats or profiles changed before this decision was sent.": "Початкові чати або профілі змінилися до надсилання рішення.",
   "New folder (F7)": "Нова папка (F7)",
   "New subfolder": "Нова вкладена папка",
   "New discussion here": "Нове обговорення тут",

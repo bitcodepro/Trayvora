@@ -4,10 +4,17 @@ using System.Text;
 namespace VoiceAgent.Desktop;
 
 internal sealed record BriefReceipt(int Version, Guid? Thread, string? Profile);
-internal sealed record DecisionRequest(Guid Id, string Question, string[] Options, DeliveryRecipients Recipients = DeliveryRecipients.None)
+internal sealed record DecisionRoute(Guid Thread, bool Desktop, string? Profile);
+internal sealed record DecisionAudience(DeliveryRecipients Recipients, DecisionRoute? Codex, DecisionRoute? Claude)
+{
+    internal DecisionRoute? Route(DiscussionMember agent) => agent == DiscussionMember.Codex ? Codex : Claude;
+}
+
+internal sealed record DecisionRequest(Guid Id, string Question, string[] Options,
+    DeliveryRecipients Recipients = DeliveryRecipients.None, DecisionAudience? Audience = null)
 {
     internal const string Instructions = "Exception to the routing above: if work needs a decision from the user, stop and reply to Boss with the first line 'Decision needed: <question>', followed by two to five lines 'Option: <choice and reason>'.";
-    internal static DecisionRequest? Parse(string text, DeliveryRecipients recipients = DeliveryRecipients.None)
+    internal static DecisionRequest? Parse(string text, DeliveryRecipients recipients = DeliveryRecipients.None, DecisionAudience? audience = null)
     {
         var lines = text.ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         const string header = "Decision needed:";
@@ -17,7 +24,7 @@ internal sealed record DecisionRequest(Guid Id, string Question, string[] Option
         if (question.Length is 0 or > 1000 || lines.Skip(1).Any(line => !line.StartsWith(option, StringComparison.OrdinalIgnoreCase))) return null;
         var choices = lines.Skip(1).Select(line => line[option.Length..].Trim()).ToArray();
         return choices.Any(choice => choice.Length is 0 or > 500) || choices.Distinct(StringComparer.OrdinalIgnoreCase).Count() != choices.Length
-            ? null : new(Guid.NewGuid(), question, choices, recipients);
+            ? null : new(Guid.NewGuid(), question, choices, audience?.Recipients ?? recipients, audience);
     }
 }
 

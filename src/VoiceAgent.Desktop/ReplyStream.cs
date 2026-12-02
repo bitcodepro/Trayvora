@@ -19,6 +19,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     public bool StopConfirmed { get; set; }
     public Guid? PostId { get; init; }
     public string? AgentProfile { get; init; }
+    public DecisionAudience? DecisionAudience { get; set; }
     // Accessed by the composer on the UI thread. Preserve typing order while the turn is starting.
     public Task LastInputIssued { get; set; } = Task.CompletedTask;
     public Guid? DesktopDeliveryId { get; set; }

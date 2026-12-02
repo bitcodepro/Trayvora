@@ -708,7 +708,7 @@ internal sealed class VoiceOverlay : Window
                             {
                                 if (!await _discussion!.BindDesktopChatAsync(room, chat))
                                     throw new AgentNotSentException("Could not save the new Desktop chat before sending.");
-                                var id = (await _discussion.StartDesktopDeliveryAsync(room, profile, stream.PostId)).Id;
+                                var id = (await _discussion.StartDesktopDeliveryAsync(room, profile, stream.PostId, stream)).Id;
                                 stream.DesktopDeliveryId = id;
                                 return id;
                             }),
@@ -725,7 +725,7 @@ internal sealed class VoiceOverlay : Window
                         stream.DesktopDeliveryId = delivery.Id;
                         return _sharedChat.SubmitToAsync(delivery, message, ct, stream, files,
                             id => Dispatcher.UIThread.InvokeAsync(async () => { await _discussion!.RecordDesktopTurnAsync(room, delivery.Id, id); }));
-                    }, stream.PostId);
+                    }, stream.PostId, stream);
                     return turn is null ? null : FinishDesktop(turn.Status, turn.Answer);
 
                     string FinishDesktop(string status, string answer)

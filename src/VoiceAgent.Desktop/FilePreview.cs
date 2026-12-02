@@ -362,15 +362,17 @@ internal sealed class FilePreview : Border, IDisposable
                 Submit(new(to, diff.Quote, question, diff));
                 return;
             }
-            var selected = ReferenceEquals(body.Content, text) ? text.SelectedText : SelectedDiff().SelectedText;
-            var value = string.IsNullOrEmpty(selected) ? excerpt : selected;
+            var value = excerpt;
             var scope = version;
             if (ReferenceEquals(body.Content, text) && activePage is { } page)
             {
-                var start = string.IsNullOrEmpty(selected) ? page.Start : text.SelectionStart;
-                var end = string.IsNullOrEmpty(selected) ? page.End : start + text.SelectionLength;
-                var first = page.FirstLine + text.Document.GetLineByOffset(start).LineNumber - 1;
-                var last = page.FirstLine + text.Document.GetLineByOffset(Math.Max(start, end - 1)).LineNumber - 1;
+                var document = text.Document;
+                var caretLine = document.GetLineByOffset(text.CaretOffset);
+                var start = text.SelectionLength == 0 ? caretLine.Offset : text.SelectionStart;
+                var end = text.SelectionLength == 0 ? caretLine.EndOffset : start + text.SelectionLength;
+                value = document.GetText(start, Math.Min(end - start, 120_000));
+                var first = page.FirstLine + document.GetLineByOffset(start).LineNumber - 1;
+                var last = page.FirstLine + document.GetLineByOffset(Math.Max(start, end - 1)).LineNumber - 1;
                 scope = first == last ? $"line {first} · file on disk" : $"lines {first}–{last} · file on disk";
             }
             Submit(new(to, $"Review {file} ({scope}):\n\n{value[..Math.Min(value.Length, 120_000)]}\n\n", question));

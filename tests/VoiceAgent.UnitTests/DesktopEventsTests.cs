@@ -71,6 +71,7 @@ public sealed partial class DesktopEventsTests
                 VerifyDesktopRecoveryCanRetryAfterASaveFailure();
                 VerifyLiveDesktopReplySurvivesLockedSessionAndRestart();
                 VerifyDesktopReplyRecoversWhenASavedSessionOpens();
+                VerifyDesktopReplyRecoversWhenASavedSessionOpens(decision: true);
                 VerifyDeletedSessionIgnoresLateDesktopReply();
                 VerifyRestoredDraftUsesItsOwnRelay();
                 VerifyAudioEngineSwitch();
@@ -172,7 +173,7 @@ public sealed partial class DesktopEventsTests
             var path = Path.Combine(folder.FullName, "sample file%20.md");
             File.WriteAllText(path, "# Explorer preview fixture");
             var sourcePath = Path.Combine(folder.FullName, "example.cs");
-            File.WriteAllText(sourcePath, "public class Example\n{\n    void Run()\n    {\n        var value = \"}\";\n    }\n}");
+            File.WriteAllText(sourcePath, "public class Example\n{\n    void Run()\n    {\n        var value = \"}\";\n\n    }\n}");
             var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
             var room = new DiscussionRoom { Claude = new ClaudeChat(Guid.NewGuid(), folder.FullName, "Fixture chat") };
             store.Save(room);
@@ -278,6 +279,27 @@ public sealed partial class DesktopEventsTests
             Assert.Contains("void Run()", editor.Text);
             Assert.Contains("(line 3 · file on disk)", editor.Text);
             Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
+
+            editor.Clear();
+            OpenFile("example.cs");
+            PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(box => box.HasFolds));
+            filePane = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            code = Assert.Single(filePane.GetLogicalDescendants().OfType<SourceCodeView>());
+            lineField = Assert.Single(filePane.GetLogicalDescendants().OfType<TextBox>(), box => box.PlaceholderText == "Line");
+            lineField.Text = "5";
+            SourceButton("Go to line");
+            Assert.Contains("var value", code.SelectedText);
+            lineField.Text = "6";
+            SourceButton("Go to line");
+            Assert.Equal(0, code.SelectionLength);
+            Assert.Equal(6, code.Document.GetLineByOffset(code.CaretOffset).LineNumber);
+            var footer = Assert.Single(filePane.GetLogicalDescendants().OfType<WrapPanel>(), panel => panel.Name == "FileQuestions");
+            Assert.Single(footer.Children.OfType<SplitButton>()).RaiseEvent(new RoutedEventArgs(SplitButton.ClickEvent));
+            Assert.Contains("(line 6 · file on disk)", editor.Text);
+            Assert.DoesNotContain("var value", editor.Text);
+            Assert.DoesNotContain("public class", editor.Text);
+            Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
+
             using (var image = new Avalonia.Media.Imaging.WriteableBitmap(new PixelSize(6, 4), new Vector(96, 96)))
                 image.Save(Path.Combine(folder.FullName, "new-image.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
             OpenFile("new-image.png");
@@ -1726,7 +1748,7 @@ public sealed partial class DesktopEventsTests
         }
     }
 
-    private static void VerifyDesktopReplyRecoversWhenASavedSessionOpens()
+    private static void VerifyDesktopReplyRecoversWhenASavedSessionOpens(bool decision = false)
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-auto-reply-recovery-");
         var window = new Window { Width = 1000, Height = 700 };
@@ -1736,8 +1758,10 @@ public sealed partial class DesktopEventsTests
             var room = store.Create(null);
             var chat = Guid.NewGuid();
             var delivery = Guid.NewGuid();
+            var audience = decision ? new DecisionAudience(DeliveryRecipients.Codex | DeliveryRecipients.Claude,
+                new(chat, true, "original-profile"), new(Guid.NewGuid(), false, "original-claude-profile")) : null;
             room.Messages.Add(new(DiscussionMember.Codex, DiscussionMember.Boss, "Pending desktop delivery", DateTimeOffset.Now,
-                ThreadId: chat, DesktopThread: true, DeliveryId: delivery, DeliveryProfile: "original-profile"));
+                ThreadId: chat, DesktopThread: true, DeliveryId: delivery, DeliveryProfile: "original-profile", DecisionAudience: audience));
             store.Save(room);
 
             var didRead = 0;
@@ -1750,17 +1774,28 @@ public sealed partial class DesktopEventsTests
                     Assert.Equal(chat, thread);
                     Assert.Equal(delivery, clientMessage);
                     didRead++;
-                    return Task.FromResult<DesktopTurn?>(new("saved-turn", "completed", "", "Recovered automatically", [delivery.ToString()]));
+                    var answer = decision ? "Boss: Decision needed: Proceed together?\nOption: Proceed\nOption: Wait" : "Recovered automatically";
+                    return Task.FromResult<DesktopTurn?>(new("saved-turn", "completed", "", answer, [delivery.ToString()]));
                 },
             };
             view.Initialize();
             window.Content = view;
             window.Show();
-            PumpUntil(() => view.CurrentRoom?.Messages.Any(message => message.Text == "Recovered automatically") == true);
+            var expected = decision ? "Proceed together?" : "Recovered automatically";
+            PumpUntil(() => view.CurrentRoom?.Messages.Any(message => message.Text == expected) == true);
             Assert.Equal(1, didRead);
             var recovered = Assert.Single(new DiscussionStore(folder.FullName).ReadRoom(room.Id).Messages);
-            Assert.Equal("Recovered automatically", recovered.Text);
+            Assert.Equal(expected, recovered.Text);
             Assert.Null(recovered.DeliveryId);
+            Assert.Equal(audience, recovered.Decision?.Audience);
+            if (decision)
+            {
+                var option = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => button.Content is TextBlock { Text: "Proceed" });
+                option.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block =>
+                    block.Text == "Select the original chats and profiles before replying to this decision.");
+                Assert.DoesNotContain(view.CurrentRoom!.Messages, message => message.ResolvesDecision is not null);
+            }
         }
         finally
         {
