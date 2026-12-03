@@ -1566,6 +1566,7 @@ public sealed partial class DesktopEventsTests
             {
                 var details = Assert.Single(activity.GetLogicalDescendants().OfType<SelectableTextBlock>(),
                     block => block.Text == "dotnet test\nFixture command failed.");
+                PumpUntil(() => TopLevel.GetTopLevel(details) == window && details.Bounds.Width > 0);
                 Assert.True(details.Focus());
                 details.SelectionStart = 0;
                 details.SelectionEnd = "dotnet test".Length;
@@ -1604,17 +1605,20 @@ public sealed partial class DesktopEventsTests
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
             editor.Clear();
-            Pump(Task.Delay(200));
             var savedAsk = Assert.Single(savedLog.GetLogicalDescendants().OfType<Button>(),
                 button => Equals(button.Content, "Ask about selected step"));
             AskAboutToolDetails(savedLog, savedAsk);
             CheckDraft();
-            Pump(view.PendingSaves);
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
         }
         finally
         {
+            if (window.Content is DiscussionWindow view)
+            {
+                Pump(view.StopAndSaveAsync());
+                Pump(view.PendingSaves);
+            }
             window.Close();
             folder.Delete(recursive: true);
         }
