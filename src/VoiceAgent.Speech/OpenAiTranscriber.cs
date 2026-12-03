@@ -21,12 +21,26 @@ public sealed class OpenAiTranscriber(string model, string apiKey, HttpClient? c
         {
             WriteWavHeader(wav, pcm.Length);
             pcm.CopyTo(wav.AsMemory(44));
-            using var body = new MultipartFormDataContent();
-            using var audio = new ByteArrayContent(wav);
-            audio.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-            body.Add(audio, "file", "recording.wav");
+            return await SendAsync(new ByteArrayContent(wav), "recording.wav", "audio/wav", language, cancellationToken);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(wav);
+        }
+    }
+
+    public Task<string> TranscribeFileAsync(Stream audio, string filename, string mimeType, string? language, CancellationToken cancellationToken) =>
+        SendAsync(new StreamContent(audio), filename, mimeType, language, cancellationToken);
+
+    private async Task<string> SendAsync(HttpContent audio, string filename, string mimeType, string? language, CancellationToken cancellationToken)
+    {
+        using var body = new MultipartFormDataContent();
+        body.Add(audio, "file", filename);
+        audio.Headers.ContentType = new MediaTypeHeaderValue(mimeType);
+        try
+        {
             body.Add(new StringContent(model), "model");
-            if (language is "ru" or "uk" or "en")
+            if (language is { Length: 2 } && language.All(char.IsAsciiLetterLower))
                 body.Add(new StringContent(language), "language");
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = body };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
@@ -42,15 +56,14 @@ public sealed class OpenAiTranscriber(string model, string apiKey, HttpClient? c
                 });
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
             using var json = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
-            return json.RootElement.GetProperty("text").GetString()?.Trim() ?? "";
+            if (json.RootElement.ValueKind != JsonValueKind.Object ||
+                !json.RootElement.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("OpenAI returned an invalid transcript.");
+            return text.GetString()?.Trim() ?? "";
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new IOException("OpenAI Audio timed out.");
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(wav);
         }
     }
 

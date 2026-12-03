@@ -152,13 +152,22 @@ public sealed partial class DesktopEventsTests
             var chat = timeline.GetLogicalAncestors().OfType<Grid>().First(grid => grid.Background is not null);
             var chatFill = Assert.IsAssignableFrom<ISolidColorBrush>(chat.Background);
             Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("background", false)), chatFill.Color);
+            var newSession = Assert.Single(rail.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "+  New discussion"));
+            var send = WaitForButton(workbench, "Send");
+            var newTab = WaitForButton(workbench, "New discussion tab");
+            var oldButtonSize = send.FontSize;
+            var oldSidebarSize = newSession.FontSize;
 
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
             {
                 Dark = new(Colors: new() { ["background"] = "#171128", ["workspace-rail"] = "#1F2638" }),
                 Light = new(Colors: new() { ["background"] = "#FFF4E9", ["workspace-rail"] = "#F7EEE6" },
-                    Text: new() { ["dropdowns"] = new("Georgia", 18, "#312047") }),
+                    Text: new()
+                    {
+                        ["dropdowns"] = new("Georgia", 18, "#312047"),
+                        ["buttons"] = new("Consolas", 20), ["sidebar"] = new("Verdana", 17), ["tabs"] = new("Georgia", 16),
+                    }),
                 ActiveTheme = "light",
             }, agent: true);
 
@@ -168,10 +177,15 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(206, rail.Width);
             Assert.Equal(Color.Parse("#F7EEE6"), railFill.Color);
             Assert.Equal(18, combo.FontSize);
+            Assert.Equal(("Consolas", 20.0), (send.FontFamily.Name, send.FontSize));
+            Assert.Equal(("Verdana", 17.0), (newSession.FontFamily.Name, newSession.FontSize));
+            Assert.Equal(("Georgia", 16.0), (newTab.FontFamily.Name, newTab.FontSize));
             Assert.Equal(Color.Parse("#FFF4E9"), chatFill.Color);
             TrayvoraTheme.Select(false);
             Assert.Equal(Color.Parse("#171128"), chatFill.Color);
             Assert.Equal(Color.Parse("#1F2638"), railFill.Color);
+            Assert.Equal(oldButtonSize, send.FontSize);
+            Assert.Equal(oldSidebarSize, newSession.FontSize);
             Assert.Equal("dark", Appearance.Read(AppearanceProfile.PathFor(directory.FullName)).ActiveTheme);
         }
         finally

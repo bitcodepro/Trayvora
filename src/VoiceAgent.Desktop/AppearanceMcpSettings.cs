@@ -22,7 +22,7 @@ internal static class AppearanceMcpSettings
             try
             {
                 AppearanceProfile.SetAccess(directory, write.IsChecked == true);
-                feedback.Text = write.IsChecked == true ? "MCP can now change the appearance." : "MCP has read-only access.";
+                feedback.Text = write.IsChecked == true ? "MCP can now change the appearance." : "MCP appearance access is read-only.";
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -43,10 +43,10 @@ internal static class AppearanceMcpSettings
             catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.ExternalException)
             { feedback.Text = "Select and copy the configuration above."; }
         };
-        return TrayvoraTheme.Card(TrayvoraTheme.Heading("Trayvora Appearance MCP"),
+        return TrayvoraTheme.Card(TrayvoraTheme.Heading("Trayvora MCP"),
             TrayvoraTheme.Hint("Copy this block into Codex config.toml or ask Codex to add it as a local MCP server."),
             snippet, copy, write,
-            TrayvoraTheme.Hint("This local server uses standard input and output. It needs no API key and only exposes appearance settings."),
+            TrayvoraTheme.Hint("Appearance runs locally. Audio tools use your saved OpenAI API key when OpenAI is selected for recognition or playback."),
             feedback);
     }
 }

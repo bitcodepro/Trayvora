@@ -20,7 +20,7 @@ namespace VoiceAgent.Desktop;
 /// with a Copy button. Raw HTML is shown as text. Calling <see cref="Show"/> again with a longer text (a reply
 /// that is still being written) rebuilds only the blocks that changed.
 /// </summary>
-internal sealed class MarkdownView : StackPanel
+internal sealed partial class MarkdownView : StackPanel
 {
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UsePipeTables()
@@ -51,6 +51,7 @@ internal sealed class MarkdownView : StackPanel
         _baseSize = fontSize;
         _size = ThemedSize();
         Spacing = 8;
+        AttachFormattedSelection();
         AttachedToVisualTree += (_, _) => { Appearance.Changed += Restyle; Restyle(); };
         DetachedFromVisualTree += (_, _) => Appearance.Changed -= Restyle;
     }
@@ -82,6 +83,7 @@ internal sealed class MarkdownView : StackPanel
             selected.FontSize = size;
         }
         var text = _text;
+        ClearFormattedSelection();
         _text = null;
         Truncate(0);
         if (text is not null) Show(text);
@@ -141,7 +143,7 @@ internal sealed class MarkdownView : StackPanel
 
     /// <summary>True while the message is shown as one plain text box where any part can be selected.</summary>
     public bool Selecting => _selectBox is not null;
-    public bool HasSelection => _selectBox is { } box && box.SelectionStart != box.SelectionEnd;
+    public bool HasSelection => _acrossText is not null || _selectBox is { } box && box.SelectionStart != box.SelectionEnd;
 
     /// <summary>Raised when select mode starts or ends, so the toolbar can update its button.</summary>
     public event Action? SelectingChanged;
@@ -152,6 +154,7 @@ internal sealed class MarkdownView : StackPanel
     /// </summary>
     public void ToggleSelecting(bool selectAll = false, bool focus = true)
     {
+        ClearFormattedSelection();
         if (_selectBox is { } open)
         {
             Children.Remove(open);
@@ -208,6 +211,8 @@ internal sealed class MarkdownView : StackPanel
     public void Show(string text)
     {
         if (text == _text) return;
+        var appended = _range is null && _selectionPointer is null ||
+            _text is null || text.StartsWith(_text, StringComparison.Ordinal);
         _text = text;
         _plain = null;
         var document = Markdown.Parse(text, Pipeline);
@@ -235,6 +240,7 @@ internal sealed class MarkdownView : StackPanel
             index++;
         }
         Truncate(index);
+        RefreshFormattedSelection(appended);
     }
 
     private void UpdateSelection(TextBox box, string plain)
@@ -274,7 +280,13 @@ internal sealed class MarkdownView : StackPanel
     {
         while (_blocks.Count > count)
         {
-            Children.Remove(_blocks[^1].Control);
+            var block = _blocks[^1].Control;
+            if (_acrossText is not null && block.IsKeyboardFocusWithin)
+            {
+                Focusable = true;
+                Focus();
+            }
+            Children.Remove(block);
             _blocks.RemoveAt(_blocks.Count - 1);
         }
     }

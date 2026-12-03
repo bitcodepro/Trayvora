@@ -188,10 +188,12 @@ public sealed partial class DesktopEventsTests
             var signIn = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
             var signedIn = false;
             var invalidStatus = false;
+            var selectedTools = new List<WorkbenchTool>();
             view = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Preview sent a message."),
                 () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
             {
                 ExplorerSettingsDirectory = folder.FullName,
+                OpenTool = tool => { selectedTools.Add(tool); return Task.CompletedTask; },
                 CheckAgentAccount = (route, ct) =>
                 {
                     if (route.Agent == DiscussionMember.Claude || signedIn)
@@ -233,11 +235,21 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(brief, savedBrief.Brief);
             Assert.Empty(savedBrief.Messages);
             sharedBrief.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
+            var workbenchMenu = Assert.Single(view.GetLogicalDescendants().OfType<Menu>());
+            var toolsMenu = Assert.Single(workbenchMenu.Items.OfType<MenuItem>(), item => Equals(item.Header, "Tools"));
+            foreach (var label in new[] { "Quick questions", "Deep questions", "Audio to text", "Text to audio" })
+                Assert.Single(toolsMenu.Items.OfType<MenuItem>(), item => Equals(item.Header, label))
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Assert.Equal([WorkbenchTool.QuickQuestions, WorkbenchTool.DeepQuestions, WorkbenchTool.AudioToText, WorkbenchTool.TextToAudio], selectedTools);
             var sidebar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-sidebar"));
             Assert.DoesNotContain(sidebar.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text is "Trayvora" or "T");
             var heading = Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box => AutomationProperties.GetName(box) == "Discussion title");
             Assert.Equal(room.Title, heading.Text);
+            var titleCaption = Assert.Single(Assert.IsAssignableFrom<Grid>(heading.Parent).Children.OfType<TextBlock>());
+            Assert.Equal(room.Title, ToolTip.GetTip(heading));
+            Assert.Equal(Avalonia.Media.TextTrimming.CharacterEllipsis, titleCaption.TextTrimming);
+            Assert.Equal(Avalonia.Layout.VerticalAlignment.Center, titleCaption.VerticalAlignment);
+            Assert.Equal(room.Title, titleCaption.Text);
             var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
                 button => Equals(button.Content, "Context") && button.IsEffectivelyVisible);
             var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
@@ -453,7 +465,7 @@ public sealed partial class DesktopEventsTests
         {
             view?.DisposeWorkbench();
             window.Close();
-            folder.Delete(recursive: true);
+            DeleteClosedWorkspace(folder);
         }
     }
 
@@ -1432,11 +1444,17 @@ public sealed partial class DesktopEventsTests
 
             // Text written so far appears before the agent finishes.
             streams[DiscussionMember.Claude].RecordStep("Read · Sample.cs");
+            streams[DiscussionMember.Claude].Observe(new("thinking:fixture", "Reading first, then checking the tests.", IsReasoningSummary: true));
             streams[DiscussionMember.Claude].Append("Partial **answer**");
             streams[DiscussionMember.Codex].Append("Codex says");
             Pump(Task.Delay(250));
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Inlines?.Any(inline => inline is Avalonia.Controls.Documents.Span) == true);
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Codex says");
+            var reasoning = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
+                panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
+            Assert.True(reasoning.IsExpanded);
+            Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                text => text.Text == "Reading first, then checking the tests.");
             var liveLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => log.IsVisible && Equals(log.Header, "Work log"));
             Assert.False(liveLog.IsExpanded);
             liveLog.IsExpanded = true;
@@ -1457,6 +1475,9 @@ public sealed partial class DesktopEventsTests
             Assert.Equal((DiscussionMember.Claude, "Partial **answer**", true), (messages[2].Sender, messages[2].Text, messages[2].Interrupted));
             Assert.DoesNotContain(messages, message => message.Failed);
             Assert.Equal("Read · Sample.cs", messages[2].WorkLog);
+            Assert.Null(messages[2].Trace);
+            Assert.Contains(view.GetLogicalDescendants().OfType<Expander>(),
+                panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
             var savedLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => Equals(log.Header, "Work log"));
             Assert.False(savedLog.IsExpanded);
             savedLog.IsExpanded = true;
@@ -2290,6 +2311,65 @@ public sealed partial class DesktopEventsTests
         Assert.False(live.Selecting);
         Assert.Empty(live.GetLogicalDescendants().OfType<TextBox>());
         Assert.All(live.Children, child => Assert.True(child.IsVisible));
+
+        var feed = new ChatFeed { Height = 360 };
+        var composer = new TextBox();
+        var window = new Window { Content = new StackPanel { Children = { feed, composer } }, Width = 420, Height = 480 };
+        try
+        {
+            window.Show();
+            feed.Begin("", "Codex");
+            feed.Update("First **paragraph**.\n\nSecond paragraph.");
+            var formatted = Assert.Single(feed.GetLogicalDescendants().OfType<MarkdownView>());
+            PumpUntil(() => formatted.Children.Count == 2);
+            var paragraphs = formatted.GetLogicalDescendants().OfType<SelectableTextBlock>().ToArray();
+            PumpUntil(() => paragraphs.All(part => part.Bounds.Height > 0));
+            using var pointer = new Pointer(9, PointerType.Mouse, isPrimary: true);
+            var first = paragraphs[0];
+            var last = paragraphs[1];
+            var start = first.TranslatePoint(new Point(first.TextLayout.HitTestTextPosition(6).X, first.Bounds.Height / 2), window)!.Value;
+            var end = last.TranslatePoint(new Point(last.TextLayout.HitTestTextPosition(16).X, last.Bounds.Height / 2), window)!.Value;
+            first.RaiseEvent(new PointerPressedEventArgs(first, pointer, window, start, 0,
+                new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
+            first.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, first, pointer, window, end, 1,
+                new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+            formatted.RaiseEvent(new PointerReleasedEventArgs(formatted, pointer, window, end, 2,
+                new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
+            Assert.True(formatted.HasSelection);
+            const string selected = "paragraph.\nSecond paragraph";
+            Assert.Equal(selected, formatted.SelectedExcerpt);
+            Assert.Contains(first.Inlines!, inline => inline is Avalonia.Controls.Documents.Span);
+
+            string? copied = null;
+            formatted.AddHandler(SelectableTextBlock.CopyingToClipboardEvent, (_, e) =>
+            {
+                copied = formatted.SelectedExcerpt;
+                e.Handled = true;
+            });
+            first.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.C, KeyModifiers = KeyModifiers.Control });
+            Assert.Equal(selected, copied);
+
+            const string streamed = "First **paragraph**.\n\nSecond paragraph. This line grew.\n\nA streamed addition.";
+            formatted.Show(streamed);
+            var rebuilt = Assert.Single(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "Second paragraph. This line grew.");
+            Assert.NotSame(last, rebuilt);
+            Assert.Equal("Second paragraph", rebuilt.SelectedText);
+            Assert.Contains(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "A streamed addition.");
+            Assert.Equal(selected, formatted.SelectedExcerpt);
+
+            Assert.True(composer.Focus());
+            formatted.Show(streamed + "\n\nA second streamed addition.");
+            Assert.Contains(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "A second streamed addition.");
+            Assert.True(composer.IsFocused);
+            Assert.Equal(selected, formatted.SelectedExcerpt);
+
+            feed.Update("The **final answer**.\n\nOnly the current text is visible.");
+            feed.Finish(null);
+            Assert.False(formatted.HasSelection);
+            Assert.Null(formatted.SelectedExcerpt);
+            Assert.Equal("The final answer.\n\nOnly the current text is visible.", formatted.CopyText.Trim());
+        }
+        finally { window.Close(); }
     }
 
     private static void VerifyLongSession()

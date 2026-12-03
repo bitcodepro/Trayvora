@@ -229,7 +229,7 @@ internal sealed class ChatFeed : UserControl
         {
             if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
             {
-                await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, view?.CopyText ?? MarkdownView.ReadableText(entry.Answer));
+                await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, view?.SelectedExcerpt ?? view?.CopyText ?? MarkdownView.ReadableText(entry.Answer));
                 ToolTip.SetTip(button, "Copied");
             }
         }));

@@ -36,6 +36,10 @@ internal static class AppearanceProfile
         ("interface", "Interface", 13.5), ("chat", "Chat text", 14), ("input", "Text fields", 14),
         ("menus", "Menus", 13.5), ("dropdowns", "Dropdown lists", 13.5),
         ("headings", "Headings", 15), ("code", "Code and file previews", 13),
+        ("sidebar", "Sidebars and session list", 13), ("workspace", "Workspace and Activity panes", 12),
+        ("buttons", "Form buttons", 13), ("toggles", "Checkboxes and switches", 13),
+        ("tabs", "Tabs and mode selectors", 13), ("chat-details", "Chat headers and work logs", 12),
+        ("labels", "Form labels", 12), ("tooltips", "Tooltips", 12),
     ];
 
     internal static readonly IReadOnlyDictionary<string, (string Dark, string Light)> Palette = new Dictionary<string, (string Dark, string Light)>(StringComparer.Ordinal)

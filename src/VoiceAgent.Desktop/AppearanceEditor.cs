@@ -34,7 +34,7 @@ internal static partial class Appearance
         var ink = new TextBox { PlaceholderText = "#RRGGBB", MaxLength = 7, Width = 112 };
         var clearText = TrayvoraTheme.Chip("Default typography");
         var sample = new TextBlock { Text = "The quick brown fox · Швидка руда лисиця", TextWrapping = TextWrapping.Wrap };
-        var plain = new CheckBox { Content = "Plain text replies (continuous mouse selection)" };
+        var plain = new CheckBox { Content = "Show replies as plain text by default" };
         var busy = false;
         bool Light() => variant.SelectedIndex == 1;
 

@@ -4,9 +4,12 @@ using System.Text.Json;
 
 namespace VoiceAgent.Codex;
 
-/// <summary>A public turn event suitable for an activity view. Never contains tool arguments or raw reasoning.</summary>
+/// <summary>A display event. Optional diagnostics stay in memory and are excluded from serialization.</summary>
 public sealed record CodexActivity(string Id, string Label, string? Status = null,
-    [property: System.Text.Json.Serialization.JsonIgnore] string? FileReference = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] string? FileReference = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? Command = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? Failure = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] bool IsReasoningSummary = false);
 
 internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<string>? answer, IProgress<CodexActivity>? activity)
 {
@@ -20,6 +23,7 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
     private const int MaxText = 4_000_000;
     private readonly Dictionary<string, Message> _messages = [];
     private readonly Dictionary<string, StringBuilder> _updates = [];
+    private readonly Dictionary<string, StringBuilder> _commandOutput = [];
     private int _length;
     private long _publishedAt;
     private bool _answerDirty;
@@ -47,6 +51,10 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 if (data.TryGetProperty("item", out var item))
                     UpdateItem(item, method == "item/completed");
                 break;
+            case "item/commandExecution/outputDelta":
+                if (String(data, "itemId") is { } commandId && String(data, "delta") is { } output)
+                    BufferCommandOutput(commandId, output);
+                break;
             case "item/plan/delta":
             case "item/reasoning/summaryTextDelta":
                 var kind = method == "item/plan/delta" ? "Plan" : "Summary";
@@ -58,7 +66,8 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 }
                 var text = String(data, "delta") ?? "";
                 update.Append(text.AsSpan(0, Math.Min(text.Length, Math.Max(0, 1800 - update.Length))));
-                activity?.Report(new(key, $"{kind} · {update}"));
+                var isSummary = kind == "Summary";
+                activity?.Report(new(key, isSummary ? update.ToString() : $"Plan · {update}", IsReasoningSummary: isSummary));
                 break;
             case "turn/plan/updated":
                 if (String(data, "explanation") is { Length: > 0 } explanation)
@@ -98,6 +107,9 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
             "webSearch" => "Web search",
             "mcpToolCall" => $"MCP · {Identifier(String(item, "server")) ?? "server"} · {Identifier(String(item, "tool")) ?? "tool"}",
             "dynamicToolCall" => $"Tool · {Identifier(String(item, "tool")) ?? "call"}",
+            "collabAgentToolCall" => "Agent tool",
+            "imageView" => "Image view",
+            "imageGeneration" => "Image generation",
             _ => null
         };
         if (label is not null)
@@ -109,8 +121,16 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 _ => completed ? "completed" : "running",
             };
             string? fileReference = null;
-            if (type == "commandExecution" && item.TryGetProperty("exitCode", out var exit) &&
-                exit.ValueKind == JsonValueKind.Number && exit.TryGetInt32(out var code)) label += $" · exit {code}";
+            string? command = null;
+            if (type == "commandExecution")
+            {
+                command = TurnToolActivities.Command(item);
+                if (item.TryGetProperty("exitCode", out var exit) && exit.ValueKind == JsonValueKind.Number && exit.TryGetInt32(out var code))
+                {
+                    label += $" · exit {code}";
+                    if (code != 0 && status == "completed") status = "failed";
+                }
+            }
             if (type == "fileChange" && item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array)
             {
                 var paths = changes.EnumerateArray().Take(6).Select(change => String(change, "path"))
@@ -121,14 +141,38 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                 var files = string.Join(", ", names);
                 if (files.Length > 0) label += " · " + files;
             }
-            activity?.Report(new("tool:" + id, label, status, fileReference));
+            var failure = status is "failed" or "declined" ? Failure(item, type) : null;
+            if (completed && _commandOutput.Remove(id, out var buffered) && status == "failed" && string.IsNullOrWhiteSpace(failure))
+                failure = buffered.ToString();
+            activity?.Report(new("tool:" + id, label, status, fileReference, command, failure));
         }
         else if (completed && type == "plan" && String(item, "text") is { } plan)
             activity?.Report(new("Plan:" + id + ":", "Plan · " + plan));
         else if (completed && type == "reasoning" && item.TryGetProperty("summary", out var summary) && summary.ValueKind == JsonValueKind.Array)
             foreach (var (part, index) in summary.EnumerateArray().Take(20).Select((part, index) => (part, index)))
                 if (part.ValueKind == JsonValueKind.String)
-                    activity?.Report(new($"Summary:{id}:{index}", $"Summary · {part.GetString()}"));
+                    activity?.Report(new($"Summary:{id}:{index}", part.GetString()!, IsReasoningSummary: true));
+    }
+
+    private void BufferCommandOutput(string id, string delta)
+    {
+        if (activity is null || delta.Length == 0) return;
+        if (!_commandOutput.TryGetValue(id, out var text))
+        {
+            if (_commandOutput.Count >= 24) _commandOutput.Remove(_commandOutput.Keys.First());
+            _commandOutput[id] = text = new();
+        }
+        const int limit = 3200;
+        var tail = delta.AsSpan(Math.Max(0, delta.Length - limit));
+        text.Remove(0, Math.Max(0, text.Length + tail.Length - limit));
+        text.Append(tail);
+    }
+
+    private static string? Failure(JsonElement item, string? type)
+    {
+        var failure = item.TryGetProperty("error", out var error)
+            ? String(error, "message") ?? (error.ValueKind == JsonValueKind.String ? error.GetString() : null) : null;
+        return failure ?? (type == "commandExecution" ? String(item, "aggregatedOutput") : null);
     }
 
     private void UpdateMessage(string id, Message part)

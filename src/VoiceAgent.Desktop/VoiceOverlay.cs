@@ -574,7 +574,7 @@ internal sealed class VoiceOverlay : Window
         sidebarGrid.Children.AddRange([sidebarTop, secondaryList, sidebarBottom]);
         var sidebar = new Border
         {
-            Width = 236,
+            Classes = { "appearance-sidebar" }, Width = 236,
             Background = TrayvoraTheme.Sidebar,
             BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 1, 0),
@@ -825,6 +825,7 @@ internal sealed class VoiceOverlay : Window
             _discussion.RunningChanged += RefreshControls;
             _discussion.ExplorerSettingsDirectory = _settingsDirectory;
             _discussion.ShowAudioTools = ShowDiscussionAudioTools;
+            _discussion.OpenTool = OpenDiscussionToolAsync;
             _discussion.WorkbenchSettingsRequested += () => SettingsRequested?.Invoke(null);
             _discussion.WorkbenchSetupRequested += ShowReadiness;
             _discussion.Initialize();
@@ -1225,25 +1226,68 @@ internal sealed class VoiceOverlay : Window
 
     private ErrorLogView? _errorLogView;
 
-    private void OpenErrorLog()
+    private Task OpenDiscussionToolAsync(WorkbenchTool tool)
+    {
+        switch (tool)
+        {
+            case WorkbenchTool.QuickQuestions:
+            case WorkbenchTool.DeepQuestions:
+            case WorkbenchTool.CodexVoice:
+            case WorkbenchTool.ClaudeVoice:
+                CloseDiscussion();
+                if (_mode.IsEnabled)
+                    _mode.SelectedIndex = tool switch
+                    {
+                        WorkbenchTool.QuickQuestions => 1,
+                        WorkbenchTool.DeepQuestions => 2,
+                        WorkbenchTool.ClaudeVoice => 3,
+                        _ => 0,
+                    };
+                else _status.Text = "Finish or cancel the current voice request before switching modes.";
+                break;
+            case WorkbenchTool.AudioToText when OperatingSystem.IsWindows():
+                OpenAudioToText(fromDiscussion: true);
+                break;
+            case WorkbenchTool.TextToAudio when OperatingSystem.IsWindows():
+                OpenTextToAudio(fromDiscussion: true);
+                break;
+            case WorkbenchTool.History:
+                return ShowHistoryAsync();
+            case WorkbenchTool.ActivityLog:
+                OpenActivity(fromDiscussion: true);
+                break;
+            case WorkbenchTool.ErrorLog:
+                OpenErrorLog(fromDiscussion: true);
+                break;
+            case WorkbenchTool.Accounts:
+                _returnToDiscussionFromAccounts = true;
+                ShowAccounts();
+                break;
+        }
+        return Task.CompletedTask;
+    }
+
+    private void OpenErrorLog(bool fromDiscussion = false)
     {
         if (_errorLogView is null)
         {
             _errorLogView = new ErrorLogView();
-            _errorLogView.BackRequested += CloseDiscussion;
+            _errorLogView.BackRequested += BackFromTools;
         }
         _errorLogView.Refresh();
+        _returnToDiscussionFromTool = fromDiscussion;
         ShowPage(_errorLogView, "Trayvora · Error log");
     }
 
-    private void OpenActivity()
+    private void OpenActivity(bool fromDiscussion = false)
     {
         if (_activityView is null)
         {
             _activityView = new ActivityView(Activity);
-            _activityView.BackRequested += CloseDiscussion;
+            _activityView.BackRequested += BackFromTools;
         }
         _activityView.Refresh();
+        _returnToDiscussionFromTool = fromDiscussion;
         ShowPage(_activityView, "Trayvora · Activity");
     }
 
@@ -1271,9 +1315,9 @@ internal sealed class VoiceOverlay : Window
                     () => _speech?.Current.Local ?? 0,
                     index => _speech?.ModelAt(index).Exists ?? (index == 0 && _model.Exists),
                     (index, progress, ct) => _speech is not null ? _speech.ModelAt(index).DownloadAsync(progress, ct) : _model.DownloadAsync(progress, ct)));
-            _audioToText.BackRequested += BackFromAudioTools;
+            _audioToText.BackRequested += BackFromTools;
         }
-        _returnToDiscussionFromAudio = fromDiscussion;
+        _returnToDiscussionFromTool = fromDiscussion;
         ShowPage(_audioToText, "Trayvora · Audio to text");
         _audioToText.Refresh();
     }
@@ -1285,18 +1329,18 @@ internal sealed class VoiceOverlay : Window
         if (_textToAudio is null)
         {
             _textToAudio = new TextToAudioView(_settingsDirectory, () => _speech?.Current.ProtectedKey);
-            _textToAudio.BackRequested += BackFromAudioTools;
+            _textToAudio.BackRequested += BackFromTools;
         }
-        _returnToDiscussionFromAudio = fromDiscussion;
+        _returnToDiscussionFromTool = fromDiscussion;
         ShowPage(_textToAudio, "Trayvora · Text to audio");
     }
 
-    private bool _returnToDiscussionFromAudio;
+    private bool _returnToDiscussionFromTool;
 
-    private void BackFromAudioTools()
+    private void BackFromTools()
     {
-        var fromDiscussion = _returnToDiscussionFromAudio;
-        _returnToDiscussionFromAudio = false;
+        var fromDiscussion = _returnToDiscussionFromTool;
+        _returnToDiscussionFromTool = false;
         if (fromDiscussion && _discussion is not null) ShowPage(_discussion, "Trayvora · Sessions");
         else CloseDiscussion();
     }

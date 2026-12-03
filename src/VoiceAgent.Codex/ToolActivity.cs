@@ -87,7 +87,7 @@ internal sealed class TurnToolActivities
         return $"{what} · {(line.Length <= 90 ? line : line[..90] + "…")}";
     }
 
-    private static string? Command(JsonElement item)
+    internal static string? Command(JsonElement item)
     {
         if (!item.TryGetProperty("command", out var command)) return null;
         if (command.ValueKind == JsonValueKind.String) return Unwrap(command.GetString());
