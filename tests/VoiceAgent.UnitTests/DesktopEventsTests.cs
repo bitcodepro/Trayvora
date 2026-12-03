@@ -250,14 +250,10 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(Avalonia.Media.TextTrimming.CharacterEllipsis, titleCaption.TextTrimming);
             Assert.Equal(Avalonia.Layout.VerticalAlignment.Center, titleCaption.VerticalAlignment);
             Assert.Equal(room.Title, titleCaption.Text);
-            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
-                button => Equals(button.Content, "Context") && button.IsEffectivelyVisible);
-            var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
             var workspaceExplorer = Assert.Single(view.GetLogicalDescendants().OfType<WorkspaceExplorer>());
-            activity.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.False(workspaceExplorer.IsEffectivelyVisible);
-            context.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.True(workspaceExplorer.IsEffectivelyVisible);
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.IsEffectivelyVisible && text.Text == "Files");
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Control });
             Assert.True(Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box =>
                 AutomationProperties.GetName(box) == "Search sessions and messages").IsFocused);
@@ -1527,8 +1523,11 @@ public sealed partial class DesktopEventsTests
 
             // Text written so far appears before the agent finishes.
             streams[DiscussionMember.Claude].RecordStep("Read · Sample.cs");
-            streams[DiscussionMember.Claude].Observe(new("thinking:fixture", "Reading first, then checking the tests.", IsReasoningSummary: true));
+            var publicSummary = "Reading first, then checking the tests." + new string('x', 1800) + " End of visible summary.";
+            streams[DiscussionMember.Claude].Observe(new("thinking:fixture", publicSummary, IsReasoningSummary: true));
+            streams[DiscussionMember.Claude].Observe(new("tool:test", "Bash", "failed", Command: "dotnet test", Failure: "Fixture command failed."));
             streams[DiscussionMember.Claude].Append("Partial **answer**");
+            streams[DiscussionMember.Codex].Observe(new("tool:read", "Read · Other.cs", "completed"));
             streams[DiscussionMember.Codex].Append("Codex says");
             Pump(Task.Delay(250));
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Inlines?.Any(inline => inline is Avalonia.Controls.Documents.Span) == true);
@@ -1536,17 +1535,22 @@ public sealed partial class DesktopEventsTests
             var reasoning = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
                 panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
             Assert.True(reasoning.IsExpanded);
-            Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(),
-                text => text.Text == "Reading first, then checking the tests.");
-            var liveLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => log.IsVisible && Equals(log.Header, "Work log"));
-            Assert.False(liveLog.IsExpanded);
-            liveLog.IsExpanded = true;
-            Assert.Contains(liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Read · Sample.cs");
-            liveLog.IsExpanded = false;
+            Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == publicSummary);
+            var liveLog = reasoning.GetLogicalAncestors().OfType<Expander>().Single(panel => Equals(panel.Header, "Activity"));
+            Assert.True(liveLog.IsExpanded);
+            var liveText = liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>()
+                .Where(block => block.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(block.Text))
+                .Select(block => block.Text!).ToArray();
+            Assert.Equal(["Read · Sample.cs", publicSummary, "Bash · failed", "dotnet test\nFixture command failed."], liveText);
+            var codexLog = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
+                panel => Equals(panel.Header, "Activity") && !ReferenceEquals(panel, liveLog));
+            Assert.True(codexLog.IsExpanded);
+            Assert.Contains(codexLog.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                text => text.IsEffectivelyVisible && text.Text == "Read · Other.cs · completed");
             var liveRow = liveLog.GetLogicalAncestors().OfType<Grid>().First(grid => grid.GetLogicalParent() is StackPanel { Name: "DiscussionTimeline" });
             var askStep = liveRow.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Ask about this step"));
             askStep.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.Contains("Regarding this Claude step:\nRead · Sample.cs", editor.Text);
+            Assert.Contains("Regarding this Claude step:\nBash", editor.Text);
 
             // Codex finishes, Claude is paused: Codex's answer and Claude's partial text are both kept.
             replies[DiscussionMember.Codex].SetResult("Codex final answer");
@@ -1557,14 +1561,17 @@ public sealed partial class DesktopEventsTests
             Assert.Equal("Codex final answer", messages[1].Text);
             Assert.Equal((DiscussionMember.Claude, "Partial **answer**", true), (messages[2].Sender, messages[2].Text, messages[2].Interrupted));
             Assert.DoesNotContain(messages, message => message.Failed);
-            Assert.Equal("Read · Sample.cs", messages[2].WorkLog);
+            Assert.StartsWith("Read · Sample.cs", messages[2].WorkLog);
+            Assert.Contains("Bash · failed", messages[2].WorkLog);
+            Assert.DoesNotContain("Fixture command failed", messages[2].WorkLog);
             Assert.Null(messages[2].Trace);
-            Assert.Contains(view.GetLogicalDescendants().OfType<Expander>(),
-                panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
-            var savedLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => Equals(log.Header, "Work log"));
+            var savedLog = view.GetLogicalDescendants().OfType<Expander>()
+                .Single(log => Equals(log.Header, "Activity") && log.GetLogicalDescendants().OfType<SelectableTextBlock>()
+                    .Any(block => block.Text == "Read · Sample.cs"));
             Assert.False(savedLog.IsExpanded);
             savedLog.IsExpanded = true;
-            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Read · Sample.cs");
+            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
+            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
         }

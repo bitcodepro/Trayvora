@@ -150,7 +150,9 @@ public sealed class ReplyStreamingTests
         parser.Accept("""{"type":"assistant","message":{"id":"msg_1","content":[{"type":"thinking","thinking":"Checking the fixture."},{"type":"redacted_thinking","data":"must-stay-hidden"}]}}""");
         Assert.Equal("Thinking", stream.Snapshot().Activity);
         Assert.Null(stream.WorkLog);
-        Assert.Equal("Checking the fixture.", stream.Trace?.ReasoningSummary);
+        var summary = Assert.Single(Assert.IsType<AgentTrace>(stream.Trace).Entries);
+        Assert.True(summary.IsReasoning);
+        Assert.Equal("Checking the fixture.", summary.Label);
 
         parser.Accept("""{"type":"assistant","parent_tool_use_id":"outer","message":{"content":[{"type":"text","text":"subagent answer"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"some-command sk-test1234567890","description":"another-secret"}}]}}""");
         parser.Accept("""{"type":"tool_progress","tool_use_id":"toolu_1","tool_name":"Bash","elapsed_time_seconds":12}""");
@@ -169,15 +171,32 @@ public sealed class ReplyStreamingTests
         Assert.DoesNotContain("secret", stream.WorkLog);
         Assert.DoesNotContain("thinking", stream.WorkLog);
         Assert.Equal("", stream.Text);
-        Assert.Contains("some-command [redacted]", stream.Trace?.ToolDetails);
-        Assert.Contains("Exit code 2: fixture command failed", stream.Trace?.ToolDetails);
+        var activity = Assert.IsType<AgentTrace>(stream.Trace).Entries;
+        Assert.Equal(["Checking the fixture.", "Bash", "Read · Example.cs"], activity.Select(entry => entry.Label));
+        Assert.Equal("some-command [redacted]", activity[1].Command);
+        Assert.Equal("Exit code 2: fixture command failed", activity[1].Failure);
         Assert.DoesNotContain("fixture command failed", stream.WorkLog);
-        Assert.DoesNotContain("must-stay-hidden", stream.Trace?.ReasoningSummary);
-        Assert.DoesNotContain("sk-test", stream.Trace?.ToolDetails);
         var saved = System.Text.Json.JsonSerializer.Serialize(new DiscussionMessage(DiscussionMember.Claude, DiscussionMember.Boss,
             "Done.", DateTimeOffset.Now, WorkLog: stream.WorkLog) { Trace = stream.Trace });
         Assert.DoesNotContain("fixture command failed", saved);
         Assert.DoesNotContain("Checking the fixture", saved);
+    }
+
+    [Fact]
+    public void ClaudeInterimCommentaryRemainsBeforeItsToolInTheChatActivity()
+    {
+        var stream = new ReplyStream();
+        var parser = new ClaudeStreamParser(stream);
+        parser.Accept("""{"type":"stream_event","event":{"type":"message_start","message":{"id":"first"}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I will inspect the fixture."}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"rd","name":"Read"}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"message_start","message":{"id":"second"}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The fixture is valid."}}}""");
+
+        var trace = Assert.IsType<AgentTrace>(stream.Trace);
+        Assert.Equal(["I will inspect the fixture.", "Read"], trace.Entries.Select(entry => entry.Label));
+        Assert.DoesNotContain("I will inspect", stream.WorkLog);
+        Assert.Equal("The fixture is valid.", stream.Text);
     }
 
     [Fact]

@@ -9,7 +9,10 @@ public sealed record CodexActivity(string Id, string Label, string? Status = nul
     [property: System.Text.Json.Serialization.JsonIgnore] string? FileReference = null,
     [property: System.Text.Json.Serialization.JsonIgnore] string? Command = null,
     [property: System.Text.Json.Serialization.JsonIgnore] string? Failure = null,
-    [property: System.Text.Json.Serialization.JsonIgnore] bool IsReasoningSummary = false);
+    [property: System.Text.Json.Serialization.JsonIgnore] bool IsReasoningSummary = false)
+{
+    public const int MaxSummaryCharacters = 16_000;
+}
 
 internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<string>? answer, IProgress<CodexActivity>? activity)
 {
@@ -65,8 +68,9 @@ internal sealed class CodexTurnEvents(IProgress<string>? deltas, IProgress<strin
                     _updates[key] = update = new();
                 }
                 var text = String(data, "delta") ?? "";
-                update.Append(text.AsSpan(0, Math.Min(text.Length, Math.Max(0, 1800 - update.Length))));
                 var isSummary = kind == "Summary";
+                var limit = isSummary ? CodexActivity.MaxSummaryCharacters + 1 : 1800;
+                update.Append(text.AsSpan(0, Math.Min(text.Length, Math.Max(0, limit - update.Length))));
                 activity?.Report(new(key, isSummary ? update.ToString() : $"Plan · {update}", IsReasoningSummary: isSummary));
                 break;
             case "turn/plan/updated":

@@ -67,8 +67,6 @@ internal sealed partial class DiscussionWindow
     private string? _previewPath;
     private Button? _previousChange;
     private Button? _nextChange;
-    private StackPanel? _workbenchActivity;
-    private string? _activityFingerprint;
 
     internal string? ExplorerSettingsDirectory { get; set; }
     internal Action<Control>? ShowAudioTools { set => _showAudioTools = value; }
@@ -77,6 +75,10 @@ internal sealed partial class DiscussionWindow
 
     private void AddWorkbenchThemeStyles()
     {
+        Styles.Add(new Style(s => s.OfType<Expander>().Class("agent-activity").Template().OfType<ToggleButton>().Name("ExpanderHeader"))
+        {
+            Setters = { new Setter(ToggleButton.MinHeightProperty, 28d), new Setter(ToggleButton.FontSizeProperty, 12d) },
+        });
         Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-sidebar"))
         {
             Setters = { new Setter(WidthProperty, 206.0), new Setter(Border.PaddingProperty, new Thickness(12, 13, 12, 12)) },
@@ -240,33 +242,19 @@ internal sealed partial class DiscussionWindow
         };
         var left = new Grid { Children = { sidebar, collapsedSidebar } };
         collapsedSidebar.IsVisible = false;
-        var (explorerTab, contextMark, contextTab) = InspectorTab("Context");
-        var (activityTab, activityMark, logTab) = InspectorTab("Activity");
-        var activity = new StackPanel { Spacing = 8, Margin = new Thickness(10) };
-        _workbenchActivity = activity;
-        var activityScroll = new ScrollViewer { Content = activity, IsVisible = false };
-        var inspectorContent = new Grid { Children = { _explorer, activityScroll } };
-        var explorerHeader = new DockPanel { Margin = new Thickness(10, 10, 8, 0), Children = { _foldExplorer, TrayvoraTheme.Row(contextTab, logTab) } };
+        var filesTitle = new TextBlock
+        {
+            Text = "Files", Foreground = TrayvoraTheme.Text, FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0),
+        };
+        var explorerHeader = new DockPanel { Margin = new Thickness(10, 8, 8, 6), Children = { _foldExplorer, filesTitle } };
         DockPanel.SetDock(_foldExplorer, Dock.Right);
         var inspectorBar = new Border
         {
             BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 0, 1), Child = explorerHeader,
         };
-        var explorerBody = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Children = { inspectorBar, inspectorContent } };
-        Grid.SetRow(inspectorContent, 1);
-        void ShowActivity(bool show)
-        {
-            _explorer.IsVisible = !show;
-            activityScroll.IsVisible = show;
-            contextMark.Opacity = show ? 0 : 1;
-            activityMark.Opacity = show ? 1 : 0;
-            explorerTab.Foreground = show ? TrayvoraTheme.Muted : TrayvoraTheme.Accent;
-            activityTab.Foreground = show ? TrayvoraTheme.Accent : TrayvoraTheme.Muted;
-            if (show) UpdateWorkbenchActivity();
-        }
-        explorerTab.Click += (_, _) => ShowActivity(false);
-        activityTab.Click += (_, _) => ShowActivity(true);
-        ShowActivity(false);
+        var explorerBody = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Children = { inspectorBar, _explorer } };
+        Grid.SetRow(_explorer, 1);
         var right = new Border
         {
             Classes = { "appearance-workspace" }, Background = TrayvoraTheme.RailFill, BorderBrush = TrayvoraTheme.Border,
@@ -327,7 +315,7 @@ internal sealed partial class DiscussionWindow
         }
         double ContextWidth() => Math.Clamp(Bounds.Width * .20, 225, 300);
         _toggleContextPanel = () => ToggleExplorer(!_explorerVisible);
-        _showContextPanel = () => { ToggleExplorer(true); ShowActivity(false); };
+        _showContextPanel = () => ToggleExplorer(true);
         _toggleSessionsPanel = () => ToggleDiscussions(!sidebar.IsVisible);
         _showDiscussionsRail = () => ToggleDiscussions(true);
         _foldDiscussions.Click += (_, _) => ToggleDiscussions(false);
@@ -360,18 +348,6 @@ internal sealed partial class DiscussionWindow
             args.Handled = true;
         }, RoutingStrategies.Tunnel);
         return shell;
-    }
-
-    private static (Button Button, Border Indicator, Control Container) InspectorTab(string label)
-    {
-        var button = new Button
-        {
-            Content = label, Padding = new Thickness(14, 5), MinHeight = 30, FontSize = 13,
-            CornerRadius = new CornerRadius(5, 5, 0, 0),
-        };
-        TrayvoraTheme.Ghost(button);
-        var indicator = new Border { Height = 2, Background = TrayvoraTheme.Accent };
-        return (button, indicator, new StackPanel { Children = { button, indicator } });
     }
 
     private void SetWorkbenchTheme(bool light)
@@ -446,7 +422,6 @@ internal sealed partial class DiscussionWindow
         _workspaceFooter.Text = folder is null ? null : _workspaceCaption.Text + "  ·  Local workspace";
         ToolTip.SetTip(_workspaceCaption, folder);
         ToolTip.SetTip(_workspaceFooter, folder);
-        UpdateWorkbenchActivity();
     }
 
     private void UpdateTimelineDate()
@@ -454,26 +429,6 @@ internal sealed partial class DiscussionWindow
         var latest = _room?.Messages.LastOrDefault();
         _dateRow.IsVisible = latest is not null;
         _timelineDate.Text = latest?.Time.ToLocalTime().ToString("dddd, MMMM d", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
-    }
-
-    private void UpdateWorkbenchActivity()
-    {
-        if (_workbenchActivity is not { IsEffectivelyVisible: true } activity) return;
-        var live = _live.Select(entry => (Label: DisplayName(entry.Key) + " · Running", Log: entry.Value.Stream.WorkLog ?? "Working…"));
-        var saved = _room?.Messages.Where(message => message.WorkLog is { Length: > 0 })
-            .TakeLast(12).Reverse().Select(message => (Label: DisplayName(message.Sender) + " · " + When(message.Time), Log: message.WorkLog!)) ?? [];
-        var entries = live.Concat(saved).ToArray();
-        var fingerprint = string.Join("\n", entries.Select(entry => entry.Label + "\n" + entry.Log));
-        if (fingerprint == _activityFingerprint) return;
-        _activityFingerprint = fingerprint;
-        activity.Children.Clear();
-        if (entries.Length == 0) activity.Children.Add(TrayvoraTheme.Hint("Tool activity for this discussion will appear here."));
-        foreach (var entry in entries)
-            activity.Children.Add(new Expander
-            {
-                Header = entry.Label, Content = new SelectableTextBlock { Text = entry.Log, TextWrapping = TextWrapping.Wrap },
-                IsExpanded = entry.Label.EndsWith("Running", StringComparison.Ordinal),
-            });
     }
 
     internal void DisposeWorkbench()

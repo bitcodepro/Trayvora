@@ -2,7 +2,7 @@ using System.Text;
 
 namespace VoiceAgent.Desktop;
 
-internal sealed record AgentTrace(string? ReasoningSummary, string? ToolDetails);
+internal sealed record AgentTrace(IReadOnlyList<ReplyStream.WorkStep> Entries);
 
 /// <summary>
 /// A reply that is still being written. The agent adapters append to it from any thread; the session view reads
@@ -54,11 +54,16 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     public void ConfirmReceipt() => _received.TrySetResult();
     private readonly List<string> _notes = [];
     private string? _activity;
-    private readonly List<string> _steps = [];
-    internal sealed record WorkStep(string Label, string? State, DateTimeOffset Started, string? FileReference = null,
-        string? Command = null, string? Failure = null);
+    private readonly List<WorkStep> _steps = [];
+    internal sealed record WorkStep(int Order, string Label, string? State, DateTimeOffset Started, string? FileReference = null,
+        string? Command = null, string? Failure = null, bool IsReasoning = false);
     private readonly Dictionary<string, WorkStep> _entries = [];
-    private readonly Dictionary<string, string> _summaries = [];
+    private readonly Dictionary<string, WorkStep> _summaries = [];
+    private readonly List<WorkStep> _commentary = [];
+    private int _nextStep;
+    private int _textOrder;
+    private bool _traceDirty = true;
+    private AgentTrace? _trace;
     private WorkStep? _latest;
 
     public const int StepsShown = 8;
@@ -75,18 +80,25 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         if (confirmReceipt) ConfirmReceipt();
         lock (_gate)
         {
+            if (_text.Length == 0) _textOrder = ++_nextStep;
             _text.Append(delta);
             _activity = null;
             _version++;
         }
     }
 
-    /// <summary>A new message of the same turn begins (for example after a tool call): earlier narration is dropped.</summary>
-    public void Restart()
+    /// <summary>A new message of the same turn begins. Keep public interim text with live activity when requested.</summary>
+    public void Restart(bool keepAsCommentary = false)
     {
         lock (_gate)
         {
             if (_text.Length == 0) return;
+            if (keepAsCommentary && TraceExcerpt(_text.ToString(), limit: VoiceAgent.Codex.CodexActivity.MaxSummaryCharacters) is { } text)
+            {
+                if (_commentary.Count >= 32) _commentary.RemoveAt(0);
+                _commentary.Add(new(_textOrder, text, null, DateTimeOffset.Now));
+                _traceDirty = true;
+            }
             _text.Clear();
             _version++;
         }
@@ -99,6 +111,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         lock (_gate)
         {
             if (_text.Length == text.Length && _text.ToString() == text) return;
+            if (_text.Length == 0 && text.Length > 0) _textOrder = ++_nextStep;
             _text.Clear().Append(text);
             if (text.Length > 0) _activity = null;
             _version++;
@@ -147,20 +160,26 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         {
             if (entry.IsReasoningSummary)
             {
-                if (TraceExcerpt(entry.Label) is not { } summary || _summaries.GetValueOrDefault(entry.Id) == summary) return;
-                if (_summaries.Count >= 16 && !_summaries.ContainsKey(entry.Id)) _summaries.Remove(_summaries.Keys.First());
-                _summaries[entry.Id] = summary;
+                var block = _summaries.GetValueOrDefault(entry.Id);
+                if (TraceExcerpt(entry.Label, limit: VoiceAgent.Codex.CodexActivity.MaxSummaryCharacters) is not { } summary ||
+                    block?.Label == summary) return;
+                if (_summaries.Count >= 32 && block is null) _summaries.Remove(_summaries.Keys.First());
+                _summaries[entry.Id] = block is null ? new(++_nextStep, summary, null, DateTimeOffset.Now, IsReasoning: true)
+                    : block with { Label = summary };
+                _traceDirty = true;
                 _version++;
                 return;
             }
 
             _entries.TryGetValue(entry.Id, out var previous);
-            var step = new WorkStep(label, entry.Status, previous?.Started ?? DateTimeOffset.Now, entry.FileReference ?? previous?.FileReference,
+            var step = new WorkStep(previous?.Order ?? ++_nextStep, label, entry.Status,
+                previous?.Started ?? DateTimeOffset.Now, entry.FileReference ?? previous?.FileReference,
                 TraceExcerpt(entry.Command) ?? previous?.Command, TraceExcerpt(entry.Failure, fromEnd: true) ?? previous?.Failure);
             if (step == previous) return;
             if (_entries.Count >= 120 && previous is null) _entries.Remove(_entries.Keys.First());
             _latest = step;
             _entries[entry.Id] = step;
+            _traceDirty = true;
             _activity = entry.Status == "running" ? label : _entries.Values.LastOrDefault(step => step.State == "running")?.Label;
             _version++;
         }
@@ -172,32 +191,23 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         {
             lock (_gate)
             {
-                var details = _entries.Values.Where(step => step.Command is not null || step.Failure is not null ||
-                    step.State is "failed" or "declined").TakeLast(30).Select(DescribeStep).ToArray();
-                if (_summaries.Count == 0 && details.Length == 0) return null;
-                return new AgentTrace(_summaries.Count == 0 ? null : string.Join("\n\n", _summaries.Values),
-                    details.Length == 0 ? null : string.Join("\n\n", details));
+                if (!_traceDirty) return _trace;
+                var entries = _steps.Concat(_entries.Values).Concat(_summaries.Values).Concat(_commentary)
+                    .OrderBy(step => step.Order).ToArray();
+                _trace = entries.Length > 0 ? new AgentTrace(entries) : null;
+                _traceDirty = false;
+                return _trace;
             }
         }
-    }
-
-    private static string DescribeStep(WorkStep step)
-    {
-        var text = $"{step.Started:HH:mm:ss}  {step.Label} · {step.State ?? "reported"}";
-        if (step.Command is { } command) text += "\n" + command;
-        if (step.Failure is { } failure) text += "\n" + failure;
-        else if (step.State == "failed") text += "\nNo error output was reported.";
-        return text;
     }
 
     private static readonly System.Text.RegularExpressions.Regex TraceCredentials = new(
         """(?i)((?:\b[\w.-]*(?:api[_-]?key|token|password|secret)\s*[=:]\s*|--(?:api-key|token|password|secret)\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)""",
         System.Text.RegularExpressions.RegexOptions.NonBacktracking);
 
-    private static string? TraceExcerpt(string? text, bool fromEnd = false)
+    private static string? TraceExcerpt(string? text, bool fromEnd = false, int limit = 1600)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
-        const int limit = 1600;
         var clean = TraceCredentials.Replace(ErrorLog.Redact(text), "$1[redacted]").Trim();
         clean = new string(clean.Where(ch => !char.IsControl(ch) || ch is '\r' or '\n' or '\t').ToArray());
         if (clean.Length == 0) return null;
@@ -213,6 +223,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
                 if (entry.State != "running") continue;
                 var finished = entry with { State = stopConfirmed ? "interrupted" : "result unknown" };
                 _entries[id] = finished;
+                _traceDirty = true;
                 if (ReferenceEquals(entry, _latest)) _latest = finished;
             }
             _activity = null;
@@ -237,9 +248,11 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         {
             lock (_gate)
             {
-                if (_entries.Count == 0) return _steps.Count == 0 ? null : FormatWorkLog(_steps, _stepCount);
-                var entries = _entries.Values.Select(item => $"{item.Started:HH:mm:ss}  {item.Label}" + (item.State is null ? "" : $" · {item.State}"));
-                return string.Join("\n", _steps.Concat(entries));
+                if (_entries.Count == 0) return _steps.Count == 0 ? null : FormatWorkLog(_steps.Select(step => step.Label).ToArray(), _stepCount);
+                var tools = _entries.Values.Select(item => (item.Order,
+                    Label: $"{item.Started:HH:mm:ss}  {item.Label}" + (item.State is null ? "" : $" · {item.State}")));
+                return string.Join("\n", _steps.Select(step => (step.Order, step.Label))
+                    .Concat(tools).OrderBy(step => step.Order).Select(step => step.Label));
             }
         }
     }
@@ -263,12 +276,14 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     /// <summary>Adds a step to the visible list; a more detailed label of the same tool replaces the bare one.</summary>
     private void AddStep(string step)
     {
-        _latest = new WorkStep(step, null, DateTimeOffset.Now);
-        if (_steps.Count > 0 && (_steps[^1] == step || step.StartsWith(_steps[^1] + " ·", StringComparison.Ordinal)))
-            _steps[^1] = step;
+        _traceDirty = true;
+        if (_steps.LastOrDefault() is { } previous &&
+            (previous.Label == step || step.StartsWith(previous.Label + " ·", StringComparison.Ordinal)))
+            _steps[^1] = _latest = previous with { Label = step };
         else
         {
-            _steps.Add(step);
+            _latest = new WorkStep(++_nextStep, step, null, DateTimeOffset.Now);
+            _steps.Add(_latest);
             _stepCount++;
         }
         if (_steps.Count > 200) _steps.RemoveRange(0, _steps.Count - 200);
@@ -277,7 +292,7 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     /// <summary>The last steps (oldest first) and how many there were in total.</summary>
     public (IReadOnlyList<string> Recent, int Total) Steps
     {
-        get { lock (_gate) return (_steps.Skip(Math.Max(0, _steps.Count - StepsShown)).ToArray(), _stepCount); }
+        get { lock (_gate) return (_steps.TakeLast(StepsShown).Select(step => step.Label).ToArray(), _stepCount); }
     }
 
     /// <summary>Formats steps for a muted list: done steps get ✓, the current one an arrow.</summary>
