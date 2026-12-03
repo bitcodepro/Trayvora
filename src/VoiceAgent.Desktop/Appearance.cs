@@ -24,8 +24,8 @@ internal sealed record AppearanceOptions(TextLook? Chat = null, TextLook? Input 
         {
             "chat" => ChatLook,
             "input" => InputLook,
-            "code" => new TextLook(),
-            _ => InterfaceLook,
+            "interface" or "menus" or "dropdowns" or "headings" => InterfaceLook,
+            _ => new TextLook(),
         };
         var chosen = Theme(light).Text?.GetValueOrDefault(role);
         return chosen ?? legacy;
@@ -132,6 +132,7 @@ internal static partial class Appearance
     {
         _overrides = [];
         applicationStyles.Add(_overrides);
+        AreaTypography.Install();
         var resources = _overrides.Resources;
         resources["MenuFlyoutPresenterBackground"] = TrayvoraTheme.RoleBrush("menu-bg");
         resources["MenuFlyoutPresenterBorderBrush"] = TrayvoraTheme.Border;
@@ -177,6 +178,7 @@ internal static partial class Appearance
     private static void ApplyEverywhere()
     {
         Rebuild();
+        AreaTypography.Refresh();
         if (Avalonia.Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             foreach (var window in desktop.Windows) Apply(window);
     }

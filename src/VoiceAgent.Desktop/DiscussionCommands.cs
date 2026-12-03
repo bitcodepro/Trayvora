@@ -89,7 +89,7 @@ internal sealed partial class DiscussionWindow
         SetInputModeSelection();
         return new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(6),
+            Classes = { "appearance-tabs" }, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(6),
             Padding = new Thickness(2), Background = TrayvoraTheme.Surface, Margin = new Thickness(11, 0, 11, 0),
             Child = new StackPanel
             {

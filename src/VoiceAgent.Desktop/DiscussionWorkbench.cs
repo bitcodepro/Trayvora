@@ -267,7 +267,7 @@ internal sealed partial class DiscussionWindow
         ShowActivity(false);
         var right = new Border
         {
-            Background = TrayvoraTheme.RailFill, BorderBrush = TrayvoraTheme.Border,
+            Classes = { "appearance-workspace" }, Background = TrayvoraTheme.RailFill, BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(1, 0, 0, 0),
             Child = explorerBody,
         };

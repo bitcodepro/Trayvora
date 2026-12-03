@@ -32,8 +32,12 @@ public sealed class CodexTurnEventsTests
         Assert.Equal("Final answer.", reducer.Answer);
         Assert.All(replies, reply => Assert.DoesNotContain("check", reply));
         Assert.Contains(steps, step => step.Label == "Commentary · I will check.");
-        Assert.Contains(steps, step => step.Label == "Summary · Compared the outputs.");
-        Assert.Equal(["running", "failed"], steps.Where(step => step.Id == "tool:tool").Select(step => step.Status));
+        Assert.Contains(steps, step => step.IsReasoningSummary && step.Label == "Compared the outputs.");
+        var command = steps.Where(step => step.Id == "tool:tool").ToArray();
+        Assert.Equal(["running", "failed"], command.Select(step => step.Status));
+        Assert.Equal("secret command", command[0].Command);
+        Assert.Equal("secret output", command[1].Failure);
+        Assert.DoesNotContain("secret", JsonSerializer.Serialize(command));
         Assert.DoesNotContain(steps, step => step.Label.Contains("secret") || step.Label.Contains("private"));
 
         void Observe(string method, object data) => Assert.True(reducer.Observe(method, JsonSerializer.SerializeToElement(data)));

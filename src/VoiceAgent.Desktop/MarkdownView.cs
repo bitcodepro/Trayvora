@@ -20,7 +20,7 @@ namespace VoiceAgent.Desktop;
 /// with a Copy button. Raw HTML is shown as text. Calling <see cref="Show"/> again with a longer text (a reply
 /// that is still being written) rebuilds only the blocks that changed.
 /// </summary>
-internal sealed class MarkdownView : StackPanel
+internal sealed partial class MarkdownView : StackPanel
 {
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UsePipeTables()
@@ -51,6 +51,7 @@ internal sealed class MarkdownView : StackPanel
         _baseSize = fontSize;
         _size = ThemedSize();
         Spacing = 8;
+        AttachFormattedSelection();
         AttachedToVisualTree += (_, _) => { Appearance.Changed += Restyle; Restyle(); };
         DetachedFromVisualTree += (_, _) => Appearance.Changed -= Restyle;
     }
@@ -81,7 +82,9 @@ internal sealed class MarkdownView : StackPanel
             selected.Foreground = Appearance.Brush(chat);
             selected.FontSize = size;
         }
-        var text = _text;
+        var text = _deferredText ?? _text;
+        ClearFormattedSelection(flush: false);
+        _deferredText = null;
         _text = null;
         Truncate(0);
         if (text is not null) Show(text);
@@ -141,7 +144,7 @@ internal sealed class MarkdownView : StackPanel
 
     /// <summary>True while the message is shown as one plain text box where any part can be selected.</summary>
     public bool Selecting => _selectBox is not null;
-    public bool HasSelection => _selectBox is { } box && box.SelectionStart != box.SelectionEnd;
+    public bool HasSelection => _acrossText is not null || _selectBox is { } box && box.SelectionStart != box.SelectionEnd;
 
     /// <summary>Raised when select mode starts or ends, so the toolbar can update its button.</summary>
     public event Action? SelectingChanged;
@@ -152,6 +155,7 @@ internal sealed class MarkdownView : StackPanel
     /// </summary>
     public void ToggleSelecting(bool selectAll = false, bool focus = true)
     {
+        ClearFormattedSelection();
         if (_selectBox is { } open)
         {
             Children.Remove(open);
@@ -207,6 +211,12 @@ internal sealed class MarkdownView : StackPanel
 
     public void Show(string text)
     {
+        if (_acrossText is not null || _selectionPointer is not null)
+        {
+            _deferredText = text;
+            return;
+        }
+        _deferredText = null;
         if (text == _text) return;
         _text = text;
         _plain = null;

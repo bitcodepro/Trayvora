@@ -7,6 +7,11 @@ using Avalonia.Media;
 
 namespace VoiceAgent.Desktop;
 
+internal enum WorkbenchTool
+{
+    QuickQuestions, DeepQuestions, CodexVoice, ClaudeVoice, AudioToText, TextToAudio, History, ActivityLog, ErrorLog, Accounts,
+}
+
 internal sealed partial class DiscussionWindow
 {
     private readonly Border _openSessionTab = new();
@@ -14,6 +19,7 @@ internal sealed partial class DiscussionWindow
     private Action? _toggleContextPanel;
     private Action? _showContextPanel;
     private Action? _toggleSessionsPanel;
+    internal Func<WorkbenchTool, Task>? OpenTool { private get; set; }
 
     private static PathIcon BindingChevron() => new()
     {
@@ -82,6 +88,12 @@ internal sealed partial class DiscussionWindow
         }
 
         static MenuItem Group(string label, params MenuItem[] items) => new() { Header = label, ItemsSource = items };
+        MenuItem Tool(string label, WorkbenchTool tool)
+        {
+            var item = new MenuItem { Header = label };
+            item.Click += async (_, _) => { if (OpenTool is { } open) await open(tool); };
+            return item;
+        }
         var menu = new Menu
         {
             Background = Brushes.Transparent,
@@ -94,9 +106,13 @@ internal sealed partial class DiscussionWindow
                     Item("Rename discussion", () => { if (_room is not null) { _title.Focus(); _title.SelectAll(); } })),
                 Group("View", Item("Dark theme", () => SetWorkbenchTheme(false)), Item("Light theme", () => SetWorkbenchTheme(true)),
                     Item("Toggle agent toolbar", ToggleHeader)),
-                Group("Tools", Item("Codex CLI", () => SetWorkbenchInputMode(DiscussionMember.Codex)),
-                    Item("Claude CLI", () => SetWorkbenchInputMode(DiscussionMember.Claude)),
-                    Item("Settings", () => WorkbenchSettingsRequested?.Invoke())),
+                Group("Tools", Tool("Quick questions", WorkbenchTool.QuickQuestions), Tool("Deep questions", WorkbenchTool.DeepQuestions),
+                    Tool("Audio to text", WorkbenchTool.AudioToText), Tool("Text to audio", WorkbenchTool.TextToAudio),
+                    Group("Voice agents", Tool("Codex", WorkbenchTool.CodexVoice), Tool("Claude Code", WorkbenchTool.ClaudeVoice)),
+                    Group("History and logs", Tool("History", WorkbenchTool.History), Tool("Activity log", WorkbenchTool.ActivityLog), Tool("Error log", WorkbenchTool.ErrorLog)),
+                    Group("CLI", Item("Codex CLI", () => SetWorkbenchInputMode(DiscussionMember.Codex)),
+                        Item("Claude CLI", () => SetWorkbenchInputMode(DiscussionMember.Claude))),
+                    Tool("Accounts", WorkbenchTool.Accounts), Item("Settings", () => WorkbenchSettingsRequested?.Invoke())),
                 Group("Window", Item("Toggle session list", () => _toggleSessionsPanel?.Invoke()),
                     Item("Toggle context", () => _toggleContextPanel?.Invoke())),
                 Group("Help", Item("Get started", () => WorkbenchSetupRequested?.Invoke())),
@@ -137,7 +153,26 @@ internal sealed partial class DiscussionWindow
         _title.FontSize = 13;
         _title.FontWeight = FontWeight.Normal;
         _title.MaxWidth = 250;
-        ToolTip.SetTip(_title, "Click to rename");
+        _title.VerticalAlignment = VerticalAlignment.Center;
+        _title.VerticalContentAlignment = VerticalAlignment.Center;
+        var titleCaption = new TextBlock
+        {
+            FontSize = 13, MaxWidth = 250, TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+        };
+        var titleText = _title.GetObservable(TextBox.TextProperty);
+        titleCaption.Bind(TextBlock.TextProperty, titleText);
+        _title.Bind(ToolTip.TipProperty, titleText);
+        _openSessionTab.Bind(ToolTip.TipProperty, titleText);
+        void ShowTitle()
+        {
+            titleCaption.IsVisible = !_title.IsFocused;
+            _title.Opacity = _title.IsFocused ? 1 : 0;
+        }
+        _title.GotFocus += (_, _) => ShowTitle();
+        _title.LostFocus += (_, _) => ShowTitle();
+        ShowTitle();
+        var titleSlot = new Grid { Children = { _title, titleCaption } };
         AutomationProperties.SetName(_title, "Discussion title");
         var name = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 7 };
         var icon = ComposerIcon(TrayvoraTheme.IconChat);
@@ -149,9 +184,9 @@ internal sealed partial class DiscussionWindow
             Open(null);
             _editor.Focus();
         });
-        Grid.SetColumn(_title, 1);
+        Grid.SetColumn(titleSlot, 1);
         Grid.SetColumn(close, 2);
-        name.Children.AddRange([icon, _title, close]);
+        name.Children.AddRange([icon, titleSlot, close]);
         _openSessionTab.Background = TrayvoraTheme.Elevated;
         _openSessionTab.BorderBrush = TrayvoraTheme.Border;
         _openSessionTab.BorderThickness = new Thickness(1, 1, 1, 0);
@@ -168,7 +203,7 @@ internal sealed partial class DiscussionWindow
         var strip = new DockPanel { Children = { actions, tabs } };
         return new Border
         {
-            MinHeight = 35, Background = TrayvoraTheme.Background, BorderBrush = TrayvoraTheme.Border,
+            Classes = { "appearance-tabs" }, MinHeight = 35, Background = TrayvoraTheme.Background, BorderBrush = TrayvoraTheme.Border,
             BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(8, 4, 8, 0), Child = strip,
         };
     }

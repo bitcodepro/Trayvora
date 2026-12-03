@@ -73,6 +73,91 @@ public sealed class AppearanceMcpTests
             response.GetProperty("structuredContent").GetProperty("dark").GetProperty("colors");
     }
 
+    [Fact]
+    public void AudioToolsUseTheExistingCloudProvidersAndReturnMcpAudio()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var folder = Directory.CreateTempSubdirectory("trayvora-audio-mcp-");
+        try
+        {
+            const string key = "sk-synthetic-audio-mcp-fixture";
+            var directory = folder.FullName;
+            var speech = new SpeechSettings(directory, directory);
+            speech.SaveKey(key, cloud: true);
+            using var transport = new AudioTransport(key);
+            using var client = new HttpClient(transport);
+
+            var denied = Call("synthesize_speech", new { text = "Fixture" });
+            Assert.True(denied.GetProperty("isError").GetBoolean());
+            Assert.Equal(0, transport.Requests);
+            SettingsFile.Write(Path.Combine(directory, "playback.json"),
+                new PlaybackOptions(Cloud: true, OpenAiVoice: "cedar", OpenAiSpeed: 1.25, KeySource: PlaybackKeySource.Recognition));
+
+            var recognized = Call("transcribe_audio", new { audioBase64 = Convert.ToBase64String([1, 2, 3]), format = "wav", language = "uk" });
+            Assert.Equal("fixture transcript", recognized.GetProperty("structuredContent").GetProperty("text").GetString());
+
+            var file = Path.Combine(directory, "fixture.wav");
+            File.WriteAllBytes(file, [1, 2, 3]);
+            var fromFile = Call("transcribe_audio", new { path = file, language = "uk" });
+            Assert.Equal("fixture transcript", fromFile.GetProperty("content")[0].GetProperty("text").GetString());
+
+            foreach (var format in new[] { "mp3", "wav" })
+            {
+                var generated = Call("synthesize_speech", new { text = "Fixture", format });
+                var audio = generated.GetProperty("content")[0];
+                Assert.Equal("audio", audio.GetProperty("type").GetString());
+                Assert.Equal(format == "mp3" ? "audio/mpeg" : "audio/wav", audio.GetProperty("mimeType").GetString());
+                Assert.Equal([4, 5, 6], audio.GetProperty("data").GetBytesFromBase64());
+                Assert.Equal(format, transport.LastFormat);
+            }
+
+            speech.Save(false, 0, 0, "");
+            Assert.True(Call("transcribe_audio", new { path = file, language = "uk" }).GetProperty("isError").GetBoolean());
+            Assert.Equal(4, transport.Requests);
+
+            JsonElement Call(string tool, object arguments)
+            {
+                using var input = new StringReader("""
+                    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+                    """ + "\n" + JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call", @params = new { name = tool, arguments } }) + "\n");
+                using var output = new StringWriter();
+                AppearanceMcp.Run(directory, input, output, client);
+                var response = output.ToString();
+                Assert.DoesNotContain(key, response);
+                using var parsed = JsonDocument.Parse(response.Split('\n', StringSplitOptions.RemoveEmptyEntries)[1]);
+                return parsed.RootElement.GetProperty("result").Clone();
+            }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private sealed class AudioTransport(string key) : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+        public string? LastFormat { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            Assert.Equal("api.openai.com", request.RequestUri?.Host);
+            Assert.Equal(key, request.Headers.Authorization?.Parameter);
+            if (request.RequestUri?.AbsolutePath == "/v1/audio/transcriptions")
+            {
+                var parts = Assert.IsType<MultipartFormDataContent>(request.Content).ToArray();
+                Assert.Equal("audio/wav", parts[0].Headers.ContentType?.MediaType);
+                Assert.Equal([1, 2, 3], await parts[0].ReadAsByteArrayAsync(cancellationToken));
+                Assert.Equal("uk", await parts[2].ReadAsStringAsync(cancellationToken));
+                return new(System.Net.HttpStatusCode.OK) { Content = new StringContent("""{"text":"fixture transcript"}""") };
+            }
+            Assert.Equal("/v1/audio/speech", request.RequestUri?.AbsolutePath);
+            using var speech = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            Assert.Equal("cedar", speech.RootElement.GetProperty("voice").GetString());
+            Assert.Equal(1.25, speech.RootElement.GetProperty("speed").GetDouble());
+            LastFormat = speech.RootElement.GetProperty("response_format").GetString();
+            return new(System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent([4, 5, 6]) };
+        }
+    }
+
     private static JsonElement Exchange(string directory, string patch)
     {
         using var input = new StringReader("""
@@ -87,11 +172,12 @@ public sealed class AppearanceMcpTests
         var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(4, lines.Length);
         using var tools = JsonDocument.Parse(lines[1]);
-        Assert.Equal(2, tools.RootElement.GetProperty("result").GetProperty("tools").GetArrayLength());
+        Assert.Equal(4, tools.RootElement.GetProperty("result").GetProperty("tools").GetArrayLength());
         using var themes = JsonDocument.Parse(lines[2]);
         var data = themes.RootElement.GetProperty("result").GetProperty("structuredContent");
         Assert.True(data.TryGetProperty("light", out _));
         Assert.True(data.TryGetProperty("dark", out _));
+        Assert.Contains(data.GetProperty("typographyAreas").EnumerateArray(), group => group.GetProperty("id").GetString() == "sidebar");
         using var result = JsonDocument.Parse(lines[3]);
         return result.RootElement.GetProperty("result").Clone();
     }

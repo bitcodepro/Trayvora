@@ -139,21 +139,26 @@ public sealed class ReplyStreamingTests
     }
 
     [Fact]
-    public void ClaudeWorkLogTracksToolsWithoutBufferingCommandsOrThinkingContent()
+    public void ClaudeShowsProviderSummariesAndToolDetailsSeparatelyFromSavedWorkLog()
     {
         var stream = new ReplyStream();
         var parser = new ClaudeStreamParser(stream);
-        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking","thinking":"private thinking"}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking the "}}}""");
+        parser.Accept("""{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"fixture."}}}""");
+        parser.Accept("""{"type":"assistant","message":{"id":"msg_1","content":[{"type":"thinking","thinking":"Checking the fixture."},{"type":"redacted_thinking","data":"must-stay-hidden"}]}}""");
         Assert.Equal("Thinking", stream.Snapshot().Activity);
         Assert.Null(stream.WorkLog);
+        Assert.Equal("Checking the fixture.", stream.Trace?.ReasoningSummary);
 
-        parser.Accept("""{"type":"assistant","parent_tool_use_id":"outer","message":{"content":[{"type":"text","text":"subagent answer"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"some-command with-secret","description":"another-secret"}}]}}""");
+        parser.Accept("""{"type":"assistant","parent_tool_use_id":"outer","message":{"content":[{"type":"text","text":"subagent answer"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"some-command sk-test1234567890","description":"another-secret"}}]}}""");
         parser.Accept("""{"type":"tool_progress","tool_use_id":"toolu_1","tool_name":"Bash","elapsed_time_seconds":12}""");
         Assert.Equal("Running · Bash · 12 s", stream.Snapshot().Activity);
         parser.Accept("""{"type":"tool_progress","tool_use_id":"toolu_1","tool_name":"Bash","elapsed_time_seconds":15}""");
         Assert.Contains("Bash · running", stream.WorkLog);
         Assert.Single(stream.WorkLog!.Split('\n'));
-        parser.Accept("""{"type":"user","parent_tool_use_id":"outer","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"secret result"}]}}""");
+        parser.Accept("""{"type":"user","parent_tool_use_id":"outer","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":[{"type":"text","text":"Exit code 2: fixture command failed"}]}]}}""");
         Assert.Equal("Waiting for Claude", stream.Snapshot().Activity);
         parser.Accept("""{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"E:/working/Example.cs"}}]}}""");
         parser.Accept("""{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"file contents"}]}}""");
@@ -164,6 +169,15 @@ public sealed class ReplyStreamingTests
         Assert.DoesNotContain("secret", stream.WorkLog);
         Assert.DoesNotContain("thinking", stream.WorkLog);
         Assert.Equal("", stream.Text);
+        Assert.Contains("some-command [redacted]", stream.Trace?.ToolDetails);
+        Assert.Contains("Exit code 2: fixture command failed", stream.Trace?.ToolDetails);
+        Assert.DoesNotContain("fixture command failed", stream.WorkLog);
+        Assert.DoesNotContain("must-stay-hidden", stream.Trace?.ReasoningSummary);
+        Assert.DoesNotContain("sk-test", stream.Trace?.ToolDetails);
+        var saved = System.Text.Json.JsonSerializer.Serialize(new DiscussionMessage(DiscussionMember.Claude, DiscussionMember.Boss,
+            "Done.", DateTimeOffset.Now, WorkLog: stream.WorkLog) { Trace = stream.Trace });
+        Assert.DoesNotContain("fixture command failed", saved);
+        Assert.DoesNotContain("Checking the fixture", saved);
     }
 
     [Fact]

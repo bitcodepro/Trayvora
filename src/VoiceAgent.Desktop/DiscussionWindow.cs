@@ -94,6 +94,7 @@ internal sealed partial class DiscussionWindow(
         public Expander? Log { get; } = log;
         public Button? Steer { get; init; }
         public Button? StepFile { get; init; }
+        public AgentTracePanel? TracePanel { get; init; }
         public TextBlock Waiting { get; } = waiting;
         public DateTime Started { get; } = DateTime.Now;
         public int Version { get; set; } = -1;
@@ -2280,12 +2281,12 @@ internal sealed partial class DiscussionWindow(
                 if (partial.Length > 0 && !echo)
                 {
                     _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, partial, DateTimeOffset.Now, Note: stream.StopOutcome ?? stream.Notes,
-                        Interrupted: true, WorkLog: workLog), completedDesktop);
+                        Interrupted: true, WorkLog: workLog) { Trace = stream.Trace }, completedDesktop);
                     completedDesktop = null;
                 }
                 else if (turnToken.IsCancellationRequested)
                     _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, stream.StopOutcome ?? "Stop requested. Final status could not be confirmed.",
-                        DateTimeOffset.Now, Interrupted: true, WorkLog: workLog), completedDesktop);
+                        DateTimeOffset.Now, Interrupted: true, WorkLog: workLog) { Trace = stream.Trace }, completedDesktop);
                 if (!dispatched || error is AgentNotSentException) await SetPostDelivery(room, delivery, DeliveryStage.NotSent);
                 var removed = delivery.Post?.Message.PostId is { } removedId && run.RemovedPosts.Contains(removedId);
                 if (!turnToken.IsCancellationRequested && !removed)
@@ -2293,7 +2294,8 @@ internal sealed partial class DiscussionWindow(
                     var reason = error is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException
                         or InvalidDataException or TimeoutException
                         ? ErrorLog.Redact(error.Message) : $"The request failed ({error.GetType().Name}). Check the selected chat, profile and sign-in.";
-                    _ = Append(room, new DiscussionMessage(agent, null, reason, DateTimeOffset.Now, Failed: true, WorkLog: workLog), completedDesktop);
+                    _ = Append(room, new DiscussionMessage(agent, null, reason, DateTimeOffset.Now, Failed: true, WorkLog: workLog)
+                    { Trace = stream.Trace }, completedDesktop);
                     ErrorLog.Write(error, $"Sessions · {agent}", $"room {room.Id}, chat {(agent == DiscussionMember.Claude ? room.Claude?.Id : room.CodexChatId)}");
                 }
                 return;
@@ -2313,7 +2315,8 @@ internal sealed partial class DiscussionWindow(
                 var partial = stream.Text.Trim();
                 _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss,
                     partial.Length > 0 ? partial : $"Sent to {chatName}. It has not answered here yet; the reply will appear in Codex Desktop.",
-                    DateTimeOffset.Now, Note: $"Still running in Codex Desktop ({chatName}). Open that chat there to see the rest.", Interrupted: partial.Length > 0, WorkLog: stream.WorkLog));
+                    DateTimeOffset.Now, Note: $"Still running in Codex Desktop ({chatName}). Open that chat there to see the rest.", Interrupted: partial.Length > 0, WorkLog: stream.WorkLog)
+                { Trace = stream.Trace });
                 outcome = $"Codex is still working in Codex Desktop. Its reply will appear in {chatName}.";
                 return;
             }
@@ -2327,18 +2330,19 @@ internal sealed partial class DiscussionWindow(
             var body = next is null ? answer : StripAddress(answer);
             if (delivery.Discuss is null && !delivery.Relay) next = null;
             var completedDesktop = stream.DesktopDeliveryFinished ? stream.DesktopDeliveryId : null;
+            Task<bool> Store(DiscussionMessage message) => Append(room, message with { Trace = stream.Trace }, completedDesktop);
             if (stopped || token.IsCancellationRequested)
             {
-                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now,
-                    Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog), completedDesktop);
+                _ = Store(new(agent, DiscussionMember.Boss, body, DateTimeOffset.Now,
+                    Note: stream.StopOutcome ?? note, Interrupted: stream.StopOutcome is not null, WorkLog: workLog));
                 return;
             }
             if (DecisionRequest.Parse(body, audience: WithRealizedCodexRoute(room, stream.DecisionAudience)) is { } decision)
             {
                 stop = true;
                 outcome = "This discussion needs your decision.";
-                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, decision.Question, DateTimeOffset.Now,
-                    Note: note, WorkLog: workLog, Decision: decision), completedDesktop);
+                _ = Store(new(agent, DiscussionMember.Boss, decision.Question, DateTimeOffset.Now,
+                    Note: note, WorkLog: workLog, Decision: decision));
                 return;
             }
             if (delivery.Discuss is { } plan)
@@ -2352,7 +2356,7 @@ internal sealed partial class DiscussionWindow(
                     if (plan.Partner == DiscussionMember.Claude && room.Claude is null)
                     {
                         outcome = "Codex wants to discuss with Claude, but this session has no Claude chat selected.";
-                        _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
+                        _ = Store(new(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff));
                         stop = true;
                         return;
                     }
@@ -2362,7 +2366,7 @@ internal sealed partial class DiscussionWindow(
                 else
                 {
                     // The lead's answer to Boss (or anything after the last exchange) ends the discussion.
-                    _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Final: true, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
+                    _ = Store(new(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Final: true, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff));
                     outcome = partnerAsked
                         ? $"{plan.Lead} and {plan.Partner} finished the discussion. {plan.Lead} sent you the final answer."
                         : $"{plan.Lead} answered without asking {plan.Partner}.";
@@ -2373,13 +2377,13 @@ internal sealed partial class DiscussionWindow(
             if (delivery.Relay) next = agent == DiscussionMember.Codex ? DiscussionMember.Claude : DiscussionMember.Codex;
             if (next is not { } handoff)
             {
-                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff), completedDesktop);
+                _ = Store(new(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: note, WorkLog: workLog, Diff: delivery.Post?.Message.Diff));
                 return;
             }
             if (handoff == DiscussionMember.Claude && room.Claude is null)
             {
                 outcome = "Codex addressed Claude, but this session has no Claude chat selected.";
-                _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: outcome, WorkLog: workLog), completedDesktop);
+                _ = Store(new(agent, DiscussionMember.Boss, body, DateTimeOffset.Now, Note: outcome, WorkLog: workLog));
                 stop = true;
                 return;
             }
@@ -2389,7 +2393,7 @@ internal sealed partial class DiscussionWindow(
             {
                 var handoffMessage = new DiscussionMessage(agent, target, body, DateTimeOffset.Now, Note: note, WorkLog: workLog,
                     DiscussWith: plan is null ? null : agent, PendingFor: RecipientFlag(target), PostId: Guid.NewGuid(), Diff: delivery.Post?.Message.Diff);
-                var savedHandoff = Append(room, handoffMessage, completedDesktop);
+                var savedHandoff = Store(handoffMessage);
                 queue.Enqueue(new Delivery(target, agent, body, null, Discuss: plan, Post: new UserPost(handoffMessage, savedHandoff)));
             }
         }
@@ -2561,7 +2565,8 @@ internal sealed partial class DiscussionWindow(
             Orientation = Orientation.Horizontal, Spacing = 8,
             Children = { new TextBlock { Text = DisplayName(agent), FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = MemberColor(agent) }, stop },
         };
-        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep, stepFile), log, waiting, view } };
+        var trace = new AgentTracePanel(live: true);
+        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep, stepFile), trace, log, waiting, view } };
         var row = TimelineRow(agent, column);
         Button? steer = null;
         if (SupportsLiveInput || agent == DiscussionMember.Codex || stream.Steer is not null)
@@ -2577,7 +2582,7 @@ internal sealed partial class DiscussionWindow(
             };
             meta.Children.Add(steer);
         }
-        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, steps, log) { Steer = steer, StepFile = stepFile };
+        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, steps, log) { Steer = steer, StepFile = stepFile, TracePanel = trace };
         _messages.Children.Add(row);
         UpdateLive();
         ScrollToEnd();
@@ -2601,6 +2606,7 @@ internal sealed partial class DiscussionWindow(
                 : $"{doing}… · {seconds} s";
             if (text.Length == 0) bubble.Waiting.Text = new string('•', 1 + (int)(DateTime.Now - bubble.Started).TotalMilliseconds / 380 % 3);
             if (version == bubble.Version) continue;
+            bubble.TracePanel?.Update(bubble.Stream.Trace);
             var steps = bubble.Stream.WorkLog ?? "";
             if (bubble.Steps.Text != steps)
             {
@@ -2620,6 +2626,54 @@ internal sealed partial class DiscussionWindow(
             UpdateWorkbenchActivity();
             ScrollToEnd();
         }
+    }
+
+    private sealed class AgentTracePanel : StackPanel
+    {
+        private readonly SelectableTextBlock _summary = TraceText();
+        private readonly SelectableTextBlock _details = TraceText();
+        private readonly Expander _reasoning;
+        private readonly Expander _operations;
+
+        public AgentTracePanel(bool live = false)
+        {
+            Spacing = 4;
+            _reasoning = Section("Reasoning summary", _summary, live);
+            _operations = Section("Tool details", _details, false);
+            _details.Classes.Add("code");
+            ToolTip.SetTip(_reasoning, "Summary supplied by the agent.");
+            ToolTip.SetTip(_operations, "Commands and error excerpts available in this Trayvora run.");
+            Children.AddRange([_reasoning, _operations]);
+            IsVisible = false;
+        }
+
+        private static SelectableTextBlock TraceText() => new()
+        {
+            FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = TrayvoraTheme.Text,
+        };
+
+        private static Expander Section(string title, SelectableTextBlock text, bool expanded) => new()
+        {
+            Header = title, IsExpanded = expanded, IsVisible = false, HorizontalAlignment = HorizontalAlignment.Left,
+            Content = new ScrollViewer { MaxHeight = 180, Content = text },
+        };
+
+        public void Update(AgentTrace? trace)
+        {
+            _summary.Text = trace?.ReasoningSummary;
+            _details.Text = trace?.ToolDetails;
+            _reasoning.IsVisible = !string.IsNullOrEmpty(_summary.Text);
+            _operations.IsVisible = !string.IsNullOrEmpty(_details.Text);
+            IsVisible = _reasoning.IsVisible || _operations.IsVisible;
+        }
+    }
+
+    private static void AddTrace(Panel panel, AgentTrace? trace)
+    {
+        if (trace is null) return;
+        var details = new AgentTracePanel();
+        details.Update(trace);
+        panel.Children.Add(details);
     }
 
     private static Expander WorkLogPanel(TextBlock steps, bool expanded = false) => new()
@@ -2707,6 +2761,7 @@ internal sealed partial class DiscussionWindow(
                 },
             };
             if (message.WorkLog is { Length: > 0 } failedLog) notice.Children.Insert(1, SavedWorkLog(failedLog, message.Sender));
+            AddTrace(notice, message.Trace);
             AttachTools(notice, failedTools, message);
             Place(message, notice, scroll, insertAt);
             return;
@@ -2795,6 +2850,7 @@ internal sealed partial class DiscussionWindow(
             work.HorizontalAlignment = HorizontalAlignment.Left;
             column.Children.Add(work);
         }
+        AddTrace(column, message.Trace);
         if (message.Note is { Length: > 0 } note)
             column.Children.Add(new TextBlock
             {
@@ -2979,8 +3035,8 @@ internal sealed partial class DiscussionWindow(
         Add(TrayvoraTheme.IconCopy, null, "Copy message", async () =>
         {
             if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
-                await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, view?.CopyText ?? message.Text);
-            _status.Text = "Message copied.";
+                await Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(clipboard, view?.SelectedExcerpt ?? view?.CopyText ?? message.Text);
+            _status.Text = "Copied.";
         });
         if (message.DeliveryProfile is { } profile && message.DeliveryId is { } delivery && message.ThreadId is { } thread && _room is { } room && CheckDelivery is { } check)
             Add("↻", "Check reply", "Check delivery without sending again", () => CheckDesktopReplyAsync(room, message, delivery, profile, thread, check));

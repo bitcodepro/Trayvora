@@ -2,6 +2,8 @@ using System.Text;
 
 namespace VoiceAgent.Desktop;
 
+internal sealed record AgentTrace(string? ReasoningSummary, string? ToolDetails);
+
 /// <summary>
 /// A reply that is still being written. The agent adapters append to it from any thread; the session view reads
 /// snapshots on a timer, so a burst of small deltas costs one redraw.
@@ -53,8 +55,10 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
     private readonly List<string> _notes = [];
     private string? _activity;
     private readonly List<string> _steps = [];
-    internal sealed record WorkStep(string Label, string? State, DateTimeOffset Started, string? FileReference = null);
+    internal sealed record WorkStep(string Label, string? State, DateTimeOffset Started, string? FileReference = null,
+        string? Command = null, string? Failure = null);
     private readonly Dictionary<string, WorkStep> _entries = [];
+    private readonly Dictionary<string, string> _summaries = [];
     private WorkStep? _latest;
 
     public const int StepsShown = 8;
@@ -141,14 +145,63 @@ internal sealed class ReplyStream(CancellationTokenSource? emergency = null)
         if (label.Length > 1800) label = label[..1800] + "…";
         lock (_gate)
         {
-            if (_entries.TryGetValue(entry.Id, out var previous) && previous.Label == label && previous.State == entry.Status &&
-                (entry.FileReference is null || entry.FileReference == previous.FileReference)) return;
-            if (_entries.Count >= 120 && !_entries.ContainsKey(entry.Id)) _entries.Remove(_entries.Keys.First());
-            _latest = new WorkStep(label, entry.Status, previous?.Started ?? DateTimeOffset.Now, entry.FileReference ?? previous?.FileReference);
-            _entries[entry.Id] = _latest;
+            if (entry.IsReasoningSummary)
+            {
+                if (TraceExcerpt(entry.Label) is not { } summary || _summaries.GetValueOrDefault(entry.Id) == summary) return;
+                if (_summaries.Count >= 16 && !_summaries.ContainsKey(entry.Id)) _summaries.Remove(_summaries.Keys.First());
+                _summaries[entry.Id] = summary;
+                _version++;
+                return;
+            }
+
+            _entries.TryGetValue(entry.Id, out var previous);
+            var step = new WorkStep(label, entry.Status, previous?.Started ?? DateTimeOffset.Now, entry.FileReference ?? previous?.FileReference,
+                TraceExcerpt(entry.Command) ?? previous?.Command, TraceExcerpt(entry.Failure, fromEnd: true) ?? previous?.Failure);
+            if (step == previous) return;
+            if (_entries.Count >= 120 && previous is null) _entries.Remove(_entries.Keys.First());
+            _latest = step;
+            _entries[entry.Id] = step;
             _activity = entry.Status == "running" ? label : _entries.Values.LastOrDefault(step => step.State == "running")?.Label;
             _version++;
         }
+    }
+
+    internal AgentTrace? Trace
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var details = _entries.Values.Where(step => step.Command is not null || step.Failure is not null ||
+                    step.State is "failed" or "declined").TakeLast(30).Select(DescribeStep).ToArray();
+                if (_summaries.Count == 0 && details.Length == 0) return null;
+                return new AgentTrace(_summaries.Count == 0 ? null : string.Join("\n\n", _summaries.Values),
+                    details.Length == 0 ? null : string.Join("\n\n", details));
+            }
+        }
+    }
+
+    private static string DescribeStep(WorkStep step)
+    {
+        var text = $"{step.Started:HH:mm:ss}  {step.Label} · {step.State ?? "reported"}";
+        if (step.Command is { } command) text += "\n" + command;
+        if (step.Failure is { } failure) text += "\n" + failure;
+        else if (step.State == "failed") text += "\nNo error output was reported.";
+        return text;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex TraceCredentials = new(
+        """(?i)((?:\b[\w.-]*(?:api[_-]?key|token|password|secret)\s*[=:]\s*|--(?:api-key|token|password|secret)\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)""",
+        System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+
+    private static string? TraceExcerpt(string? text, bool fromEnd = false)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        const int limit = 1600;
+        var clean = TraceCredentials.Replace(ErrorLog.Redact(text), "$1[redacted]").Trim();
+        clean = new string(clean.Where(ch => !char.IsControl(ch) || ch is '\r' or '\n' or '\t').ToArray());
+        if (clean.Length == 0) return null;
+        return clean.Length <= limit ? clean : fromEnd ? "…\n" + clean[^limit..] : clean[..limit] + "…";
     }
 
     public void FinishActivity(bool stopConfirmed)

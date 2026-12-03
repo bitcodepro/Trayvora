@@ -9,15 +9,16 @@ public sealed class OpenAiSpeechOutput(string apiKey, HttpClient? client = null)
     private static readonly HttpClient DefaultClient = new(new HttpClientHandler { AllowAutoRedirect = false });
     public const int MaxInputLength = 4096;
 
-    public async Task<Stream> GenerateAsync(string text, string voice, double speed, CancellationToken cancellationToken)
+    public async Task<Stream> GenerateAsync(string text, string voice, double speed, CancellationToken cancellationToken, string format = "wav")
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > MaxInputLength)
             throw new ArgumentException("For OpenAI playback, enter up to 4,096 characters.");
+        if (format is not ("wav" or "mp3")) throw new ArgumentException("Select WAV or MP3.", nameof(format));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/speech")
         {
-            Content = JsonContent.Create(new { model = "gpt-4o-mini-tts", input = text, voice, speed, response_format = "wav" }),
+            Content = JsonContent.Create(new { model = "gpt-4o-mini-tts", input = text, voice, speed, response_format = format }),
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         try

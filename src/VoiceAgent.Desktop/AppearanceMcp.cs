@@ -9,7 +9,7 @@ internal static class AppearanceMcp
     internal const string Argument = "--appearance-mcp";
     internal const string SettingsArgument = "--settings-dir";
     private const string Get = "get_appearance", Set = "set_appearance";
-    private const int MaxLine = 65_536;
+    private const int MaxLine = OpenAiAudioMcp.MaxEncodedBytes + 65_536;
     private static readonly JsonSerializerOptions Output = new(JsonSerializerDefaults.Web);
 
     internal static string Configuration(string executable, string directory)
@@ -21,11 +21,11 @@ internal static class AppearanceMcp
             command = {Toml(executable)}
             args = ["{Argument}", "{SettingsArgument}", {Toml(directory)}]
             enabled = true
-            enabled_tools = ["{Get}", "{Set}"]
+            enabled_tools = ["{Get}", "{Set}", "{OpenAiAudioMcp.Transcribe}", "{OpenAiAudioMcp.Speak}"]
             """;
     }
 
-    internal static void Run(string directory, TextReader input, TextWriter output)
+    internal static void Run(string directory, TextReader input, TextWriter output, HttpClient? audioClient = null)
     {
         string? version = null;
         var buffer = new StringBuilder();
@@ -42,14 +42,14 @@ internal static class AppearanceMcp
             if (buffer.Length == 0) continue;
             var request = buffer.ToString();
             buffer.Clear();
-            var response = Handle(directory, request, ref version);
+            var response = Handle(directory, request, ref version, audioClient);
             if (response is null) continue;
             output.WriteLine(JsonSerializer.Serialize(response, Output));
             output.Flush();
         }
     }
 
-    private static object? Handle(string directory, string request, ref string? version)
+    private static object? Handle(string directory, string request, ref string? version, HttpClient? audioClient)
     {
         JsonElement? id = null;
         try
@@ -73,7 +73,7 @@ internal static class AppearanceMcp
                     {
                         protocolVersion = version, capabilities = new { tools = new { } },
                         serverInfo = new { name = "trayvora_appearance", version = "1.0.0" },
-                        instructions = "Changes require the user's Allow appearance changes setting. Read the current appearance before applying a requested patch.",
+                        instructions = "Appearance changes require Allow appearance changes. Audio tools use the existing OpenAI recognition and playback settings.",
                     };
                     break;
                 case "ping":
@@ -83,7 +83,7 @@ internal static class AppearanceMcp
                     result = Tools();
                     break;
                 case "tools/call" when version is not null:
-                    result = Call(directory, args);
+                    result = Call(directory, args, audioClient);
                     break;
                 default:
                     return Error(id, -32601, "Method not found.");
@@ -101,7 +101,7 @@ internal static class AppearanceMcp
 
     private static object Tools() => new
     {
-        tools = new[]
+        tools = new object[]
         {
             new
             {
@@ -132,21 +132,34 @@ internal static class AppearanceMcp
                 },
                 annotations = new { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false },
             },
-        },
+        }.Concat(OpenAiAudioMcp.Tools()).ToArray(),
     };
 
-    private static object Call(string directory, JsonElement parameters)
+    private static object Call(string directory, JsonElement parameters, HttpClient? audioClient)
     {
         try
         {
             var tool = String(parameters, "name");
             if (tool == Get) return Result(Describe(directory));
+            if (tool is OpenAiAudioMcp.Transcribe or OpenAiAudioMcp.Speak)
+            {
+                if (!parameters.TryGetProperty("arguments", out var audioArgs)) throw new ArgumentException("Provide audio arguments.");
+                return Task.Run(() => OpenAiAudioMcp.CallAsync(directory, tool, audioArgs, audioClient)).GetAwaiter().GetResult();
+            }
             if (tool != Set) throw new ArgumentException("Unknown tool.");
             if (!parameters.TryGetProperty("arguments", out var patch)) throw new ArgumentException("Provide appearance settings.");
             _ = AppearanceProfile.Update(directory, current => Patch(current, patch), agent: true);
             return Result(Describe(directory));
         }
-        catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is FormatException or System.Security.Cryptography.CryptographicException)
+        {
+            return new { isError = true, content = new[] { new { type = "text", text = "Invalid audio encoding or unreadable saved API key." } } };
+        }
+        catch (HttpRequestException)
+        {
+            return new { isError = true, content = new[] { new { type = "text", text = "Could not connect to OpenAI Audio." } } };
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
             return new { isError = true, content = new[] { new { type = "text", text = error.Message } } };
         }
@@ -166,7 +179,12 @@ internal static class AppearanceMcp
                 key => options.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light)),
             typography = AppearanceProfile.Roles.ToDictionary(role => role.Id, role => options.Look(light, role.Id)),
         };
-        return new { activeTheme = AppearanceProfile.Mode(directory, options), allowChanges = AppearanceProfile.CanWrite(directory), dark = Theme(false), light = Theme(true) };
+        return new
+        {
+            activeTheme = AppearanceProfile.Mode(directory, options), allowChanges = AppearanceProfile.CanWrite(directory),
+            typographyAreas = AppearanceProfile.Roles.Select(role => new { id = role.Id, label = role.Label, defaultSize = role.Size }),
+            dark = Theme(false), light = Theme(true),
+        };
     }
 
     internal static AppearanceOptions Patch(AppearanceOptions current, JsonElement patch)

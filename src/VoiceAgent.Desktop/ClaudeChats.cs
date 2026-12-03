@@ -433,24 +433,62 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         }
     }
 
+    private readonly Dictionary<int, System.Text.StringBuilder> _thinkingDeltas = [];
+    private string _thinkingMessage = "0";
+    private int _messageNumber;
+
     private void Event(JsonElement item, bool main)
     {
         switch (Text(item, "type"))
         {
             case "message_start" when main:
+                _thinkingDeltas.Clear();
+                _thinkingMessage = item.TryGetProperty("message", out var started) && started.ValueKind == JsonValueKind.Object
+                    ? Text(started, "id") ?? $"stream:{++_messageNumber}" : $"stream:{++_messageNumber}";
                 stream?.ConfirmReceipt();
                 stream?.Restart();
                 stream?.Activity(null, record: false);
                 break;
             case "content_block_start" when item.TryGetProperty("content_block", out var block) && block.ValueKind == JsonValueKind.Object:
                 ObserveBlock(block, main);
+                if (main && Text(block, "type") == "thinking")
+                    AddThinkingDelta(item, Text(block, "thinking"));
                 break;
-            case "content_block_delta" when main && item.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object
-                && Text(delta, "type") == "text_delta":
-                stream?.Activity(null, record: false);
-                AppendText(Text(delta, "text"));
+            case "content_block_delta" when main && item.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object:
+                if (Text(delta, "type") == "text_delta")
+                {
+                    stream?.Activity(null, record: false);
+                    AppendText(Text(delta, "text"));
+                }
+                else if (Text(delta, "type") == "thinking_delta")
+                {
+                    stream?.Activity("Thinking", record: false);
+                    AddThinkingDelta(item, Text(delta, "thinking"));
+                }
                 break;
         }
+    }
+
+    private void AddThinkingDelta(JsonElement item, string? text)
+    {
+        if (stream is null || string.IsNullOrEmpty(text) ||
+            !item.TryGetProperty("index", out var value) || value.ValueKind != JsonValueKind.Number ||
+            !value.TryGetInt32(out var index) || index < 0) return;
+        if (!_thinkingDeltas.TryGetValue(index, out var summary))
+        {
+            if (_thinkingDeltas.Count >= 16) return;
+            _thinkingDeltas[index] = summary = new();
+        }
+        var count = Math.Min(text.Length, 1800 - summary.Length);
+        if (count == 0) return;
+        summary.Append(text.AsSpan(0, count));
+        ObserveThinking(_thinkingMessage, index, summary.ToString());
+    }
+
+    private void ObserveThinking(string message, int index, string? summary)
+    {
+        if (!string.IsNullOrWhiteSpace(summary))
+            stream?.Observe(new($"thinking:{message}:{index}", summary, IsReasoningSummary: true));
     }
 
     private void Message(JsonElement message, bool main, bool agentReply)
@@ -461,10 +499,17 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
             _messageId = id;
             stream?.Restart();
         }
-        foreach (var block in content.EnumerateArray())
+        var messageId = Text(message, "id") ?? _thinkingMessage;
+        foreach (var (block, index) in content.EnumerateArray().Select((block, index) => (block, index)))
         {
             if (block.ValueKind != JsonValueKind.Object) continue;
-            if (main && !_partial && Text(block, "type") == "text") AppendText(Text(block, "text"), confirmReceipt: agentReply);
+            var type = Text(block, "type");
+            if (main && type == "thinking")
+            {
+                ObserveThinking(messageId, index, Text(block, "thinking"));
+                if (!_partial) stream?.Activity("Thinking", record: false);
+            }
+            else if (main && !_partial && type == "text") AppendText(Text(block, "text"), confirmReceipt: agentReply);
             else ObserveBlock(block, main);
         }
     }
@@ -491,10 +536,12 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
                 ? Text(input, "file_path") ?? Text(input, "notebook_path") : null;
             if (Identifier(Text(block, "id")) is { } id)
             {
-                if (_tools.TryGetValue(id, out var previous) && (previous == label || previous.StartsWith(label + " ·", StringComparison.Ordinal))) return;
+                var command = name is "Bash" or "PowerShell" && input.ValueKind == JsonValueKind.Object ? Text(input, "command") : null;
+                if (command is null && _tools.TryGetValue(id, out var previous) &&
+                    (previous == label || previous.StartsWith(label + " ·", StringComparison.Ordinal))) return;
                 if (_tools.Count >= 512) _tools.Remove(_tools.Keys.First());
                 _tools[id] = label;
-                stream?.Observe(new("tool:" + id, label, "running", reference is { Length: > 0 and <= 4096 } ? reference : null));
+                stream?.Observe(new("tool:" + id, label, "running", reference is { Length: > 0 and <= 4096 } ? reference : null, command));
             }
             else stream?.Activity(label);
         }
@@ -529,8 +576,18 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
     {
         if (Identifier(Text(result, "tool_use_id")) is not { } id || !_tools.Remove(id, out var label)) return;
         var failed = result.TryGetProperty("is_error", out var flag) && flag.ValueKind == JsonValueKind.True;
-        stream?.Observe(new("tool:" + id, label, failed ? "failed" : "completed"));
+        stream?.Observe(new("tool:" + id, label, failed ? "failed" : "completed", Failure: failed ? ToolFailure(result) : null));
         stream?.Activity(_tools.Count == 0 ? "Waiting for Claude" : _tools.Values.Last(), record: false);
+    }
+
+    private static string? ToolFailure(JsonElement result)
+    {
+        if (!result.TryGetProperty("content", out var content)) return null;
+        if (content.ValueKind == JsonValueKind.String) return content.GetString();
+        if (content.ValueKind != JsonValueKind.Array) return null;
+        return string.Join("\n", content.EnumerateArray().Take(8)
+            .Where(block => block.ValueKind == JsonValueKind.Object && Text(block, "type") == "text")
+            .Select(block => Text(block, "text")).OfType<string>());
     }
 
     private void SystemEvent(JsonElement item)
