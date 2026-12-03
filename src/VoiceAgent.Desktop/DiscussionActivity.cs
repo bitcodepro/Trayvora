@@ -15,11 +15,11 @@ internal sealed partial class DiscussionWindow
         panel.Update(message.Trace, message.WorkLog);
         var ask = TrayvoraTheme.Chip("Ask about selected step");
         ask.IsVisible = panel.LastStep is not null;
-        ask.Click += (_, _) =>
+        panel.BindAsk(ask, selected =>
         {
-            if ((panel.SelectedStep ?? panel.LastStep) is { } step)
+            if ((selected ?? panel.LastStep) is { } step)
                 ComposeContext(message.Sender, $"Regarding this {message.Sender} step:\n{step}\n\n");
-        };
+        });
         panel.AddAction(ask);
         return panel;
     }
@@ -33,8 +33,8 @@ internal sealed partial class DiscussionWindow
         private SelectableTextBlock? _savedLog;
 
         protected override Type StyleKeyOverride => typeof(Expander);
-        public string? SelectedStep => _savedLog is { SelectedText.Length: > 0 } saved ? saved.SelectedText
-            : _rows.Values.Where(row => !row.IsReasoning).Select(row => row.SelectedText)
+        private string? SelectedStep => _savedLog is { SelectedText.Length: > 0 } saved ? saved.SelectedText
+            : _rows.Values.Where(row => !row.IsReasoning).Select(row => row.SelectedStep)
                 .FirstOrDefault(text => !string.IsNullOrWhiteSpace(text));
         public bool HasSelection => IsExpanded && (_savedLog is { SelectedText.Length: > 0 } || _rows.Values.Any(row => row.HasSelection));
         public string? LastStep => _trace?.Entries.LastOrDefault(item => !item.IsReasoning)?.Label
@@ -53,6 +53,20 @@ internal sealed partial class DiscussionWindow
             {
                 BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(2, 0, 0, 0),
                 Padding = new Thickness(9, 2, 5, 5), Child = _content,
+            };
+        }
+
+        public void BindAsk(Button button, Action<string?> ask)
+        {
+            string? selectionBeforeFocus = null;
+            // A selectable text block clears its selection when the button takes focus.
+            button.GettingFocus += (_, _) => selectionBeforeFocus = SelectedStep;
+            button.LostFocus += (_, _) => selectionBeforeFocus = null;
+            button.Click += (_, _) =>
+            {
+                var step = SelectedStep ?? selectionBeforeFocus;
+                selectionBeforeFocus = null;
+                ask(step);
             };
         }
 
@@ -111,7 +125,8 @@ internal sealed partial class DiscussionWindow
             private readonly Expander _details;
             private ReplyStream.WorkStep? _step;
             public bool IsReasoning { get; }
-            public string? SelectedText => _title.SelectedText;
+            public string? SelectedStep => _details.IsVisible && _details.IsExpanded && !string.IsNullOrWhiteSpace(_diagnostic.SelectedText)
+                ? _title.Text : _title.SelectedText;
             public bool HasSelection => !string.IsNullOrEmpty(_title.SelectedText) ||
                 _details.IsExpanded && !string.IsNullOrEmpty(_diagnostic.SelectedText);
 

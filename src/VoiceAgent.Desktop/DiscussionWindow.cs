@@ -361,9 +361,12 @@ internal sealed partial class DiscussionWindow(
         {
             if (_room is not { } room) return;
             var previous = room.Claude;
-            // Without a choice Claude shares the folder of this session's new Codex chat, or gets its own new chat folder.
-            var folder = !pick && room.NewCodexFolder is { } shared && Directory.Exists(shared) ? shared
-                : await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? room.NewCodexFolder, room.WorkspaceFolder);
+            // Use the discussion workspace first. A pending Codex folder is a fallback for discussions without one.
+            var pendingCodex = room.NewCodexFolder;
+            var fallback = !pick && Directory.Exists(pendingCodex) ? pendingCodex : null;
+            var folder = await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? pendingCodex,
+                room.WorkspaceFolder ?? fallback);
+            if (!pick && room.WorkspaceFolder is { } workspace) folder = workspace;
             if (folder is null || !_items.Contains(room) || _runs.ContainsKey(room.Id) || room.Claude != previous) return;
             room.Claude = new ClaudeChat(Guid.NewGuid(), folder, $"New Claude chat · {Path.GetFileName(folder)}");
             _ = Persist(room);
@@ -2541,12 +2544,12 @@ internal sealed partial class DiscussionWindow(
             { _status.Text = error.Message; }
         };
         var askStep = TrayvoraTheme.Chip("Ask about this step");
-        askStep.Click += (_, _) =>
+        log.BindAsk(askStep, selected =>
         {
-            var step = log.SelectedStep ?? stream.CurrentStep?.Label ?? stream.Snapshot().Activity;
+            var step = selected ?? stream.CurrentStep?.Label ?? stream.Snapshot().Activity;
             if (!string.IsNullOrWhiteSpace(step)) ComposeContext(agent, $"Regarding this {agent} step:\n{step}\n\n");
             else _status.Text = "Waiting for the first reported step.";
-        };
+        });
         var stop = new Button { Content = $"Stop {agent}" };
         TrayvoraTheme.Ghost(stop);
         stop.Click += (_, _) =>

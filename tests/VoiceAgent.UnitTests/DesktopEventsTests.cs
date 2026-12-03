@@ -533,8 +533,20 @@ public sealed partial class DesktopEventsTests
             Assert.True(new HashSet<string> { changeA, changeB }.SetEquals(workspaceExplorer.ChangedFiles.Select(change => change.Path)));
             Assert.Contains((changeA, checkoutA), workspaceExplorer.ChangedFiles);
             Assert.Contains((changeB, checkoutB), workspaceExplorer.ChangedFiles);
+            // Codex is still queued to create a Desktop chat in A when the discussion moves to B.
+            activeRoom.CodexDesktop = true;
+            activeRoom.CodexChatId = Guid.Empty;
+            activeRoom.CodexWorkspace = activeRoom.NewCodexFolder = project;
+            activeRoom.NewCodexBindingId = Guid.NewGuid();
             Pump(view.SetDiscussionWorkspaceAsync(activeRoom, repository));
             Assert.Equal(repository, store.ReadRoom(activeRoom.Id).WorkspaceFolder);
+            var previousClaude = activeRoom.Claude?.Id;
+            WaitForButton(view, "New Claude chat").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => activeRoom.Claude is { } chat && chat.Id != previousClaude);
+            Pump(view.PendingSaves);
+            var configured = store.ReadRoom(activeRoom.Id);
+            Assert.Equal(project, configured.NewCodexFolder);
+            Assert.Equal(repository, configured.Claude?.Workspace);
             PumpUntil(() => workspaceExplorer.ChangedFiles.Any(change => change.Path == firstChange));
             Assert.DoesNotContain(workspaceExplorer.ChangedFiles, change => change.Path == changeA);
             view.Pause();
@@ -1526,6 +1538,7 @@ public sealed partial class DesktopEventsTests
             var publicSummary = "Reading first, then checking the tests." + new string('x', 1800) + " End of visible summary.";
             streams[DiscussionMember.Claude].Observe(new("thinking:fixture", publicSummary, IsReasoningSummary: true));
             streams[DiscussionMember.Claude].Observe(new("tool:test", "Bash", "failed", Command: "dotnet test", Failure: "Fixture command failed."));
+            streams[DiscussionMember.Claude].Observe(new("tool:later", "Read · Later.cs", "completed"));
             streams[DiscussionMember.Claude].Append("Partial **answer**");
             streams[DiscussionMember.Codex].Observe(new("tool:read", "Read · Other.cs", "completed"));
             streams[DiscussionMember.Codex].Append("Codex says");
@@ -1541,7 +1554,7 @@ public sealed partial class DesktopEventsTests
             var liveText = liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>()
                 .Where(block => block.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(block.Text))
                 .Select(block => block.Text!).ToArray();
-            Assert.Equal(["Read · Sample.cs", publicSummary, "Bash · failed", "dotnet test\nFixture command failed."], liveText);
+            Assert.Equal(["Read · Sample.cs", publicSummary, "Bash · failed", "dotnet test\nFixture command failed.", "Read · Later.cs · completed"], liveText);
             var codexLog = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
                 panel => Equals(panel.Header, "Activity") && !ReferenceEquals(panel, liveLog));
             Assert.True(codexLog.IsExpanded);
@@ -1549,8 +1562,26 @@ public sealed partial class DesktopEventsTests
                 text => text.IsEffectivelyVisible && text.Text == "Read · Other.cs · completed");
             var liveRow = liveLog.GetLogicalAncestors().OfType<Grid>().First(grid => grid.GetLogicalParent() is StackPanel { Name: "DiscussionTimeline" });
             var askStep = liveRow.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Ask about this step"));
-            askStep.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.Contains("Regarding this Claude step:\nBash", editor.Text);
+            void AskAboutToolDetails(Expander activity, Button ask)
+            {
+                var details = Assert.Single(activity.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                    block => block.Text == "dotnet test\nFixture command failed.");
+                Assert.True(details.Focus());
+                details.SelectionStart = 0;
+                details.SelectionEnd = "dotnet test".Length;
+                Assert.Equal("dotnet test", details.SelectedText);
+                Assert.True(ask.Focus());
+                Assert.Empty(details.SelectedText);
+                ask.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            void CheckDraft()
+            {
+                Assert.Contains("Regarding this Claude step:\nBash · failed", editor.Text);
+                Assert.DoesNotContain("Later.cs", editor.Text);
+                Assert.DoesNotContain("dotnet test", editor.Text);
+            }
+            AskAboutToolDetails(liveLog, askStep);
+            CheckDraft();
 
             // Codex finishes, Claude is paused: Codex's answer and Claude's partial text are both kept.
             replies[DiscussionMember.Codex].SetResult("Codex final answer");
@@ -1572,6 +1603,13 @@ public sealed partial class DesktopEventsTests
             savedLog.IsExpanded = true;
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
+            editor.Clear();
+            Pump(Task.Delay(200));
+            var savedAsk = Assert.Single(savedLog.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Ask about selected step"));
+            AskAboutToolDetails(savedLog, savedAsk);
+            CheckDraft();
+            Pump(view.PendingSaves);
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
         }
