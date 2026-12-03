@@ -2313,8 +2313,9 @@ public sealed partial class DesktopEventsTests
         Assert.All(live.Children, child => Assert.True(child.IsVisible));
 
         var formatted = new MarkdownView();
-        formatted.Show("First **paragraph**.\n\nSecond paragraph.\n\nThird should stay unselected.");
-        var window = new Window { Content = formatted, Width = 420, Height = 230 };
+        formatted.Show("First **paragraph**.\n\nSecond paragraph.");
+        var composer = new TextBox();
+        var window = new Window { Content = new StackPanel { Children = { formatted, composer } }, Width = 420, Height = 230 };
         try
         {
             window.Show();
@@ -2322,9 +2323,9 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => paragraphs.All(part => part.Bounds.Height > 0));
             using var pointer = new Pointer(9, PointerType.Mouse, isPrimary: true);
             var first = paragraphs[0];
-            var last = paragraphs[2];
+            var last = paragraphs[1];
             var start = first.TranslatePoint(new Point(first.TextLayout.HitTestTextPosition(6).X, first.Bounds.Height / 2), window)!.Value;
-            var end = last.TranslatePoint(new Point(0, last.Bounds.Height / 2), window)!.Value;
+            var end = last.TranslatePoint(new Point(last.TextLayout.HitTestTextPosition(16).X, last.Bounds.Height / 2), window)!.Value;
             first.RaiseEvent(new PointerPressedEventArgs(first, pointer, window, start, 0,
                 new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
             first.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, first, pointer, window, end, 1,
@@ -2332,13 +2333,35 @@ public sealed partial class DesktopEventsTests
             formatted.RaiseEvent(new PointerReleasedEventArgs(formatted, pointer, window, end, 2,
                 new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
             Assert.True(formatted.HasSelection);
-            Assert.Equal("paragraph.\nSecond paragraph.", formatted.SelectedExcerpt?.TrimEnd());
+            const string selected = "paragraph.\nSecond paragraph";
+            Assert.Equal(selected, formatted.SelectedExcerpt);
             Assert.Contains(first.Inlines!, inline => inline is Avalonia.Controls.Documents.Span);
-            formatted.Show("First **paragraph**.\n\nSecond paragraph.\n\nThird should stay unselected.\n\nA streamed addition.");
-            Assert.Equal("paragraph.\nSecond paragraph.", formatted.SelectedExcerpt?.TrimEnd());
+
+            string? copied = null;
+            formatted.AddHandler(SelectableTextBlock.CopyingToClipboardEvent, (_, e) =>
+            {
+                copied = formatted.SelectedExcerpt;
+                e.Handled = true;
+            });
+            first.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.C, KeyModifiers = KeyModifiers.Control });
+            Assert.Equal(selected, copied);
+
+            const string streamed = "First **paragraph**.\n\nSecond paragraph. This line grew.\n\nA streamed addition.";
+            formatted.Show(streamed);
+            var rebuilt = Assert.Single(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "Second paragraph. This line grew.");
+            Assert.NotSame(last, rebuilt);
+            Assert.Equal("Second paragraph", rebuilt.SelectedText);
+            Assert.Contains(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "A streamed addition.");
+            Assert.Equal(selected, formatted.SelectedExcerpt);
+
+            Assert.True(composer.Focus());
+            formatted.Show(streamed + "\n\nA second streamed addition.");
+            Assert.Contains(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "A second streamed addition.");
+            Assert.True(composer.IsFocused);
+            Assert.Equal(selected, formatted.SelectedExcerpt);
+
             formatted.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
             Assert.False(formatted.HasSelection);
-            Assert.Contains(formatted.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == "A streamed addition.");
         }
         finally { window.Close(); }
     }

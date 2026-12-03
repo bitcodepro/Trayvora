@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.VisualTree;
 
 namespace VoiceAgent.Desktop;
@@ -10,20 +11,21 @@ namespace VoiceAgent.Desktop;
 internal sealed partial class MarkdownView
 {
     private sealed record SelectionPart(SelectableTextBlock Block, string Text);
+    private readonly record struct SelectionRange(int First, int From, int Last, int To);
     private SelectionPart[] _selectable = [];
     private IPointer? _selectionPointer;
     private int _startPart = -1;
     private int _startCharacter;
     private bool _draggedAcrossParts;
     private string? _acrossText;
-    private string? _deferredText;
+    private SelectionRange? _range;
 
     internal string? SelectedExcerpt => Nonempty(_selectBox?.SelectedText) ?? _acrossText ??
         Nonempty(SelectableParts().FirstOrDefault(part => part.Block.IsFocused)?.Block.SelectedText);
 
     private static string? Nonempty(string? text) => string.IsNullOrEmpty(text) ? null : text;
 
-    private IEnumerable<SelectionPart> SelectableParts() => this.GetVisualDescendants().OfType<SelectableTextBlock>()
+    private IEnumerable<SelectionPart> SelectableParts() => this.GetLogicalDescendants().OfType<SelectableTextBlock>()
         .Where(block => block.IsEffectivelyVisible)
         .Select(block => new SelectionPart(block, (block.Inlines is { Count: > 0 } inlines ? inlines.Text : block.Text) ?? ""))
         .Where(part => part.Text.Length > 0);
@@ -34,7 +36,7 @@ internal sealed partial class MarkdownView
         {
             if (Selecting || args.GetCurrentPoint(this).Properties.PointerUpdateKind != PointerUpdateKind.LeftButtonPressed ||
                 args.Source is not Visual source) return;
-            ClearFormattedSelection(flush: false);
+            ClearFormattedSelection();
             var block = source as SelectableTextBlock ?? source.GetVisualAncestors().OfType<SelectableTextBlock>().FirstOrDefault();
             _selectable = SelectableParts().ToArray();
             _startPart = Array.FindIndex(_selectable, part => ReferenceEquals(part.Block, block));
@@ -62,13 +64,8 @@ internal sealed partial class MarkdownView
         AddHandler(PointerReleasedEvent, (_, args) =>
         {
             if (args.Pointer != _selectionPointer || args.InitialPressMouseButton != MouseButton.Left) return;
-            _selectionPointer = null;
-            _startPart = -1;
-            if (_draggedAcrossParts)
-            {
-                args.Pointer.Capture(null);
-                args.Handled = true;
-            }
+            StopSelectionGesture();
+            if (_draggedAcrossParts) args.Handled = true;
             if (_acrossText is null) ClearFormattedSelection();
         }, RoutingStrategies.Tunnel, handledEventsToo: true);
 
@@ -80,18 +77,19 @@ internal sealed partial class MarkdownView
                 ClearFormattedSelection();
                 args.Handled = true;
             }
-            else if (args.KeyModifiers == KeyModifiers.Control && args.Key is Key.C or Key.Insert &&
-                TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            else if (args.KeyModifiers == KeyModifiers.Control && args.Key is Key.C or Key.Insert)
             {
                 args.Handled = true;
-                await clipboard.SetTextAsync(selection);
+                var copying = new RoutedEventArgs(SelectableTextBlock.CopyingToClipboardEvent);
+                RaiseEvent(copying);
+                if (!copying.Handled && TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+                    await clipboard.SetTextAsync(selection);
             }
         }, RoutingStrategies.Tunnel);
         PointerCaptureLost += (_, args) =>
         {
             if (!ReferenceEquals(args.Source, this) || _selectionPointer is null) return;
-            _selectionPointer = null;
-            _startPart = -1;
+            StopSelectionGesture();
             if (_acrossText is null) ClearFormattedSelection();
         };
     }
@@ -124,33 +122,75 @@ internal sealed partial class MarkdownView
 
     private void SelectRange(int endPart, int end)
     {
-        var (first, from, last, to) = _startPart < endPart || _startPart == endPart && _startCharacter <= end
-            ? (_startPart, _startCharacter, endPart, end)
-            : (endPart, end, _startPart, _startCharacter);
+        var range = _startPart < endPart || _startPart == endPart && _startCharacter <= end
+            ? new SelectionRange(_startPart, _startCharacter, endPart, end)
+            : new SelectionRange(endPart, end, _startPart, _startCharacter);
+        _range = range;
+        _acrossText = TextInRange(range);
+        PaintSelection(range);
+    }
+
+    private string? TextInRange(SelectionRange range)
+    {
+        if (range.Last >= _selectable.Length || range.From > _selectable[range.First].Text.Length ||
+            range.To > _selectable[range.Last].Text.Length) return null;
         var selected = new List<string>();
+        for (var index = range.First; index <= range.Last; index++)
+        {
+            var text = _selectable[index].Text;
+            var start = index == range.First ? range.From : 0;
+            var end = index == range.Last ? range.To : text.Length;
+            selected.Add(text[start..end]);
+        }
+        return Nonempty(string.Join("\n", selected));
+    }
+
+    private void PaintSelection(SelectionRange? range)
+    {
         for (var index = 0; index < _selectable.Length; index++)
         {
             var part = _selectable[index];
-            var start = index == first ? from : 0;
-            var finish = index == last ? to : part.Text.Length;
-            part.Block.SelectionStart = index >= first && index <= last ? start : 0;
-            part.Block.SelectionEnd = index >= first && index <= last ? finish : 0;
-            if (index >= first && index <= last) selected.Add(part.Text[start..finish]);
+            if (range is { } selected && index >= selected.First && index <= selected.Last)
+            {
+                part.Block.SelectionStart = index == selected.First ? selected.From : 0;
+                part.Block.SelectionEnd = index == selected.Last ? selected.To : part.Text.Length;
+            }
+            else part.Block.SelectionStart = part.Block.SelectionEnd = 0;
         }
-        _acrossText = Nonempty(string.Join("\n", selected));
     }
 
-    private void ClearFormattedSelection(bool flush = true)
+    private void RefreshFormattedSelection(bool appended)
     {
-        if (_draggedAcrossParts)
-            foreach (var part in _selectable) part.Block.SelectionStart = part.Block.SelectionEnd = 0;
-        _draggedAcrossParts = false;
-        _acrossText = null;
+        if (_selectionPointer is null && _range is null) return;
+        var previous = _selectable;
+        _selectable = SelectableParts().ToArray();
+
+        if (_selectionPointer is not null &&
+            (!appended || _startPart >= _selectable.Length || !_selectable[_startPart].Text.StartsWith(previous[_startPart].Text, StringComparison.Ordinal)))
+            StopSelectionGesture();
+
+        if (_range is not { } range) return;
+        // The same coordinates must still select the same text. If a Markdown reparse moved the text,
+        // keep the original copy payload and remove any misleading highlight.
+        if (!appended || TextInRange(range) != _acrossText) _range = null;
+        PaintSelection(_range);
+    }
+
+    private void StopSelectionGesture()
+    {
+        var pointer = _selectionPointer;
         _selectionPointer = null;
         _startPart = -1;
+        if (pointer?.Captured == this) pointer.Capture(null);
+    }
+
+    private void ClearFormattedSelection()
+    {
+        if (_range is not null) PaintSelection(null);
+        _draggedAcrossParts = false;
+        _acrossText = null;
+        _range = null;
+        StopSelectionGesture();
         _selectable = [];
-        if (!flush || _deferredText is not { } latest) return;
-        _deferredText = null;
-        Show(latest);
     }
 }

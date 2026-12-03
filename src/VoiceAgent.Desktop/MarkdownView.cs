@@ -82,9 +82,8 @@ internal sealed partial class MarkdownView : StackPanel
             selected.Foreground = Appearance.Brush(chat);
             selected.FontSize = size;
         }
-        var text = _deferredText ?? _text;
-        ClearFormattedSelection(flush: false);
-        _deferredText = null;
+        var text = _text;
+        ClearFormattedSelection();
         _text = null;
         Truncate(0);
         if (text is not null) Show(text);
@@ -211,13 +210,9 @@ internal sealed partial class MarkdownView : StackPanel
 
     public void Show(string text)
     {
-        if (_acrossText is not null || _selectionPointer is not null)
-        {
-            _deferredText = text;
-            return;
-        }
-        _deferredText = null;
         if (text == _text) return;
+        var appended = _range is null && _selectionPointer is null ||
+            _text is null || text.StartsWith(_text, StringComparison.Ordinal);
         _text = text;
         _plain = null;
         var document = Markdown.Parse(text, Pipeline);
@@ -245,6 +240,7 @@ internal sealed partial class MarkdownView : StackPanel
             index++;
         }
         Truncate(index);
+        RefreshFormattedSelection(appended);
     }
 
     private void UpdateSelection(TextBox box, string plain)
@@ -284,7 +280,13 @@ internal sealed partial class MarkdownView : StackPanel
     {
         while (_blocks.Count > count)
         {
-            Children.Remove(_blocks[^1].Control);
+            var block = _blocks[^1].Control;
+            if (_acrossText is not null && block.IsKeyboardFocusWithin)
+            {
+                Focusable = true;
+                Focus();
+            }
+            Children.Remove(block);
             _blocks.RemoveAt(_blocks.Count - 1);
         }
     }

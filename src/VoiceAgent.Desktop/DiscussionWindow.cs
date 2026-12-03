@@ -2624,7 +2624,7 @@ internal sealed partial class DiscussionWindow(
         if (grew)
         {
             UpdateWorkbenchActivity();
-            ScrollToEnd();
+            if (!_live.Values.Any(bubble => bubble.View.HasSelection)) ScrollToEnd();
         }
     }
 
