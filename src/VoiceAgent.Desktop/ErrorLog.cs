@@ -47,18 +47,34 @@ internal static class ErrorLog
             if (details.Length > MaxDetails) details = details[..MaxDetails] + "\n…";
             var entry = new ErrorEntry(DateTimeOffset.Now, where ?? Origin(error), context is null ? null : Redact(context), error.GetType().Name,
                 Redact(Innermost(error).Message), details);
-            lock (Gate)
-            {
-                var file = File;
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                if (System.IO.File.Exists(file) && new FileInfo(file).Length > MaxBytes) Rewrite(file, Read(file).Take(200));
-                // Old entries go even if the Error log page is never opened (checked at most once an hour).
-                if (DateTimeOffset.Now - _pruned > TimeSpan.FromHours(1)) PruneLocked(file);
-                System.IO.File.AppendAllText(file, JsonSerializer.Serialize(entry) + "\n");
-            }
-            Changed?.Invoke();
+            Append(entry);
         }
         catch (Exception) { }
+    }
+
+    /// <summary>Records a failure without serializing its message, inner errors, or stack trace.</summary>
+    internal static void WriteCode(Exception error, string where, string stage)
+    {
+        try
+        {
+            Append(new ErrorEntry(DateTimeOffset.Now, where, stage, error.GetType().Name,
+                $"HRESULT 0x{error.HResult:X8}", ""));
+        }
+        catch (Exception) { }
+    }
+
+    private static void Append(ErrorEntry entry)
+    {
+        lock (Gate)
+        {
+            var file = File;
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            if (System.IO.File.Exists(file) && new FileInfo(file).Length > MaxBytes) Rewrite(file, Read(file).Take(200));
+            // Old entries go even if the Error log page is never opened (checked at most once an hour).
+            if (DateTimeOffset.Now - _pruned > TimeSpan.FromHours(1)) PruneLocked(file);
+            System.IO.File.AppendAllText(file, JsonSerializer.Serialize(entry) + "\n");
+        }
+        Changed?.Invoke();
     }
 
     /// <summary>Entries from the last 7 days, newest first; older ones are removed from the file.</summary>

@@ -16,6 +16,7 @@ internal sealed class HtmlPreview : NativeControlHost
     private const int MaxAssetBytes = 8 * 1024 * 1024;
     private const string Host = "trayvora-preview.invalid";
     private const string Page = "https://" + Host + "/index.html";
+    private const string PrepareProfile = "Prepare browser profile";
     private const string Policy = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
         + "base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
     private static readonly Dictionary<string, string> AssetTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -94,7 +95,7 @@ internal sealed class HtmlPreview : NativeControlHost
         var hwnd = CreateWindowEx(0, "STATIC", "", style, 0, 0, 0, 0, parent.Handle, 0, 0, 0);
         if (hwnd == 0)
         {
-            _status("Could not start the HTML preview. Use Open in browser.");
+            ReportFailure(new Win32Exception(Marshal.GetLastWin32Error()), "Create native host");
             return base.CreateNativeControlCore(parent);
         }
         var host = new PlatformHandle(hwnd, "HWND");
@@ -105,18 +106,22 @@ internal sealed class HtmlPreview : NativeControlHost
 
     private async Task InitializeAsync(IPlatformHandle host)
     {
+        var stage = PrepareProfile;
         try
         {
             var profile = Path.Combine(AppearanceProfile.Directory, "html-preview-runtime");
             Directory.CreateDirectory(profile);
             profile = LocalActions.Workspace(profile);
+            stage = "Create WebView2 environment";
             var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
             if (!ReferenceEquals(_host, host)) return;
+            stage = "Create WebView2 controller";
             var options = environment.CreateCoreWebView2ControllerOptions();
             options.IsInPrivateModeEnabled = true;
             var controller = await environment.CreateCoreWebView2ControllerAsync(host.Handle, options);
             if (!ReferenceEquals(_host, host)) { controller.Close(); return; }
             _controller = controller;
+            stage = "Configure WebView2 preview";
             var web = controller.CoreWebView2;
             web.Settings.IsScriptEnabled = false;
             web.Settings.IsWebMessageEnabled = false;
@@ -157,8 +162,19 @@ internal sealed class HtmlPreview : NativeControlHost
             if (!ReferenceEquals(_host, host)) return;
             _controller?.Close();
             _controller = null;
-            _status("HTML preview requires the Microsoft Edge WebView2 Runtime. Use Open in browser.");
+            ReportFailure(error, stage);
         }
+    }
+
+    private void ReportFailure(Exception error, string stage)
+    {
+        ErrorLog.WriteCode(error, "HTML preview", stage);
+        _status(error switch
+        {
+            WebView2RuntimeNotFoundException => "HTML preview requires the Microsoft Edge WebView2 Runtime. Use Open in browser.",
+            _ when stage == PrepareProfile => "Could not prepare the HTML preview profile. Check folder write access or use Open in browser.",
+            _ => "Could not start the HTML preview. See Error log or use Open in browser.",
+        });
     }
 
     private void Serve(CoreWebView2Environment environment, CoreWebView2WebResourceRequestedEventArgs args)
@@ -209,7 +225,7 @@ internal sealed class HtmlPreview : NativeControlHost
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateWindowEx(uint exStyle, string type, string title, uint style, int x, int y,
         int width, int height, nint parent, nint menu, nint instance, nint parameter);
     [DllImport("user32.dll")]

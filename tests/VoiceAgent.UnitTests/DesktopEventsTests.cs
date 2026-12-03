@@ -16,6 +16,7 @@ using Xunit;
 
 namespace VoiceAgent.UnitTests;
 
+[Collection(ProcessEnvironmentCollection.Name)]
 public sealed partial class DesktopEventsTests
 {
     [Fact]
@@ -54,6 +55,7 @@ public sealed partial class DesktopEventsTests
                 VerifyDiscussionRename();
                 VerifyDiscussionFolders();
                 VerifyWorkbenchPreview();
+                VerifyHtmlPreviewProfileFailure();
                 VerifySettingsCategories();
                 VerifyAppearanceReload();
                 VerifyPrimaryButtonAppearance();
@@ -556,6 +558,56 @@ public sealed partial class DesktopEventsTests
         {
             view?.DisposeWorkbench();
             window.Close();
+            DeleteClosedWorkspace(folder);
+        }
+    }
+
+    private static void VerifyHtmlPreviewProfileFailure()
+    {
+        const string fragment = "<p>private preview fixture</p>";
+        const string settingsVariable = "VOICEAGENT_SETTINGS_DIR";
+        const string message = "Could not prepare the HTML preview profile. Check folder write access or use Open in browser.";
+        var previousSettings = Environment.GetEnvironmentVariable(settingsVariable);
+        var folder = Directory.CreateTempSubdirectory("trayvora-html-profile-");
+        var window = new Window { Width = 900, Height = 700 };
+        try
+        {
+            Environment.SetEnvironmentVariable(settingsVariable, folder.FullName);
+            File.WriteAllText(Path.Combine(folder.FullName, "html-preview-runtime"), "A file blocks directory creation.");
+            File.WriteAllText(Path.Combine(folder.FullName, "page.html"), fragment);
+
+            foreach (var inlineHtml in new[] { null, fragment })
+            {
+                var pane = new FilePreview("page.html", folder.FullName, null, _ => null, inlineHtml: inlineHtml);
+                window.Content = pane;
+                if (!window.IsVisible) window.Show();
+                IEnumerable<string?> Labels() => pane.GetLogicalDescendants().OfType<TextBlock>().Select(label => label.Text);
+                PumpUntil(() => Labels().Contains(message));
+                Assert.Contains(message, Labels());
+                Assert.DoesNotContain(Labels(), text => text?.Contains("requires the Microsoft Edge", StringComparison.Ordinal) == true);
+                Assert.True(WaitForButton(pane, "Open in browser").IsEnabled);
+                window.Content = null;
+            }
+
+            var entries = ErrorLog.Entries();
+            Assert.Equal(2, entries.Count);
+            Assert.All(entries, entry =>
+            {
+                Assert.Equal("HTML preview", entry.Where);
+                Assert.Equal("Prepare browser profile", entry.Context);
+                Assert.Equal("IOException", entry.Type);
+                Assert.Matches("^HRESULT 0x[0-9A-F]{8}$", entry.Message);
+                Assert.Empty(entry.Details);
+            });
+            var log = File.ReadAllText(ErrorLog.File);
+            Assert.DoesNotContain("trayvora-html-profile-", log);
+            Assert.DoesNotContain("private preview fixture", log);
+            Assert.DoesNotContain("page.html", log);
+        }
+        finally
+        {
+            window.Close();
+            Environment.SetEnvironmentVariable(settingsVariable, previousSettings);
             DeleteClosedWorkspace(folder);
         }
     }

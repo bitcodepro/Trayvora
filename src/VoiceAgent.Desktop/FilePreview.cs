@@ -431,8 +431,8 @@ internal sealed class FilePreview : Border, IDisposable
                 if (inlineHtml is not null)
                 {
                     snippet ??= HtmlPreview.Encode(inlineHtml);
-                    body.Content = new HtmlPreview(snippet, null, message => status.Text = message, () => CloseRequested?.Invoke());
                     status.Text = "Rendering HTML…";
+                    body.Content = new HtmlPreview(snippet, null, message => status.Text = message, () => CloseRequested?.Invoke());
                     source.IsVisible = unified.IsVisible = sideBySide.IsVisible = footerQuestions.IsVisible = false;
                     renderHtml.IsVisible = browser.IsVisible = browser.IsEnabled = true;
                     TrayvoraTheme.SetSelected(renderHtml, true);
@@ -455,11 +455,12 @@ internal sealed class FilePreview : Border, IDisposable
                 if (mode == PreviewMode.Source && !File.Exists(path) && !isImage) mode = PreviewMode.Unified;
                 if (mode != PreviewMode.Source || isImage)
                     foldAll.IsVisible = expandAll.IsVisible = lineNumber.IsVisible = goTo.IsVisible = false;
+                HtmlPreview? htmlPreview = null;
                 if (mode == PreviewMode.Html && canRender)
                 {
                     var html = await Task.Run(() => HtmlPreview.Read(path), ct);
                     if (ct.IsCancellationRequested) return;
-                    body.Content = new HtmlPreview(html, Path.GetDirectoryName(path), message => status.Text = message, () => CloseRequested?.Invoke());
+                    htmlPreview = new HtmlPreview(html, Path.GetDirectoryName(path), message => status.Text = message, () => CloseRequested?.Invoke());
                     version = "Rendering HTML…";
                     excerpt = "";
                 }
@@ -511,6 +512,7 @@ internal sealed class FilePreview : Border, IDisposable
                 var directory = Path.GetDirectoryName(path);
                 var display = workspace is null || directory is null ? directory : Path.GetRelativePath(workspace, directory);
                 status.Text = string.IsNullOrEmpty(display) || display == "." ? version : $"{display}  ·  {version}";
+                if (htmlPreview is not null) body.Content = htmlPreview;
                 ToolTip.SetTip(status, path);
                 choose.IsVisible = false;
                 image.Toolbar.IsVisible = isImage;
