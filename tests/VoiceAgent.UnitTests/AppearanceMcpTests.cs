@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using VoiceAgent.Desktop;
 using Xunit;
 
@@ -129,6 +132,116 @@ public sealed class AppearanceMcpTests
             }
         }
         finally { folder.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("transcribe_audio", "2", "\"2\"")]
+    [InlineData("synthesize_speech", "\"2\"", "2")]
+    public async Task StdioCancelsTheMatchingAudioRequestAndKeepsReading(string tool, string requestId, string otherId)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var timeout = TimeSpan.FromSeconds(5);
+        var folder = Directory.CreateTempSubdirectory("trayvora-audio-cancellation-");
+        using var input = new InteractiveInput();
+        using var output = new InteractiveOutput();
+        using var transport = new WaitingAudioTransport();
+        using var client = new HttpClient(transport);
+        var directory = folder.FullName;
+        new SpeechSettings(directory, directory).SaveKey("sk-synthetic-audio-mcp-fixture", cloud: true);
+        SettingsFile.Write(Path.Combine(directory, "playback.json"),
+            new PlaybackOptions(Cloud: true, KeySource: PlaybackKeySource.Recognition));
+        var server = Task.Run(() => AppearanceMcp.Run(directory, input, output, client));
+        try
+        {
+            input.Send("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""");
+            Assert.Equal("1", await output.NextId(timeout));
+            var arguments = tool == "transcribe_audio"
+                ? """{"audioBase64":"AQID","format":"wav"}""" : """{"text":"Fixture"}""";
+            input.Send($$$"""{"jsonrpc":"2.0","id":{{{requestId}}},"method":"tools/call","params":{"name":"{{{tool}}}","arguments":{{{arguments}}}}}""");
+            await transport.Started.Task.WaitAsync(timeout);
+
+            input.Send($$$"""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":{{{otherId}}}}}""");
+            input.Send("""{"jsonrpc":"2.0","id":3,"method":"ping"}""");
+            Assert.Equal("3", await output.NextId(timeout));
+            Assert.False(transport.Cancelled.Task.IsCompleted);
+
+            input.Send($$$"""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":{{{requestId}}}}}""");
+            input.Send("""{"jsonrpc":"2.0","id":4,"method":"ping"}""");
+            await transport.Cancelled.Task.WaitAsync(timeout);
+            Assert.Equal("4", await output.NextId(timeout));
+
+            input.Finish();
+            await server.WaitAsync(timeout);
+            Assert.False(output.HasExtraResponse);
+        }
+        finally
+        {
+            input.Finish();
+            transport.Release.TrySetResult();
+            try { await server.WaitAsync(timeout); }
+            finally { folder.Delete(recursive: true); }
+        }
+    }
+
+    private sealed class InteractiveInput : TextReader
+    {
+        private readonly BlockingCollection<string> _lines = new();
+        private string _line = "";
+        private int _offset;
+
+        public void Send(string line) => _lines.Add(line + "\n");
+        public void Finish() => _lines.CompleteAdding();
+
+        public override int Read()
+        {
+            if (_offset == _line.Length)
+            {
+                if (!_lines.TryTake(out var next, Timeout.Infinite)) return -1;
+                _line = next;
+                _offset = 0;
+            }
+            return _line[_offset++];
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _lines.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class InteractiveOutput : TextWriter
+    {
+        private readonly Channel<string> _lines = Channel.CreateUnbounded<string>();
+        public override Encoding Encoding => Encoding.UTF8;
+        public override void WriteLine(string? value) => _lines.Writer.TryWrite(value!);
+        public bool HasExtraResponse => _lines.Reader.TryPeek(out _);
+
+        public async Task<string> NextId(TimeSpan timeout)
+        {
+            using var response = JsonDocument.Parse(await _lines.Reader.ReadAsync().AsTask().WaitAsync(timeout));
+            Assert.True(response.RootElement.TryGetProperty("result", out _));
+            return response.RootElement.GetProperty("id").GetRawText();
+        }
+    }
+
+    private sealed class WaitingAudioTransport : HttpMessageHandler
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            try { await Release.Task.WaitAsync(cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Cancelled.TrySetResult();
+                throw;
+            }
+            return new(System.Net.HttpStatusCode.OK) { Content = new StringContent("""{"text":"unexpected transcript"}""") };
+        }
     }
 
     private sealed class AudioTransport(string key) : HttpMessageHandler

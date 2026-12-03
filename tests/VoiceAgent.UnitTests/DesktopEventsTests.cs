@@ -2312,13 +2312,16 @@ public sealed partial class DesktopEventsTests
         Assert.Empty(live.GetLogicalDescendants().OfType<TextBox>());
         Assert.All(live.Children, child => Assert.True(child.IsVisible));
 
-        var formatted = new MarkdownView();
-        formatted.Show("First **paragraph**.\n\nSecond paragraph.");
+        var feed = new ChatFeed { Height = 360 };
         var composer = new TextBox();
-        var window = new Window { Content = new StackPanel { Children = { formatted, composer } }, Width = 420, Height = 230 };
+        var window = new Window { Content = new StackPanel { Children = { feed, composer } }, Width = 420, Height = 480 };
         try
         {
             window.Show();
+            feed.Begin("", "Codex");
+            feed.Update("First **paragraph**.\n\nSecond paragraph.");
+            var formatted = Assert.Single(feed.GetLogicalDescendants().OfType<MarkdownView>());
+            PumpUntil(() => formatted.Children.Count == 2);
             var paragraphs = formatted.GetLogicalDescendants().OfType<SelectableTextBlock>().ToArray();
             PumpUntil(() => paragraphs.All(part => part.Bounds.Height > 0));
             using var pointer = new Pointer(9, PointerType.Mouse, isPrimary: true);
@@ -2360,8 +2363,11 @@ public sealed partial class DesktopEventsTests
             Assert.True(composer.IsFocused);
             Assert.Equal(selected, formatted.SelectedExcerpt);
 
-            formatted.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            feed.Update("The **final answer**.\n\nOnly the current text is visible.");
+            feed.Finish(null);
             Assert.False(formatted.HasSelection);
+            Assert.Null(formatted.SelectedExcerpt);
+            Assert.Equal("The final answer.\n\nOnly the current text is visible.", formatted.CopyText.Trim());
         }
         finally { window.Close(); }
     }

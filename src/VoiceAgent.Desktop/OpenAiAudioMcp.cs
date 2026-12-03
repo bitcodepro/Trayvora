@@ -52,8 +52,9 @@ internal static class OpenAiAudioMcp
         },
     ];
 
-    internal static async Task<object> CallAsync(string directory, string tool, JsonElement args, HttpClient? client)
+    internal static async Task<object> CallAsync(string directory, string tool, JsonElement args, HttpClient? client, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("OpenAI audio settings require Windows.");
         var speech = new SpeechSettings(directory, Path.Combine(directory, "..", "models")).Current;
         if (tool == Transcribe)
@@ -65,7 +66,7 @@ internal static class OpenAiAudioMcp
                 throw new ArgumentException("Use a two-letter language code or omit language.");
             using var audio = OpenAudio(args, out var format);
             var recognizer = new OpenAiTranscriber(SpeechSettings.CloudModels[speech.Remote], SpeechSettings.UnprotectKey(speech.ProtectedKey), client);
-            var text = await recognizer.TranscribeFileAsync(audio, $"recording.{format}", Mime(format), language, CancellationToken.None);
+            var text = await recognizer.TranscribeFileAsync(audio, $"recording.{format}", Mime(format), language, cancellationToken);
             return new { structuredContent = new { text }, content = new[] { new { type = "text", text } } };
         }
 
@@ -75,9 +76,9 @@ internal static class OpenAiAudioMcp
         var input = OptionalString(args, "text") ?? "";
         var outputFormat = OptionalString(args, "format") ?? "mp3";
         using var rendered = await new OpenAiSpeechOutput(SpeechSettings.UnprotectKey(key), client)
-            .GenerateAsync(input, playback.OpenAiVoice, playback.OpenAiSpeed, CancellationToken.None, outputFormat);
+            .GenerateAsync(input, playback.OpenAiVoice, playback.OpenAiSpeed, cancellationToken, outputFormat);
         var audioData = new byte[checked((int)rendered.Length)];
-        await rendered.ReadExactlyAsync(audioData);
+        await rendered.ReadExactlyAsync(audioData, cancellationToken);
         var mimeType = Mime(outputFormat);
         var data = Convert.ToBase64String(audioData);
         return new

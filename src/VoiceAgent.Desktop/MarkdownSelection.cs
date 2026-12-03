@@ -170,10 +170,9 @@ internal sealed partial class MarkdownView
             StopSelectionGesture();
 
         if (_range is not { } range) return;
-        // The same coordinates must still select the same text. If a Markdown reparse moved the text,
-        // keep the original copy payload and remove any misleading highlight.
-        if (!appended || TextInRange(range) != _acrossText) _range = null;
-        PaintSelection(_range);
+        // The copy payload is valid only while the same text is highlighted.
+        if (appended && TextInRange(range) == _acrossText) PaintSelection(range);
+        else ClearFormattedSelection();
     }
 
     private void StopSelectionGesture()

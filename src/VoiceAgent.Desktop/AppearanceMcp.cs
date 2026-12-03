@@ -28,28 +28,28 @@ internal static class AppearanceMcp
     internal static void Run(string directory, TextReader input, TextWriter output, HttpClient? audioClient = null)
     {
         string? version = null;
+        var audio = new AudioRequests(directory, output, audioClient);
         var buffer = new StringBuilder();
         while (true)
         {
             var ch = input.Read();
-            if (ch < 0) return;
+            if (ch < 0) break;
             if (ch != '\n')
             {
-                if (buffer.Length == MaxLine) return;
+                if (buffer.Length == MaxLine) break;
                 buffer.Append((char)ch);
                 continue;
             }
             if (buffer.Length == 0) continue;
             var request = buffer.ToString();
             buffer.Clear();
-            var response = Handle(directory, request, ref version, audioClient);
-            if (response is null) continue;
-            output.WriteLine(JsonSerializer.Serialize(response, Output));
-            output.Flush();
+            var response = Handle(directory, request, ref version, audio);
+            if (response is not null) audio.Write(response);
         }
+        audio.Drain();
     }
 
-    private static object? Handle(string directory, string request, ref string? version, HttpClient? audioClient)
+    private static object? Handle(string directory, string request, ref string? version, AudioRequests audio)
     {
         JsonElement? id = null;
         try
@@ -59,10 +59,14 @@ internal static class AppearanceMcp
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("method", out var method) ||
                 method.ValueKind != JsonValueKind.String || !root.TryGetProperty("jsonrpc", out var protocol) || protocol.ValueKind != JsonValueKind.String ||
                 protocol.GetString() != "2.0") return Error(null, -32600, "Invalid request.");
-            if (!root.TryGetProperty("id", out var requestId)) return null;
+            root.TryGetProperty("params", out var args);
+            if (!root.TryGetProperty("id", out var requestId))
+            {
+                if (method.GetString() == "notifications/cancelled") audio.Cancel(args);
+                return null;
+            }
             if (requestId.ValueKind is not (JsonValueKind.String or JsonValueKind.Number)) return Error(null, -32600, "Invalid request ID.");
             id = requestId.Clone();
-            root.TryGetProperty("params", out var args);
             object result;
             switch (method.GetString())
             {
@@ -83,15 +87,24 @@ internal static class AppearanceMcp
                     result = Tools();
                     break;
                 case "tools/call" when version is not null:
-                    result = Call(directory, args, audioClient);
+                    var tool = String(args, "name");
+                    if (tool is OpenAiAudioMcp.Transcribe or OpenAiAudioMcp.Speak)
+                    {
+                        if (!args.TryGetProperty("arguments", out var arguments)) result = ToolError("Provide audio arguments.");
+                        else if (audio.TryStart(id.Value, tool, arguments)) return null;
+                        else result = ToolError("Too many pending audio requests or the request ID is already active.");
+                    }
+                    else result = CallAppearance(directory, tool, args);
                     break;
                 default:
                     return Error(id, -32601, "Method not found.");
             }
-            return new { jsonrpc = "2.0", id, result };
+            return Success(id.Value, result);
         }
         catch (JsonException) { return Error(id, -32700, "Invalid JSON."); }
     }
+
+    private static object Success(JsonElement id, object result) => new { jsonrpc = "2.0", id, result };
 
     private static object Error(JsonElement? id, int code, string message) =>
         new { jsonrpc = "2.0", id, error = new { code, message } };
@@ -135,33 +148,115 @@ internal static class AppearanceMcp
         }.Concat(OpenAiAudioMcp.Tools()).ToArray(),
     };
 
-    private static object Call(string directory, JsonElement parameters, HttpClient? audioClient)
+    private static object CallAppearance(string directory, string? tool, JsonElement parameters)
     {
         try
         {
-            var tool = String(parameters, "name");
             if (tool == Get) return Result(Describe(directory));
-            if (tool is OpenAiAudioMcp.Transcribe or OpenAiAudioMcp.Speak)
-            {
-                if (!parameters.TryGetProperty("arguments", out var audioArgs)) throw new ArgumentException("Provide audio arguments.");
-                return Task.Run(() => OpenAiAudioMcp.CallAsync(directory, tool, audioArgs, audioClient)).GetAwaiter().GetResult();
-            }
             if (tool != Set) throw new ArgumentException("Unknown tool.");
             if (!parameters.TryGetProperty("arguments", out var patch)) throw new ArgumentException("Provide appearance settings.");
             _ = AppearanceProfile.Update(directory, current => Patch(current, patch), agent: true);
             return Result(Describe(directory));
         }
-        catch (Exception error) when (error is FormatException or System.Security.Cryptography.CryptographicException)
+        catch (Exception error) when (IsToolError(error)) { return ToolError(error.Message); }
+    }
+
+    private static bool IsToolError(Exception error) =>
+        error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException;
+
+    private static object ToolError(string text) => new { isError = true, content = new[] { new { type = "text", text } } };
+
+    private sealed class AudioRequests(string directory, TextWriter output, HttpClient? client)
+    {
+        private const int MaxPending = 4;
+        private readonly object _gate = new();
+        private readonly Dictionary<(JsonValueKind Kind, string Value), PendingAudio> _pending = new();
+
+        private sealed class PendingAudio
         {
-            return new { isError = true, content = new[] { new { type = "text", text = "Invalid audio encoding or unreadable saved API key." } } };
+            public CancellationTokenSource Stop { get; } = new();
+            public Task Completion { get; set; } = Task.CompletedTask;
+            public Task Cancellation { get; set; } = Task.CompletedTask;
         }
-        catch (HttpRequestException)
+
+        private static (JsonValueKind Kind, string Value) Key(JsonElement id) =>
+            (id.ValueKind, id.ValueKind == JsonValueKind.String ? id.GetString()! : id.GetRawText());
+
+        public bool TryStart(JsonElement id, string tool, JsonElement arguments)
         {
-            return new { isError = true, content = new[] { new { type = "text", text = "Could not connect to OpenAI Audio." } } };
+            var key = Key(id);
+            lock (_gate)
+            {
+                if (_pending.Count >= MaxPending || _pending.ContainsKey(key)) return false;
+                var request = new PendingAudio();
+                var args = arguments.Clone();
+                _pending.Add(key, request);
+                // File loading and HTTP must leave the stdin reader free to receive notifications.
+                request.Completion = Task.Run(() => RunAsync(id, key, tool, args, request));
+                return true;
+            }
         }
-        catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+
+        public void Cancel(JsonElement args)
         {
-            return new { isError = true, content = new[] { new { type = "text", text = error.Message } } };
+            if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty("requestId", out var id) ||
+                id.ValueKind is not (JsonValueKind.String or JsonValueKind.Number)) return;
+            lock (_gate)
+                if (_pending.TryGetValue(Key(id), out var request) && !request.Stop.IsCancellationRequested)
+                    request.Cancellation = request.Stop.CancelAsync();
+        }
+
+        private async Task RunAsync(JsonElement id, (JsonValueKind Kind, string Value) key, string tool, JsonElement args, PendingAudio request)
+        {
+            try
+            {
+                var result = await CallAudioAsync(tool, args, request.Stop.Token);
+                request.Stop.Token.ThrowIfCancellationRequested();
+                var response = JsonSerializer.Serialize(Success(id, result), Output);
+                lock (_gate)
+                    if (!request.Stop.IsCancellationRequested) WriteLine(response);
+            }
+            catch (OperationCanceledException) when (request.Stop.IsCancellationRequested) { }
+            catch (IOException) { /* The client closed stdout before reading the reply. */ }
+            finally
+            {
+                Task cancellation;
+                lock (_gate)
+                {
+                    _pending.Remove(key);
+                    cancellation = request.Cancellation;
+                }
+                try { await cancellation; }
+                finally { request.Stop.Dispose(); }
+            }
+        }
+
+        private async Task<object> CallAudioAsync(string tool, JsonElement args, CancellationToken cancellationToken)
+        {
+            try { return await OpenAiAudioMcp.CallAsync(directory, tool, args, client, cancellationToken); }
+            catch (Exception error) when (error is FormatException or System.Security.Cryptography.CryptographicException)
+            { return ToolError("Invalid audio encoding or unreadable saved API key."); }
+            catch (HttpRequestException) { return ToolError("Could not connect to OpenAI Audio."); }
+            catch (Exception error) when (IsToolError(error)) { return ToolError(error.Message); }
+        }
+
+        public void Write(object response)
+        {
+            var line = JsonSerializer.Serialize(response, Output);
+            lock (_gate) WriteLine(line);
+        }
+
+        private void WriteLine(string line)
+        {
+            output.WriteLine(line);
+            output.Flush();
+        }
+
+        public void Drain()
+        {
+            Task[] tasks;
+            lock (_gate) tasks = _pending.Values.Select(request => request.Completion).ToArray();
+            Task.WhenAll(tasks).GetAwaiter().GetResult();
         }
     }
 
