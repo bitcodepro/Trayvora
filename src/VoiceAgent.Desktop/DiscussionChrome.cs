@@ -135,9 +135,8 @@ internal sealed partial class DiscussionWindow
 
     private void OpenWorkspaceFolder()
     {
-        if (_explorer is not { } explorer) return;
         _showContextPanel?.Invoke();
-        _ = explorer.AddFoldersAsync();
+        _ = ChooseDiscussionWorkspaceAsync();
     }
 
     private void ToggleHeader()

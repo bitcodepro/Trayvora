@@ -446,7 +446,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
                 _thinkingMessage = item.TryGetProperty("message", out var started) && started.ValueKind == JsonValueKind.Object
                     ? Text(started, "id") ?? $"stream:{++_messageNumber}" : $"stream:{++_messageNumber}";
                 stream?.ConfirmReceipt();
-                stream?.Restart();
+                stream?.Restart(keepAsCommentary: !_liveTextPrecedesResult);
                 stream?.Activity(null, record: false);
                 break;
             case "content_block_start" when item.TryGetProperty("content_block", out var block) && block.ValueKind == JsonValueKind.Object:
@@ -479,7 +479,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
             if (_thinkingDeltas.Count >= 16) return;
             _thinkingDeltas[index] = summary = new();
         }
-        var count = Math.Min(text.Length, 1800 - summary.Length);
+        var count = Math.Min(text.Length, VoiceAgent.Codex.CodexActivity.MaxSummaryCharacters + 1 - summary.Length);
         if (count == 0) return;
         summary.Append(text.AsSpan(0, count));
         ObserveThinking(_thinkingMessage, index, summary.ToString());
@@ -497,7 +497,7 @@ internal sealed class ClaudeStreamParser(ReplyStream? stream)
         if (main && !_partial && Text(message, "id") is var id && id != _messageId)
         {
             _messageId = id;
-            stream?.Restart();
+            stream?.Restart(keepAsCommentary: !_liveTextPrecedesResult);
         }
         var messageId = Text(message, "id") ?? _thinkingMessage;
         foreach (var (block, index) in content.EnumerateArray().Select((block, index) => (block, index)))

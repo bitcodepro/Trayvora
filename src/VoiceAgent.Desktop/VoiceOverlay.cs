@@ -754,7 +754,8 @@ internal sealed class VoiceOverlay : Window
                     result = await _codex.RunAsync(message, new CodexOutput(stream.Append), ct, emergencyStop: stream.Emergency, chatId: room.CodexChatId,
                         useRevqora: room.UsesRevqora, attachments: files, onAccepted: stream.ConfirmReceipt, activity: new ReplyStream.ActivityReporter(stream.Observe),
                         answer: new ReplyStream.Reporter(stream.Replace), steer: callback => stream.Steer = callback, waitInQueue: true,
-                        beforeDispatch: stream.BeforeDispatch);
+                        beforeDispatch: stream.BeforeDispatch,
+                        workspaceDirectory: room.WorkspaceFolder is { } project ? LocalActions.Workspace(project) : null);
                 }
                 catch (Exception error) when (error is InvalidOperationException or ArgumentException or InvalidDataException or TimeoutException)
                 {

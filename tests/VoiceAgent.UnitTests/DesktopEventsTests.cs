@@ -16,6 +16,7 @@ using Xunit;
 
 namespace VoiceAgent.UnitTests;
 
+[Collection(ProcessEnvironmentCollection.Name)]
 public sealed partial class DesktopEventsTests
 {
     [Fact]
@@ -54,6 +55,7 @@ public sealed partial class DesktopEventsTests
                 VerifyDiscussionRename();
                 VerifyDiscussionFolders();
                 VerifyWorkbenchPreview();
+                VerifyHtmlPreviewProfileFailure();
                 VerifySettingsCategories();
                 VerifyAppearanceReload();
                 VerifyPrimaryButtonAppearance();
@@ -250,14 +252,10 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(Avalonia.Media.TextTrimming.CharacterEllipsis, titleCaption.TextTrimming);
             Assert.Equal(Avalonia.Layout.VerticalAlignment.Center, titleCaption.VerticalAlignment);
             Assert.Equal(room.Title, titleCaption.Text);
-            var context = Assert.Single(view.GetLogicalDescendants().OfType<Button>(),
-                button => Equals(button.Content, "Context") && button.IsEffectivelyVisible);
-            var activity = Assert.Single(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
             var workspaceExplorer = Assert.Single(view.GetLogicalDescendants().OfType<WorkspaceExplorer>());
-            activity.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.False(workspaceExplorer.IsEffectivelyVisible);
-            context.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.True(workspaceExplorer.IsEffectivelyVisible);
+            Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.IsEffectivelyVisible && text.Text == "Files");
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "Activity"));
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Control });
             Assert.True(Assert.Single(view.GetLogicalDescendants().OfType<TextBox>(), box =>
                 AutomationProperties.GetName(box) == "Search sessions and messages").IsFocused);
@@ -416,8 +414,70 @@ public sealed partial class DesktopEventsTests
                 image.Save(Path.Combine(folder.FullName, "new-image.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
             OpenFile("new-image.png");
             PumpUntil(() => view.GetLogicalDescendants().OfType<Image>().Any(image => image.Source is not null));
-            Assert.Contains(view.GetLogicalDescendants().OfType<Image>(), image => image.Source is not null);
+            var viewer = Assert.Single(view.GetLogicalDescendants().OfType<ImagePreview>());
+            var imageContent = Assert.IsType<Image>(viewer.Child);
+            Assert.NotNull(imageContent.Source);
+            WaitForButton(view, "Zoom in").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(imageContent.RenderTransform!.Value.M11 > 1);
+            var offset = imageContent.RenderTransform.Value.M31;
+            using (var pointer = new Pointer(21, PointerType.Mouse, isPrimary: true))
+            {
+                var center = viewer.Bounds.Center;
+                viewer.RaiseEvent(new PointerPressedEventArgs(viewer, pointer, viewer, center, 0,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
+                viewer.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, viewer, pointer, viewer, center + new Vector(15, 0), 1,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+                viewer.RaiseEvent(new PointerReleasedEventArgs(viewer, pointer, viewer, center, 2,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
+            }
+            Assert.True(imageContent.RenderTransform.Value.M31 > offset);
+            WaitForButton(view, "Fit image to view").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(1, imageContent.RenderTransform.Value.M11);
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+
+            var page = Path.Combine(folder.FullName, "preview.html");
+            File.WriteAllText(page, "<link rel='stylesheet' href='preview.css'><h1>Trayvora HTML test</h1>");
+            File.WriteAllText(Path.Combine(folder.FullName, "preview.css"), "h1 { color: rebeccapurple; }");
+            OpenFile("preview.html");
+            PumpUntil(() => view.GetLogicalDescendants().OfType<HtmlPreview>().Any());
+            var html = Assert.Single(view.GetLogicalDescendants().OfType<HtmlPreview>());
+            Assert.NotNull(html.Resource("https://trayvora-preview.invalid/index.html", "GET", asset: false));
+            Assert.Equal("text/css", html.Resource("https://trayvora-preview.invalid/preview.css", "GET", asset: true)?.Mime);
+            Assert.Null(html.Resource("https://example.test/preview.css", "GET", asset: true));
+            Assert.Null(html.Resource("https://trayvora-preview.invalid/%2e%2e%5cpreview.css", "GET", asset: true));
+            Assert.True(WaitForButton(view, "Open in browser").IsEnabled);
+            // Render through the installed browser in an interactive Windows session.
+            // Hosted CI still verifies the preview controls, content rules and packaged loader.
+            if (Environment.GetEnvironmentVariable("TRAYVORA_LIVE_WEBVIEW2") == "1")
+            {
+                Assert.True(HtmlPreview.IsRuntimeAvailable());
+                PumpUntil(() => view.GetLogicalDescendants().OfType<TextBlock>().Any(text => text.Text == "HTML preview"));
+                Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "HTML preview");
+            }
+            WaitForButton(view, "Source").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(source => source.Text.Contains("Trayvora HTML test")));
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<HtmlPreview>(), _ => true);
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            string? openedHtml = null;
+            var markdown = new MarkdownView { OpenHtml = code => openedHtml = code };
+            markdown.Show("```html\n<b>render me</b>\n```");
+            WaitForButton(markdown, "Preview HTML").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("<b>render me</b>", openedHtml);
+            const string fullDocument = "<!doctype html><html><body>Render this page</body></html>";
+            markdown.Show(fullDocument);
+            WaitForButton(markdown, "Preview HTML").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(fullDocument, openedHtml);
+            Assert.Equal(fullDocument, markdown.CopyText);
+            string? openedImage = null;
+            var imageReply = new MarkdownView
+            {
+                PreviewImage = image => FilePreview.ReadThumbnailAsync(image, folder.FullName, null),
+                OpenFile = path => openedImage = path,
+            };
+            imageReply.Show("[Generated image](new-image.png)");
+            WaitForButton(imageReply, "Generated image").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("new-image.png", openedImage);
+
             var viewMenu = view.GetLogicalDescendants().OfType<Menu>().Single().Items.OfType<MenuItem>()
                 .Single(item => Equals(item.Header, "View"));
             viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Light theme"))
@@ -458,6 +518,39 @@ public sealed partial class DesktopEventsTests
             Assert.True(nestedRow.IsEffectivelyVisible);
             Assert.True(nestedRow.IsExpanded);
             Assert.Same(firstChangeRow, FindFile("a.txt"));
+
+            var project = Directory.CreateDirectory(Path.Combine(folder.FullName, "project-workspace")).FullName;
+            var checkoutA = Directory.CreateDirectory(Path.Combine(project, "repo-a")).FullName;
+            var checkoutB = Directory.CreateDirectory(Path.Combine(project, "repo-b")).FullName;
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(checkoutA));
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(checkoutB));
+            var changeA = Path.Combine(checkoutA, "repo-a.txt");
+            var changeB = Path.Combine(checkoutB, "repo-b.txt");
+            File.WriteAllText(changeA, "A");
+            File.WriteAllText(changeB, "B");
+            var activeRoom = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            Pump(view.SetDiscussionWorkspaceAsync(activeRoom, project));
+            Assert.Equal(project, store.ReadRoom(activeRoom.Id).WorkspaceFolder);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Count == 2);
+            Assert.True(new HashSet<string> { changeA, changeB }.SetEquals(workspaceExplorer.ChangedFiles.Select(change => change.Path)));
+            Assert.Contains((changeA, checkoutA), workspaceExplorer.ChangedFiles);
+            Assert.Contains((changeB, checkoutB), workspaceExplorer.ChangedFiles);
+            // Codex is still queued to create a Desktop chat in A when the discussion moves to B.
+            activeRoom.CodexDesktop = true;
+            activeRoom.CodexChatId = Guid.Empty;
+            activeRoom.CodexWorkspace = activeRoom.NewCodexFolder = project;
+            activeRoom.NewCodexBindingId = Guid.NewGuid();
+            Pump(view.SetDiscussionWorkspaceAsync(activeRoom, repository));
+            Assert.Equal(repository, store.ReadRoom(activeRoom.Id).WorkspaceFolder);
+            var previousClaude = activeRoom.Claude?.Id;
+            WaitForButton(view, "New Claude chat").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => activeRoom.Claude is { } chat && chat.Id != previousClaude);
+            Pump(view.PendingSaves);
+            var configured = store.ReadRoom(activeRoom.Id);
+            Assert.Equal(project, configured.NewCodexFolder);
+            Assert.Equal(repository, configured.Claude?.Workspace);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Any(change => change.Path == firstChange));
+            Assert.DoesNotContain(workspaceExplorer.ChangedFiles, change => change.Path == changeA);
             view.Pause();
             Pump(view.PendingSaves);
         }
@@ -465,6 +558,56 @@ public sealed partial class DesktopEventsTests
         {
             view?.DisposeWorkbench();
             window.Close();
+            DeleteClosedWorkspace(folder);
+        }
+    }
+
+    private static void VerifyHtmlPreviewProfileFailure()
+    {
+        const string fragment = "<p>private preview fixture</p>";
+        const string settingsVariable = "VOICEAGENT_SETTINGS_DIR";
+        const string message = "Could not prepare the HTML preview profile. Check folder write access or use Open in browser.";
+        var previousSettings = Environment.GetEnvironmentVariable(settingsVariable);
+        var folder = Directory.CreateTempSubdirectory("trayvora-html-profile-");
+        var window = new Window { Width = 900, Height = 700 };
+        try
+        {
+            Environment.SetEnvironmentVariable(settingsVariable, folder.FullName);
+            File.WriteAllText(Path.Combine(folder.FullName, "html-preview-runtime"), "A file blocks directory creation.");
+            File.WriteAllText(Path.Combine(folder.FullName, "page.html"), fragment);
+
+            foreach (var inlineHtml in new[] { null, fragment })
+            {
+                var pane = new FilePreview("page.html", folder.FullName, null, _ => null, inlineHtml: inlineHtml);
+                window.Content = pane;
+                if (!window.IsVisible) window.Show();
+                IEnumerable<string?> Labels() => pane.GetLogicalDescendants().OfType<TextBlock>().Select(label => label.Text);
+                PumpUntil(() => Labels().Contains(message));
+                Assert.Contains(message, Labels());
+                Assert.DoesNotContain(Labels(), text => text?.Contains("requires the Microsoft Edge", StringComparison.Ordinal) == true);
+                Assert.True(WaitForButton(pane, "Open in browser").IsEnabled);
+                window.Content = null;
+            }
+
+            var entries = ErrorLog.Entries();
+            Assert.Equal(2, entries.Count);
+            Assert.All(entries, entry =>
+            {
+                Assert.Equal("HTML preview", entry.Where);
+                Assert.Equal("Prepare browser profile", entry.Context);
+                Assert.Equal("IOException", entry.Type);
+                Assert.Matches("^HRESULT 0x[0-9A-F]{8}$", entry.Message);
+                Assert.Empty(entry.Details);
+            });
+            var log = File.ReadAllText(ErrorLog.File);
+            Assert.DoesNotContain("trayvora-html-profile-", log);
+            Assert.DoesNotContain("private preview fixture", log);
+            Assert.DoesNotContain("page.html", log);
+        }
+        finally
+        {
+            window.Close();
+            Environment.SetEnvironmentVariable(settingsVariable, previousSettings);
             DeleteClosedWorkspace(folder);
         }
     }
@@ -1444,8 +1587,12 @@ public sealed partial class DesktopEventsTests
 
             // Text written so far appears before the agent finishes.
             streams[DiscussionMember.Claude].RecordStep("Read · Sample.cs");
-            streams[DiscussionMember.Claude].Observe(new("thinking:fixture", "Reading first, then checking the tests.", IsReasoningSummary: true));
+            var publicSummary = "Reading first, then checking the tests." + new string('x', 1800) + " End of visible summary.";
+            streams[DiscussionMember.Claude].Observe(new("thinking:fixture", publicSummary, IsReasoningSummary: true));
+            streams[DiscussionMember.Claude].Observe(new("tool:test", "Bash", "failed", Command: "dotnet test", Failure: "Fixture command failed."));
+            streams[DiscussionMember.Claude].Observe(new("tool:later", "Read · Later.cs", "completed"));
             streams[DiscussionMember.Claude].Append("Partial **answer**");
+            streams[DiscussionMember.Codex].Observe(new("tool:read", "Read · Other.cs", "completed"));
             streams[DiscussionMember.Codex].Append("Codex says");
             Pump(Task.Delay(250));
             Assert.Contains(view.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Inlines?.Any(inline => inline is Avalonia.Controls.Documents.Span) == true);
@@ -1453,17 +1600,41 @@ public sealed partial class DesktopEventsTests
             var reasoning = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
                 panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
             Assert.True(reasoning.IsExpanded);
-            Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(),
-                text => text.Text == "Reading first, then checking the tests.");
-            var liveLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => log.IsVisible && Equals(log.Header, "Work log"));
-            Assert.False(liveLog.IsExpanded);
-            liveLog.IsExpanded = true;
-            Assert.Contains(liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Read · Sample.cs");
-            liveLog.IsExpanded = false;
+            Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == publicSummary);
+            var liveLog = reasoning.GetLogicalAncestors().OfType<Expander>().Single(panel => Equals(panel.Header, "Activity"));
+            Assert.True(liveLog.IsExpanded);
+            var liveText = liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>()
+                .Where(block => block.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(block.Text))
+                .Select(block => block.Text!).ToArray();
+            Assert.Equal(["Read · Sample.cs", publicSummary, "Bash · failed", "dotnet test\nFixture command failed.", "Read · Later.cs · completed"], liveText);
+            var codexLog = Assert.Single(view.GetLogicalDescendants().OfType<Expander>(),
+                panel => Equals(panel.Header, "Activity") && !ReferenceEquals(panel, liveLog));
+            Assert.True(codexLog.IsExpanded);
+            Assert.Contains(codexLog.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                text => text.IsEffectivelyVisible && text.Text == "Read · Other.cs · completed");
             var liveRow = liveLog.GetLogicalAncestors().OfType<Grid>().First(grid => grid.GetLogicalParent() is StackPanel { Name: "DiscussionTimeline" });
             var askStep = liveRow.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "Ask about this step"));
-            askStep.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.Contains("Regarding this Claude step:\nRead · Sample.cs", editor.Text);
+            void AskAboutToolDetails(Expander activity, Button ask)
+            {
+                var details = Assert.Single(activity.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                    block => block.Text == "dotnet test\nFixture command failed.");
+                PumpUntil(() => TopLevel.GetTopLevel(details) == window && details.Bounds.Width > 0);
+                Assert.True(details.Focus());
+                details.SelectionStart = 0;
+                details.SelectionEnd = "dotnet test".Length;
+                Assert.Equal("dotnet test", details.SelectedText);
+                Assert.True(ask.Focus());
+                Assert.Empty(details.SelectedText);
+                ask.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            void CheckDraft()
+            {
+                Assert.Contains("Regarding this Claude step:\nBash · failed", editor.Text);
+                Assert.DoesNotContain("Later.cs", editor.Text);
+                Assert.DoesNotContain("dotnet test", editor.Text);
+            }
+            AskAboutToolDetails(liveLog, askStep);
+            CheckDraft();
 
             // Codex finishes, Claude is paused: Codex's answer and Claude's partial text are both kept.
             replies[DiscussionMember.Codex].SetResult("Codex final answer");
@@ -1474,19 +1645,32 @@ public sealed partial class DesktopEventsTests
             Assert.Equal("Codex final answer", messages[1].Text);
             Assert.Equal((DiscussionMember.Claude, "Partial **answer**", true), (messages[2].Sender, messages[2].Text, messages[2].Interrupted));
             Assert.DoesNotContain(messages, message => message.Failed);
-            Assert.Equal("Read · Sample.cs", messages[2].WorkLog);
+            Assert.StartsWith("Read · Sample.cs", messages[2].WorkLog);
+            Assert.Contains("Bash · failed", messages[2].WorkLog);
+            Assert.DoesNotContain("Fixture command failed", messages[2].WorkLog);
             Assert.Null(messages[2].Trace);
-            Assert.Contains(view.GetLogicalDescendants().OfType<Expander>(),
-                panel => panel.IsEffectivelyVisible && Equals(panel.Header, "Reasoning summary"));
-            var savedLog = view.GetLogicalDescendants().OfType<Expander>().Single(log => Equals(log.Header, "Work log"));
+            var savedLog = view.GetLogicalDescendants().OfType<Expander>()
+                .Single(log => Equals(log.Header, "Activity") && log.GetLogicalDescendants().OfType<SelectableTextBlock>()
+                    .Any(block => block.Text == "Read · Sample.cs"));
             Assert.False(savedLog.IsExpanded);
             savedLog.IsExpanded = true;
-            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Read · Sample.cs");
+            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
+            Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
+            editor.Clear();
+            var savedAsk = Assert.Single(savedLog.GetLogicalDescendants().OfType<Button>(),
+                button => Equals(button.Content, "Ask about selected step"));
+            AskAboutToolDetails(savedLog, savedAsk);
+            CheckDraft();
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
         }
         finally
         {
+            if (window.Content is DiscussionWindow view)
+            {
+                Pump(view.StopAndSaveAsync());
+                Pump(view.PendingSaves);
+            }
             window.Close();
             folder.Delete(recursive: true);
         }

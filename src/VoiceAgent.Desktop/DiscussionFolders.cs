@@ -427,6 +427,7 @@ internal sealed partial class DiscussionWindow
         public Button Primary { get; }
         public Button Delete { get; }
         public DiscussionRowKey Key => (DiscussionRowKey)Primary.Tag!;
+        public int Depth { get; set; }
 
         public DiscussionSidebarRow(Button primary, string deleteLabel)
         {
@@ -598,15 +599,67 @@ internal sealed partial class DiscussionWindow
                 ? _folderLayout.TopLevelSelection(_selectedDiscussionRows)
                 : [key];
             _discussionDrag = (keys, token);
-            try { await PerformDiscussionDragAsync(pressed, data, DragDropEffects.Move); }
+            try
+            {
+                ShowDiscussionMoveOutTargets(keys);
+                await PerformDiscussionDragAsync(pressed, data, DragDropEffects.Move);
+            }
             catch (InvalidOperationException error) { ErrorLog.Write(error, "Dragging a discussion"); }
-            finally { _discussionDrag = null; }
+            finally
+            {
+                _discussionDrag = null;
+                ClearDiscussionMoveOutTargets();
+            }
         }, RoutingStrategies.Bubble, handledEventsToo: true);
+    }
+
+    private sealed class DiscussionMoveOutTarget : Border;
+
+    private void ClearDiscussionMoveOutTargets()
+    {
+        foreach (var target in _roomRows.Children.OfType<DiscussionMoveOutTarget>().ToArray())
+            _roomRows.Children.Remove(target);
+    }
+
+    private void ShowDiscussionMoveOutTargets(DiscussionRowKey[] keys)
+    {
+        var sourceFolders = keys.Select(_folderLayout.ParentOf).Where(id => id != Guid.Empty).ToHashSet();
+        if (sourceFolders.Count == 0) return;
+        var rows = _roomRows.Children.OfType<DiscussionSidebarRow>().ToArray();
+        var boundaries = new List<(int Index, DiscussionSidebarRow Folder)>();
+        for (var index = 0; index < rows.Length; index++)
+        {
+            var row = rows[index];
+            if (!row.Key.IsFolder || !sourceFolders.Contains(row.Key.Id)) continue;
+            var after = index + 1;
+            while (after < rows.Length && rows[after].Depth > row.Depth) after++;
+            boundaries.Add((after, row));
+        }
+        foreach (var (index, row) in boundaries.OrderByDescending(item => item.Index).ThenBy(item => item.Folder.Depth))
+        {
+            var folder = _folderLayout.Folders[row.Key.Id];
+            if (!CanMoveDiscussion(keys, folder.Parent)) continue;
+            var label = "Drop outside " + folder.Name;
+            var target = new DiscussionMoveOutTarget
+            {
+                Margin = row.Margin, Padding = new Thickness(8, 5), CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1), BorderBrush = TrayvoraTheme.Border, Background = TrayvoraTheme.Surface,
+                Child = new TextBlock { Text = label, FontSize = 11, Foreground = RailText, TextTrimming = TextTrimming.CharacterEllipsis, IsHitTestVisible = false },
+            };
+            AutomationProperties.SetName(target, label);
+            ToolTip.SetTip(target, folder.Parent == Guid.Empty ? "Move to the session list" : "Move to " + _folderLayout.FolderPath(folder.Parent));
+            EnableDiscussionDrop(target, folder.Parent, active =>
+            {
+                target.Background = active ? RailSelected : TrayvoraTheme.Surface;
+                target.BorderBrush = active ? RailAccent : TrayvoraTheme.Border;
+            });
+            _roomRows.Children.Insert(index, target);
+        }
     }
 
     private void EnableDiscussionDrop(Button row, Guid destination)
     {
-        DragDrop.SetAllowDrop(row, true);
+        EnableDiscussionDrop(row, destination, Highlight);
         void Highlight(bool active)
         {
             if (active)
@@ -620,22 +673,27 @@ internal sealed partial class DiscussionWindow
                 row.ClearValue(BorderThicknessProperty);
             }
         }
+    }
+
+    private void EnableDiscussionDrop(Control target, Guid destination, Action<bool> highlight)
+    {
+        DragDrop.SetAllowDrop(target, true);
         DiscussionRowKey[]? Source(DragEventArgs args) => _discussionDrag is { } drag &&
             args.DataTransfer.TryGetValue(DiscussionDragFormat) == drag.Token ? drag.Rows : null;
         void Over(object? sender, DragEventArgs args)
         {
             if (Source(args) is not { } keys) return;
             var canMove = CanMoveDiscussion(keys, destination);
-            Highlight(canMove);
+            highlight(canMove);
             args.DragEffects = canMove ? DragDropEffects.Move : DragDropEffects.None;
             args.Handled = true;
         }
-        row.AddHandler(DragDrop.DragEnterEvent, Over);
-        row.AddHandler(DragDrop.DragOverEvent, Over);
-        row.AddHandler(DragDrop.DragLeaveEvent, (_, _) => Highlight(false));
-        row.AddHandler(DragDrop.DropEvent, (_, args) =>
+        target.AddHandler(DragDrop.DragEnterEvent, Over);
+        target.AddHandler(DragDrop.DragOverEvent, Over);
+        target.AddHandler(DragDrop.DragLeaveEvent, (_, _) => highlight(false));
+        target.AddHandler(DragDrop.DropEvent, (_, args) =>
         {
-            Highlight(false);
+            highlight(false);
             if (Source(args) is not { } keys) return;
             args.DragEffects = MoveDiscussions(keys, destination) ? DragDropEffects.Move : DragDropEffects.None;
             args.Handled = true;

@@ -49,6 +49,81 @@ internal sealed record WorkspaceGitStatus(IReadOnlyDictionary<string, string> Pa
         }
     }
 
+    internal static async Task<(WorkspaceGitStatus Status, Dictionary<string, string> Repositories)> ReadProjectAsync(
+        string workspace, CancellationToken token)
+    {
+        var status = await ReadAsync(workspace, token).ConfigureAwait(false);
+        var repositories = new Dictionary<string, string>(PathComparer);
+        try { workspace = LocalActions.Workspace(workspace); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { return (status, repositories); }
+
+        var roots = FindRepositories(workspace, token);
+        if (roots.Count == 0) return (status, repositories);
+        using var slots = new SemaphoreSlim(3);
+        var statuses = await Task.WhenAll(roots.Select(async root =>
+        {
+            await slots.WaitAsync(token).ConfigureAwait(false);
+            try { return (Root: root, Status: await ReadAsync(root, token).ConfigureAwait(false)); }
+            finally { slots.Release(); }
+        })).ConfigureAwait(false);
+        var paths = new Dictionary<string, string>(status.Paths, PathComparer);
+        foreach (var entry in statuses)
+        {
+            // An enclosing Git worktree can report an embedded checkout as one untracked directory.
+            // The nested status supplies the actual files, so omit that aggregate entry when it was read.
+            if (entry.Status.Detail is null)
+            {
+                RemoveUntrackedDirectory(paths, entry.Root);
+                RemoveUntrackedDirectory(paths, entry.Root + Path.DirectorySeparatorChar);
+            }
+            foreach (var change in entry.Status.Paths)
+            {
+                paths[change.Key] = change.Value;
+                repositories[change.Key] = entry.Root;
+            }
+        }
+
+        var detail = status.Detail is not null && statuses.All(entry => entry.Status.Detail is not null)
+            ? statuses[0].Status.Detail : null;
+        return (status with { Paths = paths, Detail = detail }, repositories);
+    }
+
+    private static void RemoveUntrackedDirectory(Dictionary<string, string> paths, string path)
+    {
+        if (paths.TryGetValue(path, out var code) && code == "??") paths.Remove(path);
+    }
+
+    private static List<string> FindRepositories(string workspace, CancellationToken token)
+    {
+        var roots = new List<string>();
+        var pending = new Queue<(string Path, int Depth)>();
+        pending.Enqueue((workspace, 0));
+        var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+        // Bound the initial scan for folders containing several checkouts.
+        var visited = 0;
+        while (pending.TryDequeue(out var folder) && roots.Count < 16 && ++visited <= 1200)
+        {
+            token.ThrowIfCancellationRequested();
+            var git = Path.Combine(folder.Path, ".git");
+            if (folder.Depth > 0 && (Directory.Exists(git) || File.Exists(git)))
+                roots.Add(folder.Path);
+            if (folder.Depth == 4) continue;
+            try
+            {
+                foreach (var child in Directory.EnumerateDirectories(folder.Path, "*", options))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (pending.Count + visited >= 1200) break;
+                    if (!string.Equals(Path.GetFileName(child), ".git", StringComparison.OrdinalIgnoreCase))
+                        pending.Enqueue((child, folder.Depth + 1));
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        return roots;
+    }
+
     private static WorkspaceGitStatus Empty(string detail, string? gitDirectory = null) =>
         new(new Dictionary<string, string>(PathComparer), detail, gitDirectory);
 

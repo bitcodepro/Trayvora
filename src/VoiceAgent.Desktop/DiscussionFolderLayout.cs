@@ -23,7 +23,7 @@ internal sealed record DiscussionFolderLayout(Dictionary<Guid, DiscussionFolder>
     public bool HasName(Guid parent, string name, Guid except = default) => Folders.Any(entry =>
         entry.Key != except && entry.Value.Parent == parent && string.Equals(entry.Value.Name, name, StringComparison.OrdinalIgnoreCase));
 
-    private Guid ParentOf(DiscussionRowKey row) =>
+    public Guid ParentOf(DiscussionRowKey row) =>
         row.IsFolder ? Folders.GetValueOrDefault(row.Id)?.Parent ?? Guid.Empty : FolderOf(row.Id);
 
     public DiscussionRowKey[] TopLevelSelection(HashSet<DiscussionRowKey> selected)

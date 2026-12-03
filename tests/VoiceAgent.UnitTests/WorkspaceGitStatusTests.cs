@@ -70,6 +70,52 @@ public sealed class WorkspaceGitStatusTests
         }
     }
 
+    [Fact]
+    public async Task ProjectInsideWorktreeIncludesModifiedFilesInASeparateCheckout()
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-enclosing-git-");
+        var root = folder.FullName;
+        var nested = Path.Combine(root, "project", "checkout");
+        try
+        {
+            await LocalActions.InitializeEmptyRepositoryAsync(root);
+            Directory.CreateDirectory(nested);
+            await LocalActions.InitializeEmptyRepositoryAsync(nested);
+            var project = Path.GetDirectoryName(nested)!;
+            var parentFile = Path.Combine(project, "parent.txt");
+            var childFile = Path.Combine(nested, "tracked.txt");
+            File.WriteAllText(parentFile, "parent change");
+            File.WriteAllText(childFile, "original");
+            var git = LocalActions.GitExecutable();
+            Assert.NotNull(await LocalActions.RunGitWithLimitAsync(git, nested, CancellationToken.None, 2_048,
+                "add", "--", "tracked.txt"));
+            Assert.NotNull(await LocalActions.RunGitWithLimitAsync(git, nested, CancellationToken.None, 2_048,
+                "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture baseline"));
+            File.WriteAllText(childFile, "changed inside nested checkout");
+            File.WriteAllText(Path.Combine(root, "outside.txt"), "outside selected project");
+
+            var (status, repositories) = await WorkspaceGitStatus.ReadProjectAsync(project, CancellationToken.None);
+
+            Assert.Null(status.Detail);
+            Assert.Equal(Path.Combine(root, ".git"), status.GitDirectory);
+            Assert.Equal(2, status.Paths.Count);
+            Assert.Equal("??", status.Paths[parentFile]);
+            Assert.Equal(" M", status.Paths[childFile]);
+            Assert.Equal(nested, Assert.Single(repositories).Value);
+            Assert.Equal(childFile, Assert.Single(repositories).Key);
+        }
+        finally
+        {
+            var path = Path.GetFullPath(root);
+            Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), path, StringComparison.OrdinalIgnoreCase);
+            var objects = Path.Combine(nested, ".git", "objects");
+            if (Directory.Exists(objects))
+                foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+                    File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(".git", true)]
     [InlineData(".git\\INDEX", true)]

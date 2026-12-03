@@ -24,7 +24,7 @@ public sealed partial class DesktopEventsTests
             original.Messages.Add(new(DiscussionMember.Boss, DiscussionMember.Codex, "Find this after a move", DateTimeOffset.Now));
             store.Save(original);
 
-            Button? destination = null;
+            string? destination = null;
             DragDropEffects? drop = null;
             var view = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Folder management sent a message."),
                 () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
@@ -32,10 +32,19 @@ public sealed partial class DesktopEventsTests
                 PerformDiscussionDragAsync = (_, data, effects) =>
                 {
                     Assert.Equal(DragDropEffects.Move, effects);
-                    var target = Assert.IsType<Button>(destination);
+                    var target = Assert.Single(Assert.IsType<DiscussionWindow>(window.Content).GetLogicalDescendants().OfType<Control>(),
+                        control => AutomationProperties.GetName(control) == destination);
+                    var dropZone = target as Border;
+                    var normalBorder = dropZone?.BorderBrush;
                     var over = new DragEventArgs(DragDrop.DragOverEvent, data, target, default, KeyModifiers.None);
                     var result = new DragEventArgs(DragDrop.DropEvent, data, target, default, KeyModifiers.None);
                     target.RaiseEvent(over);
+                    if (dropZone is not null)
+                    {
+                        Assert.True(dropZone.IsEffectivelyVisible);
+                        Assert.NotSame(normalBorder, dropZone.BorderBrush);
+                        Assert.Equal(DragDropEffects.Move, over.DragEffects);
+                    }
                     target.RaiseEvent(result);
                     Assert.Equal(over.DragEffects, result.DragEffects);
                     drop = result.DragEffects;
@@ -87,8 +96,10 @@ public sealed partial class DesktopEventsTests
             void Drag(string from, string to, DragDropEffects expected)
             {
                 var source = WaitForButton(view, from);
-                destination = WaitForButton(view, to);
-                PumpUntil(() => source.Bounds.Width > 25 && destination.Bounds.Width > 0);
+                var existingTarget = to.StartsWith("Drop outside ", StringComparison.Ordinal) ? null : WaitForButton(view, to);
+                destination = to;
+                PumpUntil(() => source.Bounds.Width > 25 && source.Bounds.Height > 0 &&
+                    (existingTarget is null || existingTarget.Bounds.Width > 0));
                 drop = null;
                 using var pointer = new Pointer(1, PointerType.Mouse, isPrimary: true);
                 var start = new Point(12, source.Bounds.Height / 2);
@@ -105,7 +116,15 @@ public sealed partial class DesktopEventsTests
             Drag("Projects", "Backend", DragDropEffects.None);
             Drag(original.Title, "Backend", DragDropEffects.Move);
             Assert.Equal(backend, store.ReadFolders().FolderOf(original.Id));
+            Drag(original.Title, "Drop outside Backend", DragDropEffects.Move);
+            Assert.Equal(projects, store.ReadFolders().FolderOf(original.Id));
+            Drag(original.Title, "Backend", DragDropEffects.Move);
             Drag("Backend", "Discussions root", DragDropEffects.Move);
+            Drag(original.Title, "Drop outside Backend", DragDropEffects.Move);
+            Assert.Equal(Guid.Empty, store.ReadFolders().FolderOf(original.Id));
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<Control>(),
+                control => AutomationProperties.GetName(control) == "Drop outside Backend");
+            Drag(original.Title, "Backend", DragDropEffects.Move);
             var saved = new DiscussionStore(store.Directory).ReadFolders();
             Assert.Equal(Guid.Empty, saved.Folders[backend].Parent);
             Assert.Equal(backend, saved.FolderOf(original.Id));

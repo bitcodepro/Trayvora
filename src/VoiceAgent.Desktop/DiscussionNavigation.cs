@@ -130,7 +130,7 @@ internal sealed partial class DiscussionWindow
             ParentRoom = parent.Id, AsideAgent = target, Title = DiscussionStore.TitleFrom("Aside · " + parent.Title),
             Claude = parent.Claude is { } claude ? new ClaudeChat(Guid.NewGuid(), claude.Workspace, "New Claude chat · Aside") : null,
             ClaudeModel = parent.ClaudeModel, ClaudeEffort = parent.ClaudeEffort, ClaudePermissions = ClaudePermissions.Ask,
-            Brief = parent.Brief, BriefVersion = parent.BriefVersion,
+            Brief = parent.Brief, BriefVersion = parent.BriefVersion, WorkspaceFolder = parent.WorkspaceFolder,
         };
         if (parent.CodexDesktop && WorkspaceFor(parent, DiscussionMember.Codex) is { } workspace)
         {

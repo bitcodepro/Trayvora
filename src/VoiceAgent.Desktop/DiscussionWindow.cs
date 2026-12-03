@@ -84,17 +84,15 @@ internal sealed partial class DiscussionWindow(
     }
 
     /// <summary>The bubble of a reply that is still being written.</summary>
-    private sealed class LiveBubble(ReplyStream stream, Control row, MarkdownView view, TextBlock activity, TextBlock waiting, TextBlock steps, Expander? log)
+    private sealed class LiveBubble(ReplyStream stream, Control row, MarkdownView view, TextBlock activity, TextBlock waiting, AgentActivityPanel log)
     {
         public ReplyStream Stream { get; } = stream;
         public Control Row { get; } = row;
         public MarkdownView View { get; } = view;
         public TextBlock Activity { get; } = activity;
-        public TextBlock Steps { get; } = steps;
-        public Expander? Log { get; } = log;
+        public AgentActivityPanel Log { get; } = log;
         public Button? Steer { get; init; }
         public Button? StepFile { get; init; }
-        public AgentTracePanel? TracePanel { get; init; }
         public TextBlock Waiting { get; } = waiting;
         public DateTime Started { get; } = DateTime.Now;
         public int Version { get; set; } = -1;
@@ -326,9 +324,10 @@ internal sealed partial class DiscussionWindow(
         _newCodex.IsVisible = desktopChats is not null;
         // New chats go where Codex Desktop puts its own chats (…\workspaces\<date>\new-chat-N), so they show up there;
         // "Choose folder…" in the button's menu picks a project folder instead.
-        async Task<string?> NewFolderAsync(bool pick, string title, string? start)
+        async Task<string?> NewFolderAsync(bool pick, string title, string? start, string? configured)
         {
-            if (pick) return await PickFolderAsync(title, start);
+            if (pick) return await PickFolderAsync(title, configured ?? start);
+            if (configured is not null) return configured;
             try { return await Task.Run(() => ChatFolders.CreateNew(ChatFolders.WorkspacesRoot())); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -340,7 +339,7 @@ internal sealed partial class DiscussionWindow(
         {
             if (_room is not { } room) return;
             var selection = (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId);
-            if (await NewFolderAsync(pick, "Folder for the new Codex chat", room.Claude?.Workspace) is not { } folder
+            if (await NewFolderAsync(pick, "Folder for the new Codex chat", room.Claude?.Workspace, room.WorkspaceFolder) is not { } folder
                 || !_items.Contains(room) || _runs.ContainsKey(room.Id)
                 || selection != (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId)) return;
             room.CodexDesktop = true;
@@ -362,9 +361,12 @@ internal sealed partial class DiscussionWindow(
         {
             if (_room is not { } room) return;
             var previous = room.Claude;
-            // Without a choice Claude shares the folder of this session's new Codex chat, or gets its own new chat folder.
-            var folder = !pick && room.NewCodexFolder is { } shared && Directory.Exists(shared) ? shared
-                : await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? room.NewCodexFolder);
+            // Use the discussion workspace first. A pending Codex folder is a fallback for discussions without one.
+            var pendingCodex = room.NewCodexFolder;
+            var fallback = !pick && Directory.Exists(pendingCodex) ? pendingCodex : null;
+            var folder = await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? pendingCodex,
+                room.WorkspaceFolder ?? fallback);
+            if (!pick && room.WorkspaceFolder is { } workspace) folder = workspace;
             if (folder is null || !_items.Contains(room) || _runs.ContainsKey(room.Id) || room.Claude != previous) return;
             room.Claude = new ClaudeChat(Guid.NewGuid(), folder, $"New Claude chat · {Path.GetFileName(folder)}");
             _ = Persist(room);
@@ -518,7 +520,6 @@ internal sealed partial class DiscussionWindow(
         _live.Clear();
         RenderLatest(room);
         ShowRunState();
-        UpdateWorkbenchActivity();
     }
 
     internal Func<DiscussionRoom, DiscussionMember, string?>? CurrentAgentProfile { get; set; }
@@ -1114,6 +1115,7 @@ internal sealed partial class DiscussionWindow(
         var ordered = VisibleDiscussionRows(query).ToArray();
         var visibleKeys = ordered.Select(entry => entry.Key).ToHashSet();
         _selectedDiscussionRows?.IntersectWith(visibleKeys);
+        ClearDiscussionMoveOutTargets();
         var rows = _roomRows.Children;
         foreach (var row in rows.OfType<DiscussionSidebarRow>().Where(row => !visibleKeys.Contains(row.Key)).ToArray())
             rows.Remove(row);
@@ -1134,11 +1136,13 @@ internal sealed partial class DiscussionWindow(
                 rows.Move(rows.IndexOf(row), i);
             }
 
+            row.Depth = depth;
             row.Margin = new Thickness(Math.Min(depth, 6) * 12, 0, 0, 0);
             if (room is not null) UpdateRoomRow(row.Primary, room);
             else UpdateFolderRow(row.Primary, key.Id, query.Length > 0, folderCounts[key.Id].Count());
         }
         _roomsEmpty.IsVisible = _items.Count == 0 && _folderLayout.Folders.Count == 0;
+        if (_discussionDrag is { } drag) ShowDiscussionMoveOutTargets(drag.Rows);
     }
 
     private void UpdateRoomRow(Button row, DiscussionRoom room)
@@ -1379,7 +1383,7 @@ internal sealed partial class DiscussionWindow(
             ParentRoom = room.ParentRoom, AsideAgent = room.AsideAgent, LastViewed = room.LastViewed,
             Claude = room.Claude, Draft = room.Draft, Messages = [.. room.Messages],
             ClaudePermissions = room.ClaudePermissions, NewCodexFolder = room.NewCodexFolder, CodexWorkspace = room.CodexWorkspace,
-            NewCodexBindingId = room.NewCodexBindingId, CodexBindingOrigin = room.CodexBindingOrigin,
+            NewCodexBindingId = room.NewCodexBindingId, CodexBindingOrigin = room.CodexBindingOrigin, WorkspaceFolder = room.WorkspaceFolder,
         };
         // Later snapshots may be queued before a successful recovery reaches the UI. Apply the same
         // committed change to those snapshots so a draft or another agent's reply cannot restore the marker.
@@ -2278,7 +2282,8 @@ internal sealed partial class DiscussionWindow(
                 // Claude Code prints its own error (for example a sign-in failure) as reply text; show it once, as the failure.
                 var echo = error is IOException and not ClaudeChats.UnansweredUpdatesException &&
                     partial.Length > 0 && error.Message.Contains(partial, StringComparison.Ordinal);
-                if (partial.Length > 0 && !echo)
+                var hasPartialReply = partial.Length > 0 && !echo;
+                if (hasPartialReply)
                 {
                     _ = Append(room, new DiscussionMessage(agent, DiscussionMember.Boss, partial, DateTimeOffset.Now, Note: stream.StopOutcome ?? stream.Notes,
                         Interrupted: true, WorkLog: workLog) { Trace = stream.Trace }, completedDesktop);
@@ -2294,8 +2299,8 @@ internal sealed partial class DiscussionWindow(
                     var reason = error is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException
                         or InvalidDataException or TimeoutException
                         ? ErrorLog.Redact(error.Message) : $"The request failed ({error.GetType().Name}). Check the selected chat, profile and sign-in.";
-                    _ = Append(room, new DiscussionMessage(agent, null, reason, DateTimeOffset.Now, Failed: true, WorkLog: workLog)
-                    { Trace = stream.Trace }, completedDesktop);
+                    _ = Append(room, new DiscussionMessage(agent, null, reason, DateTimeOffset.Now, Failed: true,
+                        WorkLog: hasPartialReply ? null : workLog) { Trace = hasPartialReply ? null : stream.Trace }, completedDesktop);
                     ErrorLog.Write(error, $"Sessions · {agent}", $"room {room.Id}, chat {(agent == DiscussionMember.Claude ? room.Claude?.Id : room.CodexChatId)}");
                 }
                 return;
@@ -2469,7 +2474,7 @@ internal sealed partial class DiscussionWindow(
     private string? WorkspaceFor(DiscussionRoom room, DiscussionMember member) => member == DiscussionMember.Claude
         ? room.Claude?.Workspace : room.CodexDesktop ? room.NewCodexFolder ?? room.CodexWorkspace
             ?? _desktopItems.FirstOrDefault(item => item.Id == room.CodexChatId)?.Workspace
-        : Path.Combine(Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(AppContext.BaseDirectory, "codex-data"), "workspace");
+        : room.WorkspaceFolder ?? Path.Combine(Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(AppContext.BaseDirectory, "codex-data"), "workspace");
 
     private Task<bool> Append(DiscussionRoom room, DiscussionMessage message, Guid? completedDelivery = null)
     {
@@ -2495,7 +2500,6 @@ internal sealed partial class DiscussionWindow(
             Render(message, scroll: false);
             foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
             ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
-            UpdateWorkbenchActivity();
         }
         RefreshList();
         return saved;
@@ -2528,8 +2532,7 @@ internal sealed partial class DiscussionWindow(
     {
         var view = new MarkdownView { IsVisible = false };
         var waiting = new TextBlock { Text = "•", FontSize = 18, Foreground = MemberColor(agent), LetterSpacing = 2 };
-        var steps = new SelectableTextBlock { FontSize = 11.5, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, IsVisible = false, LineHeight = 17 };
-        var log = WorkLogPanel(steps);
+        var log = new AgentActivityPanel(expanded: true);
         var stepFile = TrayvoraTheme.Chip("Open step file");
         stepFile.IsVisible = false;
         stepFile.Click += (_, _) =>
@@ -2541,14 +2544,12 @@ internal sealed partial class DiscussionWindow(
             { _status.Text = error.Message; }
         };
         var askStep = TrayvoraTheme.Chip("Ask about this step");
-        askStep.Click += (_, _) =>
+        log.BindAsk(askStep, selected =>
         {
-            var step = !string.IsNullOrWhiteSpace(steps.SelectedText) ? steps.SelectedText
-                : stream.CurrentStep?.Label ?? stream.Snapshot().Activity;
+            var step = selected ?? stream.CurrentStep?.Label ?? stream.Snapshot().Activity;
             if (!string.IsNullOrWhiteSpace(step)) ComposeContext(agent, $"Regarding this {agent} step:\n{step}\n\n");
             else _status.Text = "Waiting for the first reported step.";
-        };
-        log.IsVisible = false;
+        });
         var stop = new Button { Content = $"Stop {agent}" };
         TrayvoraTheme.Ghost(stop);
         stop.Click += (_, _) =>
@@ -2565,8 +2566,7 @@ internal sealed partial class DiscussionWindow(
             Orientation = Orientation.Horizontal, Spacing = 8,
             Children = { new TextBlock { Text = DisplayName(agent), FontWeight = FontWeight.SemiBold, FontSize = 12.5, Foreground = MemberColor(agent) }, stop },
         };
-        var trace = new AgentTracePanel(live: true);
-        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep, stepFile), trace, log, waiting, view } };
+        var column = new StackPanel { Spacing = 4, Children = { meta, TrayvoraTheme.Row(activity, askStep, stepFile), log, waiting, view } };
         var row = TimelineRow(agent, column);
         Button? steer = null;
         if (SupportsLiveInput || agent == DiscussionMember.Codex || stream.Steer is not null)
@@ -2582,7 +2582,7 @@ internal sealed partial class DiscussionWindow(
             };
             meta.Children.Add(steer);
         }
-        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, steps, log) { Steer = steer, StepFile = stepFile, TracePanel = trace };
+        _live[agent] = new LiveBubble(stream, row, view, activity, waiting, log) { Steer = steer, StepFile = stepFile };
         _messages.Children.Add(row);
         UpdateLive();
         ScrollToEnd();
@@ -2606,93 +2606,14 @@ internal sealed partial class DiscussionWindow(
                 : $"{doing}… · {seconds} s";
             if (text.Length == 0) bubble.Waiting.Text = new string('•', 1 + (int)(DateTime.Now - bubble.Started).TotalMilliseconds / 380 % 3);
             if (version == bubble.Version) continue;
-            bubble.TracePanel?.Update(bubble.Stream.Trace);
-            var steps = bubble.Stream.WorkLog ?? "";
-            if (bubble.Steps.Text != steps)
-            {
-                bubble.Steps.Text = steps;
-                bubble.Steps.IsVisible = steps.Length > 0;
-                if (bubble.Log is { } log) log.IsVisible = steps.Length > 0;
-                grew = true;
-            }
+            bubble.Log.Update(bubble.Stream.Trace);
             bubble.Version = version;
             bubble.Waiting.IsVisible = text.Length == 0;
             bubble.View.IsVisible = text.Length > 0;
             bubble.View.Show(text);
             grew = true;
         }
-        if (grew)
-        {
-            UpdateWorkbenchActivity();
-            if (!_live.Values.Any(bubble => bubble.View.HasSelection)) ScrollToEnd();
-        }
-    }
-
-    private sealed class AgentTracePanel : StackPanel
-    {
-        private readonly SelectableTextBlock _summary = TraceText();
-        private readonly SelectableTextBlock _details = TraceText();
-        private readonly Expander _reasoning;
-        private readonly Expander _operations;
-
-        public AgentTracePanel(bool live = false)
-        {
-            Spacing = 4;
-            _reasoning = Section("Reasoning summary", _summary, live);
-            _operations = Section("Tool details", _details, false);
-            _details.Classes.Add("code");
-            ToolTip.SetTip(_reasoning, "Summary supplied by the agent.");
-            ToolTip.SetTip(_operations, "Commands and error excerpts available in this Trayvora run.");
-            Children.AddRange([_reasoning, _operations]);
-            IsVisible = false;
-        }
-
-        private static SelectableTextBlock TraceText() => new()
-        {
-            FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = TrayvoraTheme.Text,
-        };
-
-        private static Expander Section(string title, SelectableTextBlock text, bool expanded) => new()
-        {
-            Header = title, IsExpanded = expanded, IsVisible = false, HorizontalAlignment = HorizontalAlignment.Left,
-            Content = new ScrollViewer { MaxHeight = 180, Content = text },
-        };
-
-        public void Update(AgentTrace? trace)
-        {
-            _summary.Text = trace?.ReasoningSummary;
-            _details.Text = trace?.ToolDetails;
-            _reasoning.IsVisible = !string.IsNullOrEmpty(_summary.Text);
-            _operations.IsVisible = !string.IsNullOrEmpty(_details.Text);
-            IsVisible = _reasoning.IsVisible || _operations.IsVisible;
-        }
-    }
-
-    private static void AddTrace(Panel panel, AgentTrace? trace)
-    {
-        if (trace is null) return;
-        var details = new AgentTracePanel();
-        details.Update(trace);
-        panel.Children.Add(details);
-    }
-
-    private static Expander WorkLogPanel(TextBlock steps, bool expanded = false) => new()
-    {
-        Header = "Work log", IsExpanded = expanded,
-        Content = new ScrollViewer { MaxHeight = 188, Content = steps },
-    };
-
-    private Expander SavedWorkLog(string log, DiscussionMember agent)
-    {
-        var text = new SelectableTextBlock { Text = log, TextWrapping = TextWrapping.Wrap };
-        var ask = TrayvoraTheme.Chip("Ask about selected step");
-        ask.Click += (_, _) =>
-        {
-            var selected = string.IsNullOrWhiteSpace(text.SelectedText) ? log.Split('\n')[^1] : text.SelectedText;
-            ComposeContext(agent, $"Regarding this {agent} step:\n{selected}\n\n");
-        };
-        return new Expander { Header = "Work log", Content = new StackPanel { Children =
-            { new ScrollViewer { Content = text, MaxHeight = 188 }, ask } } };
+        if (grew && !_live.Values.Any(bubble => bubble.View.HasSelection || bubble.Log.HasSelection)) ScrollToEnd();
     }
 
     private void ComposeContext(DiscussionMember agent, string context)
@@ -2760,8 +2681,7 @@ internal sealed partial class DiscussionWindow(
                     failedTools,
                 },
             };
-            if (message.WorkLog is { Length: > 0 } failedLog) notice.Children.Insert(1, SavedWorkLog(failedLog, message.Sender));
-            AddTrace(notice, message.Trace);
+            if (ActivityFor(message) is { } failedActivity) notice.Children.Insert(1, failedActivity);
             AttachTools(notice, failedTools, message);
             Place(message, notice, scroll, insertAt);
             return;
@@ -2841,16 +2761,11 @@ internal sealed partial class DiscussionWindow(
         body.HorizontalAlignment = HorizontalAlignment.Left;
         body.MaxWidth = 704;
         var tools = LazyTools(alignRight: false);
-        var column = new StackPanel { Spacing = 4, Children = { header, body } };
+        var column = new StackPanel { Spacing = 4, Children = { header } };
+        if (ActivityFor(message) is { } savedActivity) column.Children.Add(savedActivity);
+        column.Children.Add(body);
         if (message.Decision is { } decision) column.Children.Add(DecisionCard(message, decision));
         if (message.Diff is { } diff) column.Children.Add(DiffCard(diff));
-        if (message.WorkLog is { Length: > 0 } log)
-        {
-            var work = SavedWorkLog(log, message.Sender);
-            work.HorizontalAlignment = HorizontalAlignment.Left;
-            column.Children.Add(work);
-        }
-        AddTrace(column, message.Trace);
         if (message.Note is { Length: > 0 } note)
             column.Children.Add(new TextBlock
             {
@@ -2946,6 +2861,10 @@ internal sealed partial class DiscussionWindow(
         return new MarkdownView(fontSize: 15)
         {
             PreviewImage = path => FilePreview.ReadThumbnailAsync(path, workspace, attachments),
+            OpenHtml = html =>
+            {
+                if (room is not null) ShowWorkbenchPreview("Preview.html", null, null, room, inlineHtml: html);
+            },
             OpenFile = path =>
             {
                 if (room is null) return;
@@ -3145,7 +3064,7 @@ internal sealed partial class DiscussionWindow(
                 replacement = replacement with
                 {
                     Decision = decision, ActivityAt = DateTimeOffset.UtcNow, DeliveryId = null, Text = decision?.Question ?? (string.IsNullOrEmpty(turn.Answer) ? turn.Status : turn.Answer),
-                    Failed = turn.Status == "failed", Interrupted = turn.Status == "interrupted", WorkLog = work.WorkLog,
+                    Failed = turn.Status == "failed", Interrupted = turn.Status == "interrupted", WorkLog = work.WorkLog, Trace = work.Trace,
                 };
             }
 
