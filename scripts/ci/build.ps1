@@ -30,8 +30,8 @@ dotnet test VoiceAgent.slnx -c Release --no-build --artifacts-path $artifacts --
 if ($LASTEXITCODE) { throw 'Tests failed; no package/release will be produced' }
 dotnet publish src/VoiceAgent.Desktop -c Release -r win-x64 --self-contained true -p:PublishProfile=CompactWinX64 --artifacts-path $artifacts -o $package -p:Version=$version -p:ContinuousIntegrationBuild=true
 if ($LASTEXITCODE) { throw 'Publish failed' }
-# Keep the portable root small; Whisper's explicit-path native loader needs this one directory.
-$expected = @('Trayvora.exe', 'runtimes/win-x64/whisper.dll', 'runtimes/win-x64/ggml-whisper.dll',
+# The WebView2 loader sits beside Trayvora. Whisper loads its libraries from runtimes/win-x64.
+$expected = @('Trayvora.exe', 'WebView2Loader.dll', 'runtimes/win-x64/whisper.dll', 'runtimes/win-x64/ggml-whisper.dll',
     'runtimes/win-x64/ggml-base-whisper.dll', 'runtimes/win-x64/ggml-cpu-whisper.dll')
 $actual = @(Get-ChildItem $package -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($package, $_.FullName).Replace('\','/') })
 if (@(Compare-Object $expected $actual).Count) { throw "Unexpected compact package layout: $($actual -join ', ')" }

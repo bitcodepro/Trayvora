@@ -448,8 +448,11 @@ public sealed partial class DesktopEventsTests
             Assert.Null(html.Resource("https://example.test/preview.css", "GET", asset: true));
             Assert.Null(html.Resource("https://trayvora-preview.invalid/%2e%2e%5cpreview.css", "GET", asset: true));
             Assert.True(WaitForButton(view, "Open in browser").IsEnabled);
-            if (HtmlPreview.IsRuntimeAvailable())
+            // Render through the installed browser in an interactive Windows session.
+            // Hosted CI still verifies the preview controls, content rules and packaged loader.
+            if (Environment.GetEnvironmentVariable("TRAYVORA_LIVE_WEBVIEW2") == "1")
             {
+                Assert.True(HtmlPreview.IsRuntimeAvailable());
                 PumpUntil(() => view.GetLogicalDescendants().OfType<TextBlock>().Any(text => text.Text == "HTML preview"));
                 Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "HTML preview");
             }
