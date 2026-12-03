@@ -39,6 +39,7 @@ internal sealed partial class DiscussionWindow
     private string CodexCommandWorkspace(DiscussionRoom room, string profile)
     {
         if (room.CodexDesktop) return WorkspaceFor(room, DiscussionMember.Codex) ?? AppContext.BaseDirectory;
+        if (room.WorkspaceFolder is { } folder) return LocalActions.Workspace(folder);
         var workspace = Path.Combine(profile, "workspace");
         Directory.CreateDirectory(workspace);
         return workspace;

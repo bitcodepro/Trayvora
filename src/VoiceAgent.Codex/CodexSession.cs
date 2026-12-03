@@ -41,7 +41,7 @@ public sealed partial class CodexSession(string dataDirectory)
     public async Task<CodexTurnStatus> RunAsync(string text, IProgress<string> output, CancellationToken cancel, Action<IReadOnlyList<ToolActivity>>? reportTools = null, CancellationToken emergencyStop = default, bool useRevqora = false, Guid chatId = default, string? localResults = null, IProgress<string>? steps = null, IReadOnlyList<string>? attachments = null, Action? onAccepted = null,
         IProgress<CodexActivity>? activity = null, IProgress<string>? answer = null,
         Action<Func<string, CancellationToken, Task>?>? steer = null, bool waitInQueue = false,
-        Func<Task>? beforeDispatch = null)
+        Func<Task>? beforeDispatch = null, string? workspaceDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 16000)
         {
@@ -51,7 +51,7 @@ public sealed partial class CodexSession(string dataDirectory)
         return await WithTurnSlotAsync(async () =>
         {
             var revqora = useRevqora ? RevqoraExecutable() : null;
-            var (connection, home, workspace) = OpenConnection(revqora);
+            var (connection, home, workspace) = OpenConnection(revqora, workspaceDirectory);
             await using var ownedConnection = connection;
             var file = Path.Combine(home, ThreadFileName(chatId));
 
@@ -158,12 +158,13 @@ public sealed partial class CodexSession(string dataDirectory)
         return config;
     }
 
-    private (AppServerConnection Connection, string Home, string Workspace) OpenConnection(string? revqora = null)
+    private (AppServerConnection Connection, string Home, string Workspace) OpenConnection(string? revqora = null, string? workspaceDirectory = null)
     {
         var home = Path.GetFullPath(dataDirectory);
 
-        var workspace = Path.Combine(home, "workspace");
-        Directory.CreateDirectory(workspace);
+        var workspace = workspaceDirectory is null ? Path.Combine(home, "workspace") : Path.GetFullPath(workspaceDirectory);
+        if (workspaceDirectory is null) Directory.CreateDirectory(workspace);
+        else if (!Directory.Exists(workspace)) throw new DirectoryNotFoundException("The discussion workspace is unavailable.");
         return (AppServerConnection.Start(FindExecutable(), workspace, home, DisabledFeatures, revqora), home, workspace);
     }
 

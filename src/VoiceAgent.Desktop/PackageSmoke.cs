@@ -61,6 +61,17 @@ internal static class PackageSmoke
             if (folds.Count != 1) throw new InvalidOperationException("The packaged source grammar could not identify the C# block.");
             report["sourcePreview"] = "packaged C# grammar and folding verified";
 
+            if (!File.Exists(Path.Combine(executableDirectory, "WebView2Loader.dll")))
+                throw new InvalidOperationException("The WebView2 loader is missing from the preview package.");
+            try
+            {
+                report["webView2"] = Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString();
+            }
+            catch (Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException)
+            {
+                report["webView2"] = "loader verified; runtime unavailable";
+            }
+
             var runtime = WhisperFactory.GetRuntimeInfo();
             if (string.IsNullOrWhiteSpace(runtime) || !WhisperFactory.GetSupportedLanguages().Contains("en"))
                 throw new InvalidOperationException("Whisper native runtime probe failed.");

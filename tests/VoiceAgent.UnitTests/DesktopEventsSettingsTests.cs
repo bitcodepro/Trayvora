@@ -152,6 +152,20 @@ public sealed partial class DesktopEventsTests
             var chat = timeline.GetLogicalAncestors().OfType<Grid>().First(grid => grid.Background is not null);
             var chatFill = Assert.IsAssignableFrom<ISolidColorBrush>(chat.Background);
             Assert.Equal(Color.Parse(AppearanceProfile.DefaultColor("background", false)), chatFill.Color);
+            TrayvoraTheme.Select(true);
+            Assert.Equal(Color.Parse("#F0F3FC"), railFill.Color);
+            Assert.Equal(Color.Parse("#FBFCFF"), chatFill.Color);
+            foreach (var (textRole, surfaceRole) in new[]
+            {
+                ("text", "background"), ("muted", "surface"), ("rail-text", "workspace-rail"),
+                ("rail-muted", "rail-selected"), ("accent", "selection"), ("primary-ink", "rail-accent"),
+                ("button-text", "dropdown-hover"), ("subtle", "tip-violet"),
+            })
+            {
+                var contrast = Contrast(TrayvoraTheme.RoleColor(textRole), TrayvoraTheme.RoleColor(surfaceRole));
+                Assert.True(contrast >= 4.5, $"Light {textRole} on {surfaceRole} has {contrast:F2}:1 contrast.");
+            }
+            TrayvoraTheme.Select(false);
             var newSession = Assert.Single(rail.GetLogicalDescendants().OfType<Button>(), button => Equals(button.Content, "+  New discussion"));
             var send = WaitForButton(workbench, "Send");
             var newTab = WaitForButton(workbench, "New discussion tab");
@@ -284,19 +298,19 @@ public sealed partial class DesktopEventsTests
             TrayvoraTheme.Select(wasLight);
             DeleteClosedWorkspace(directory);
         }
+    }
 
-        static double Contrast(Color a, Color b)
+    private static double Contrast(Color a, Color b)
+    {
+        static double Linear(byte channel)
         {
-            static double Linear(byte channel)
-            {
-                var value = channel / 255.0;
-                return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4);
-            }
-            static double Luminance(Color color) => .2126 * Linear(color.R) + .7152 * Linear(color.G) + .0722 * Linear(color.B);
-            var first = Luminance(a);
-            var second = Luminance(b);
-            return (Math.Max(first, second) + .05) / (Math.Min(first, second) + .05);
+            var value = channel / 255.0;
+            return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4);
         }
+        static double Luminance(Color color) => .2126 * Linear(color.R) + .7152 * Linear(color.G) + .0722 * Linear(color.B);
+        var first = Luminance(a);
+        var second = Luminance(b);
+        return (Math.Max(first, second) + .05) / (Math.Min(first, second) + .05);
     }
 
     private static IEnumerable<Control> VisibleSettingsControls(Window window) =>

@@ -59,6 +59,8 @@ internal sealed class DiscussionRoom
 
     /// <summary>Folder for a Codex Desktop chat that is created with the next message (CodexChatId is empty until then).</summary>
     public string? CodexWorkspace { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceFolder { get; set; }
     public string? NewCodexFolder { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? NewCodexBindingId { get; set; }

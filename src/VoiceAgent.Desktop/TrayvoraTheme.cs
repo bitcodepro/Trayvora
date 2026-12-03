@@ -92,7 +92,7 @@ internal static class TrayvoraTheme
     internal static readonly IBrush RailFill = RoleBrush("workspace-rail");
     internal static readonly IBrush PrimaryFill = SurfaceGradient("accent-hover", "accent-strong", "accent");
     internal static readonly IBrush SelectedFill = SurfaceGradient("accent-pressed", "selection", "selection");
-    internal static readonly IBrush WorkspaceOutline = SurfaceGradient("workspace-outline", "accent-pressed", "border");
+    internal static readonly IBrush WorkspaceOutline = SurfaceGradient("workspace-outline", "accent-pressed", "workspace-outline");
 
     internal static Color RoleColor(string role) => ((SolidColorBrush)RoleBrush(role)).Color;
 

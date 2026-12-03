@@ -326,9 +326,10 @@ internal sealed partial class DiscussionWindow(
         _newCodex.IsVisible = desktopChats is not null;
         // New chats go where Codex Desktop puts its own chats (…\workspaces\<date>\new-chat-N), so they show up there;
         // "Choose folder…" in the button's menu picks a project folder instead.
-        async Task<string?> NewFolderAsync(bool pick, string title, string? start)
+        async Task<string?> NewFolderAsync(bool pick, string title, string? start, string? configured)
         {
-            if (pick) return await PickFolderAsync(title, start);
+            if (pick) return await PickFolderAsync(title, configured ?? start);
+            if (configured is not null) return configured;
             try { return await Task.Run(() => ChatFolders.CreateNew(ChatFolders.WorkspacesRoot())); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -340,7 +341,7 @@ internal sealed partial class DiscussionWindow(
         {
             if (_room is not { } room) return;
             var selection = (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId);
-            if (await NewFolderAsync(pick, "Folder for the new Codex chat", room.Claude?.Workspace) is not { } folder
+            if (await NewFolderAsync(pick, "Folder for the new Codex chat", room.Claude?.Workspace, room.WorkspaceFolder) is not { } folder
                 || !_items.Contains(room) || _runs.ContainsKey(room.Id)
                 || selection != (room.CodexChatId, room.CodexDesktop, room.NewCodexFolder, room.NewCodexBindingId)) return;
             room.CodexDesktop = true;
@@ -364,7 +365,7 @@ internal sealed partial class DiscussionWindow(
             var previous = room.Claude;
             // Without a choice Claude shares the folder of this session's new Codex chat, or gets its own new chat folder.
             var folder = !pick && room.NewCodexFolder is { } shared && Directory.Exists(shared) ? shared
-                : await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? room.NewCodexFolder);
+                : await NewFolderAsync(pick, "Folder for the new Claude chat", previous?.Workspace ?? room.NewCodexFolder, room.WorkspaceFolder);
             if (folder is null || !_items.Contains(room) || _runs.ContainsKey(room.Id) || room.Claude != previous) return;
             room.Claude = new ClaudeChat(Guid.NewGuid(), folder, $"New Claude chat · {Path.GetFileName(folder)}");
             _ = Persist(room);
@@ -1114,6 +1115,7 @@ internal sealed partial class DiscussionWindow(
         var ordered = VisibleDiscussionRows(query).ToArray();
         var visibleKeys = ordered.Select(entry => entry.Key).ToHashSet();
         _selectedDiscussionRows?.IntersectWith(visibleKeys);
+        ClearDiscussionMoveOutTargets();
         var rows = _roomRows.Children;
         foreach (var row in rows.OfType<DiscussionSidebarRow>().Where(row => !visibleKeys.Contains(row.Key)).ToArray())
             rows.Remove(row);
@@ -1134,11 +1136,13 @@ internal sealed partial class DiscussionWindow(
                 rows.Move(rows.IndexOf(row), i);
             }
 
+            row.Depth = depth;
             row.Margin = new Thickness(Math.Min(depth, 6) * 12, 0, 0, 0);
             if (room is not null) UpdateRoomRow(row.Primary, room);
             else UpdateFolderRow(row.Primary, key.Id, query.Length > 0, folderCounts[key.Id].Count());
         }
         _roomsEmpty.IsVisible = _items.Count == 0 && _folderLayout.Folders.Count == 0;
+        if (_discussionDrag is { } drag) ShowDiscussionMoveOutTargets(drag.Rows);
     }
 
     private void UpdateRoomRow(Button row, DiscussionRoom room)
@@ -1379,7 +1383,7 @@ internal sealed partial class DiscussionWindow(
             ParentRoom = room.ParentRoom, AsideAgent = room.AsideAgent, LastViewed = room.LastViewed,
             Claude = room.Claude, Draft = room.Draft, Messages = [.. room.Messages],
             ClaudePermissions = room.ClaudePermissions, NewCodexFolder = room.NewCodexFolder, CodexWorkspace = room.CodexWorkspace,
-            NewCodexBindingId = room.NewCodexBindingId, CodexBindingOrigin = room.CodexBindingOrigin,
+            NewCodexBindingId = room.NewCodexBindingId, CodexBindingOrigin = room.CodexBindingOrigin, WorkspaceFolder = room.WorkspaceFolder,
         };
         // Later snapshots may be queued before a successful recovery reaches the UI. Apply the same
         // committed change to those snapshots so a draft or another agent's reply cannot restore the marker.
@@ -2469,7 +2473,7 @@ internal sealed partial class DiscussionWindow(
     private string? WorkspaceFor(DiscussionRoom room, DiscussionMember member) => member == DiscussionMember.Claude
         ? room.Claude?.Workspace : room.CodexDesktop ? room.NewCodexFolder ?? room.CodexWorkspace
             ?? _desktopItems.FirstOrDefault(item => item.Id == room.CodexChatId)?.Workspace
-        : Path.Combine(Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(AppContext.BaseDirectory, "codex-data"), "workspace");
+        : room.WorkspaceFolder ?? Path.Combine(Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(AppContext.BaseDirectory, "codex-data"), "workspace");
 
     private Task<bool> Append(DiscussionRoom room, DiscussionMessage message, Guid? completedDelivery = null)
     {
@@ -2946,6 +2950,10 @@ internal sealed partial class DiscussionWindow(
         return new MarkdownView(fontSize: 15)
         {
             PreviewImage = path => FilePreview.ReadThumbnailAsync(path, workspace, attachments),
+            OpenHtml = html =>
+            {
+                if (room is not null) ShowWorkbenchPreview("Preview.html", null, null, room, inlineHtml: html);
+            },
             OpenFile = path =>
             {
                 if (room is null) return;

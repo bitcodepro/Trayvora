@@ -49,6 +49,69 @@ internal sealed record WorkspaceGitStatus(IReadOnlyDictionary<string, string> Pa
         }
     }
 
+    internal static async Task<(WorkspaceGitStatus Status, Dictionary<string, string> Repositories)> ReadProjectAsync(
+        string workspace, CancellationToken token)
+    {
+        var status = await ReadAsync(workspace, token).ConfigureAwait(false);
+        var repositories = new Dictionary<string, string>(PathComparer);
+        if (status.GitDirectory is not null) return (status, repositories);
+        try { workspace = LocalActions.Workspace(workspace); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { return (status, repositories); }
+
+        var roots = FindRepositories(workspace, token);
+        if (roots.Count == 0) return (status, repositories);
+        using var slots = new SemaphoreSlim(3);
+        var statuses = await Task.WhenAll(roots.Select(async root =>
+        {
+            await slots.WaitAsync(token).ConfigureAwait(false);
+            try { return (Root: root, Status: await ReadAsync(root, token).ConfigureAwait(false)); }
+            finally { slots.Release(); }
+        })).ConfigureAwait(false);
+        var paths = new Dictionary<string, string>(PathComparer);
+        foreach (var entry in statuses)
+            foreach (var change in entry.Status.Paths)
+            {
+                paths[change.Key] = change.Value;
+                repositories[change.Key] = entry.Root;
+            }
+        var detail = statuses.All(entry => entry.Status.Detail is not null) ? statuses[0].Status.Detail : null;
+        return (new WorkspaceGitStatus(paths, detail), repositories);
+    }
+
+    private static List<string> FindRepositories(string workspace, CancellationToken token)
+    {
+        var roots = new List<string>();
+        var pending = new Queue<(string Path, int Depth)>();
+        pending.Enqueue((workspace, 0));
+        var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+        // Bound the initial scan for folders containing several checkouts.
+        var visited = 0;
+        while (pending.TryDequeue(out var folder) && roots.Count < 16 && ++visited <= 1200)
+        {
+            token.ThrowIfCancellationRequested();
+            var git = Path.Combine(folder.Path, ".git");
+            if (folder.Depth > 0 && (Directory.Exists(git) || File.Exists(git)))
+            {
+                roots.Add(folder.Path);
+                continue;
+            }
+            if (folder.Depth == 4) continue;
+            try
+            {
+                foreach (var child in Directory.EnumerateDirectories(folder.Path, "*", options))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (pending.Count + visited >= 1200) break;
+                    if (!string.Equals(Path.GetFileName(child), ".git", StringComparison.OrdinalIgnoreCase))
+                        pending.Enqueue((child, folder.Depth + 1));
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        return roots;
+    }
+
     private static WorkspaceGitStatus Empty(string detail, string? gitDirectory = null) =>
         new(new Dictionary<string, string>(PathComparer), detail, gitDirectory);
 

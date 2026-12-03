@@ -26,10 +26,12 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private readonly Dictionary<string, Root> _roots = new(Paths);
     private readonly List<string> _added = [];
     private string[] _workspace = [];
+    private bool _sessionOnly;
+    private IEnumerable<string> VisibleRoots => _sessionOnly ? _workspace : _workspace.Concat(_added).Distinct(Paths);
     private Task _save = Task.CompletedTask;
     private readonly TreeView _tree = new() { ClipToBounds = true };
     private readonly CheckBox _includeWorkspace = new() { Content = "Show session workspace", IsChecked = true, FontSize = 12 };
-    private readonly CheckBox _changes = new() { Content = "Recent changes (0)", FontSize = 12 };
+    private readonly CheckBox _changes = new() { Content = "Show only changes (0)", FontSize = 12 };
     private readonly TextBlock _notice = new() { FontSize = 12, Foreground = TrayvoraTheme.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(10, 4) };
     private readonly Button _add = SmallButton("+", "Add folder");
     private readonly Button _refresh = SmallButton("↻", "Refresh folders and Git status");
@@ -48,6 +50,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         public Node Node { get; set; } = null!;
         public IReadOnlyDictionary<string, string> Changes { get; set; } = new Dictionary<string, string>(Paths);
         public string? GitDetail { get; set; }
+        public Dictionary<string, string> Repositories { get; set; } = new(Paths);
         public string? GitDirectory { get; set; }
         public FileSystemWatcher? Watcher { get; set; }
         public FileSystemWatcher? GitWatcher { get; set; }
@@ -89,9 +92,21 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private sealed record Entry(string Path, bool Directory, string? Status = null);
     private sealed record FolderItems(IReadOnlyList<Entry> Items, string? Notice = null, bool Traversable = true);
 
-    public WorkspaceExplorer(Action<string, string> openFile, string? settingsDirectory = null, Action? openTerminal = null)
+    public WorkspaceExplorer(Action<string, string> openFile, string? settingsDirectory = null, Action? openTerminal = null,
+        Func<Task>? chooseSessionWorkspace = null, Func<Task>? clearSessionWorkspace = null)
     {
         _openFile = openFile;
+        _tree.Resources.ThemeDictionaries[Avalonia.Styling.ThemeVariant.Light] = new ResourceDictionary
+        {
+            ["TreeViewItemBackgroundPointerOver"] = TrayvoraTheme.Hover,
+            ["TreeViewItemBackgroundPressed"] = TrayvoraTheme.AccentSoft,
+            ["TreeViewItemBackgroundSelected"] = TrayvoraTheme.AccentSoft,
+            ["TreeViewItemBackgroundSelectedPointerOver"] = TrayvoraTheme.RoleBrush("button-pressed-bg"),
+            ["TreeViewItemBackgroundSelectedPressed"] = TrayvoraTheme.RoleBrush("accent-pressed"),
+            ["TreeViewItemForegroundSelected"] = TrayvoraTheme.Text,
+            ["TreeViewItemForegroundSelectedPointerOver"] = TrayvoraTheme.Text,
+            ["TreeViewItemForegroundSelectedPressed"] = TrayvoraTheme.Text,
+        };
         _settingsFile = Path.Combine(settingsDirectory ?? Environment.GetEnvironmentVariable("VOICEAGENT_SETTINGS_DIR")
             ?? Path.Combine(AppContext.BaseDirectory, "settings"), "explorer-roots.json");
 
@@ -106,7 +121,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
         toolbar.Children.Add(_add);
         Grid.SetColumn(_refresh, 2);
         toolbar.Children.Add(_refresh);
-        ChangedFilesUpdated += () => _changes.Content = $"Recent changes ({ChangedFiles.Count})";
+        ChangedFilesUpdated += () => _changes.Content = $"Show only changes ({ChangedFiles.Count})";
         AutomationProperties.SetName(_changes, "Show only changes");
         ToolTip.SetTip(_changes, "Filter the tree to changed files.");
         ToolTip.SetTip(_includeWorkspace, "Show folders bound to this session in the file tree.");
@@ -145,8 +160,27 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = new StackPanel { Children = { toolbar, fileTree, details, _notice } },
         };
-        _add.IsEnabled = false;
-        _add.Click += async (_, _) => await AddFoldersAsync();
+        if (chooseSessionWorkspace is not null)
+        {
+            AutomationProperties.SetName(_add, "Choose session workspace");
+            ToolTip.SetTip(_add, "Choose session workspace");
+            _add.Click += async (_, _) => await chooseSessionWorkspace();
+            var menu = new ContextMenu();
+            var choose = new MenuItem { Header = "Choose session workspace…" };
+            var clear = new MenuItem { Header = "Clear session workspace" };
+            var shared = new MenuItem { Header = "Add shared folders…" };
+            choose.Click += async (_, _) => await chooseSessionWorkspace();
+            clear.Click += async (_, _) => { if (clearSessionWorkspace is not null) await clearSessionWorkspace(); };
+            shared.Click += async (_, _) => await AddFoldersAsync();
+            menu.ItemsSource = new[] { choose, clear, shared };
+            menu.Opening += (_, _) => { clear.IsEnabled = _sessionOnly; };
+            _add.ContextMenu = menu;
+        }
+        else
+        {
+            _add.IsEnabled = false;
+            _add.Click += async (_, _) => await AddFoldersAsync();
+        }
         _refresh.Click += (_, _) => RefreshAll();
         _includeWorkspace.IsCheckedChanged += (_, _) => UpdateWorkspaceVisibility();
         _changes.IsCheckedChanged += (_, _) => RefreshAll();
@@ -161,20 +195,24 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
     public event Action? ChangedFilesUpdated;
 
-    public IReadOnlyList<(string Path, string Workspace)> ChangedFiles => _workspace.Concat(_added).Distinct(Paths)
+    public IReadOnlyList<(string Path, string Workspace)> ChangedFiles => VisibleRoots
         .Where(_roots.ContainsKey)
-        .SelectMany(root => _roots[root].Changes.Keys.Order(Paths).Select(path => (Path: path, Workspace: root)))
+        .SelectMany(root => _roots[root].Changes.Keys.Order(Paths)
+            .Select(path => (Path: path, Workspace: _roots[root].Repositories.GetValueOrDefault(path, root))))
         .GroupBy(change => change.Path, Paths)
         .Select(group => group.MaxBy(change => change.Workspace.Length))
         .ToArray();
 
-    public void SetWorkspaces(IEnumerable<string?> roots)
+    public void SetWorkspaces(IEnumerable<string?> roots, bool sessionOnly = false)
     {
         if (_disposed) return;
         var paths = roots.Select(Normalize).OfType<string>().Distinct(Paths).Take(MaxAddedFolders).ToArray();
-        if (_workspace.SequenceEqual(paths, Paths)) return;
+        if (_workspace.SequenceEqual(paths, Paths) && _sessionOnly == sessionOnly) return;
+        var retained = _sessionOnly != sessionOnly ? paths.Where(_roots.ContainsKey).ToArray() : [];
         _workspace = paths;
+        _sessionOnly = sessionOnly;
         ReconcileRoots();
+        foreach (var path in retained) _ = RefreshRootAsync(_roots[path]);
     }
 
     public void SetActive(bool active)
@@ -292,7 +330,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
 
     private void ReconcileRoots()
     {
-        var wanted = _workspace.Concat(_added).Distinct(Paths).ToArray();
+        var wanted = VisibleRoots.ToArray();
         foreach (var path in _roots.Keys.Except(wanted, Paths).ToArray())
         {
             var root = _roots[path];
@@ -390,7 +428,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     private void Open(Node node)
     {
         if (_disposed || !node.Attached) return;
-        _openFile(node.Path, node.Root.Path);
+        _openFile(node.Path, node.Root.Repositories.GetValueOrDefault(node.Path, node.Root.Path));
     }
 
     private static TreeViewItem Placeholder(string message) => new()
@@ -429,7 +467,7 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     {
         var showSessionRoots = _includeWorkspace.IsChecked == true;
         foreach (var (path, root) in _roots)
-            root.Node.Item.IsVisible = showSessionRoots || _added.Contains(path, Paths);
+            root.Node.Item.IsVisible = showSessionRoots || !_sessionOnly && _added.Contains(path, Paths);
         _emptyContext.IsVisible = !_roots.Values.Any(root => root.Node.Item.IsVisible);
         _emptyContextHint.Text = _roots.Count == 0
             ? "Add a workspace folder to browse files and review changes."
@@ -535,8 +573,10 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
     {
         if (name is null) return false;
         var path = name.Replace('\\', '/');
-        return !path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)
-            || IsGitChange(path[5..]);
+        var git = path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase) ? 0 :
+            path.IndexOf("/.git/", StringComparison.OrdinalIgnoreCase);
+        if (git < 0) return true;
+        return IsGitChange(path[(git + (path[git] == '/' ? 6 : 5))..]);
     }
 
     private static bool IsGitChange(string? name) => name?.Replace('\\', '/').ToLowerInvariant() is { } path
@@ -562,10 +602,15 @@ internal sealed class WorkspaceExplorer : UserControl, IDisposable
             await _readers.WaitAsync(cancellationToken);
             try
             {
-                var git = await Task.Run(() => WorkspaceGitStatus.ReadAsync(root.Path, cancellationToken), cancellationToken);
+                var project = _sessionOnly;
+                var (git, repositories) = await Task.Run(async () => project
+                    ? await WorkspaceGitStatus.ReadProjectAsync(root.Path, cancellationToken)
+                    : (await WorkspaceGitStatus.ReadAsync(root.Path, cancellationToken), new Dictionary<string, string>(Paths)),
+                    cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!CanRefresh(root)) return;
                 root.Changes = git.Paths;
+                root.Repositories = repositories;
                 root.GitDetail = git.Detail;
                 if (!Paths.Equals(root.GitDirectory, git.GitDirectory))
                 {

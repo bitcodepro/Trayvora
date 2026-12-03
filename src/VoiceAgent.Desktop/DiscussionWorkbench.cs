@@ -210,7 +210,9 @@ internal sealed partial class DiscussionWindow
         _workbenchSettings.Click += (_, _) => WorkbenchSettingsRequested?.Invoke();
 
         _explorer = new WorkspaceExplorer(OpenExplorerFile, ExplorerSettingsDirectory,
-            openTerminal is null ? null : OpenSelectedAgentTerminal);
+            openTerminal is null ? null : OpenSelectedAgentTerminal,
+            ChooseDiscussionWorkspaceAsync,
+            async () => { if (_room is { } room) await SetDiscussionWorkspaceAsync(room, null); });
         _explorer.ChangedFilesUpdated += RefreshChangeNavigation;
 
         var timeline = new Grid { ClipToBounds = true, Children = { _scroll, _jump } };
@@ -381,13 +383,62 @@ internal sealed partial class DiscussionWindow
         }
     }
 
+    private bool _choosingDiscussionWorkspace;
+
+    private async Task ChooseDiscussionWorkspaceAsync()
+    {
+        if (_choosingDiscussionWorkspace) return;
+        var room = _room;
+        _choosingDiscussionWorkspace = true;
+        try
+        {
+            var folder = await PickFolderAsync("Choose the discussion workspace", room?.WorkspaceFolder);
+            if (folder is null || !ReferenceEquals(room, _room)) return;
+            folder = LocalActions.Workspace(folder);
+            if (room is null)
+            {
+                NewRoom(_selectedFolder);
+                room = _room;
+            }
+            if (room is not null) await SetDiscussionWorkspaceAsync(room, folder);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            _status.Text = "Could not set the discussion workspace. Choose an accessible local folder.";
+        }
+        finally { _choosingDiscussionWorkspace = false; }
+    }
+
+    internal async Task<bool> SetDiscussionWorkspaceAsync(DiscussionRoom room, string? folder)
+    {
+        if (room.IsDeleted || _runs.ContainsKey(room.Id) || _commandRoomId == room.Id)
+        {
+            _status.Text = "Stop the active task before changing its workspace.";
+            return false;
+        }
+        var previous = room.WorkspaceFolder;
+        room.WorkspaceFolder = folder;
+        if (!await Persist(room))
+        {
+            if (room.WorkspaceFolder == folder) room.WorkspaceFolder = previous;
+            return false;
+        }
+        if (ReferenceEquals(room, _room))
+        {
+            if (previous != folder) CloseWorkbenchPreview(restoreFocus: false);
+            UpdateExplorerWorkspace();
+        }
+        return true;
+    }
+
     private void UpdateExplorerWorkspace()
     {
-        var folders = _room is { } room
+        var selected = _room?.WorkspaceFolder;
+        var folders = selected is not null ? [selected] : _room is { } room
             ? new[] { WorkspaceFor(room, DiscussionMember.Codex), WorkspaceFor(room, DiscussionMember.Claude) }
                 .OfType<string>().Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : [];
-        _explorer?.SetWorkspaces(folders);
+        _explorer?.SetWorkspaces(folders, sessionOnly: selected is not null);
         var folder = folders.LastOrDefault();
         var name = folder is null ? null : Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
         _workspaceCaption.Text = string.IsNullOrEmpty(name) ? folder : name;
@@ -480,7 +531,7 @@ internal sealed partial class DiscussionWindow
     }
 
     private void ShowWorkbenchPreview(string reference, string? workspace, string? attachments,
-        DiscussionRoom? room, bool literalPath = false)
+        DiscussionRoom? room, bool literalPath = false, string? inlineHtml = null)
     {
         string? Reply(FileReviewRequest request) => SubmitFileReview(room, request);
         if (_conversation is null || _workbenchShell is null)
@@ -495,7 +546,7 @@ internal sealed partial class DiscussionWindow
         _previewMaximized = stayMaximized;
         _previewPath = literalPath ? reference : null;
         var changed = literalPath && _explorer?.ChangedFiles.Any(file => string.Equals(file.Path, reference, StringComparison.OrdinalIgnoreCase)) == true;
-        var preview = new FilePreview(reference, workspace, attachments, Reply, literalPath, preferDiff: changed);
+        var preview = new FilePreview(reference, workspace, attachments, Reply, literalPath, preferDiff: changed, inlineHtml: inlineHtml);
         preview.CloseRequested += () => { if (ReferenceEquals(preview, _workbenchPreview)) CloseWorkbenchPreview(); };
         _workbenchPreview = preview;
 

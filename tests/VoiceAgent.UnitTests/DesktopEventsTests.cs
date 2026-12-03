@@ -416,8 +416,67 @@ public sealed partial class DesktopEventsTests
                 image.Save(Path.Combine(folder.FullName, "new-image.png"), Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
             OpenFile("new-image.png");
             PumpUntil(() => view.GetLogicalDescendants().OfType<Image>().Any(image => image.Source is not null));
-            Assert.Contains(view.GetLogicalDescendants().OfType<Image>(), image => image.Source is not null);
+            var viewer = Assert.Single(view.GetLogicalDescendants().OfType<ImagePreview>());
+            var imageContent = Assert.IsType<Image>(viewer.Child);
+            Assert.NotNull(imageContent.Source);
+            WaitForButton(view, "Zoom in").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(imageContent.RenderTransform!.Value.M11 > 1);
+            var offset = imageContent.RenderTransform.Value.M31;
+            using (var pointer = new Pointer(21, PointerType.Mouse, isPrimary: true))
+            {
+                var center = viewer.Bounds.Center;
+                viewer.RaiseEvent(new PointerPressedEventArgs(viewer, pointer, viewer, center, 0,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
+                viewer.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, viewer, pointer, viewer, center + new Vector(15, 0), 1,
+                    new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+                viewer.RaiseEvent(new PointerReleasedEventArgs(viewer, pointer, viewer, center, 2,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
+            }
+            Assert.True(imageContent.RenderTransform.Value.M31 > offset);
+            WaitForButton(view, "Fit image to view").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(1, imageContent.RenderTransform.Value.M11);
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+
+            var page = Path.Combine(folder.FullName, "preview.html");
+            File.WriteAllText(page, "<link rel='stylesheet' href='preview.css'><h1>Trayvora HTML test</h1>");
+            File.WriteAllText(Path.Combine(folder.FullName, "preview.css"), "h1 { color: rebeccapurple; }");
+            OpenFile("preview.html");
+            PumpUntil(() => view.GetLogicalDescendants().OfType<HtmlPreview>().Any());
+            var html = Assert.Single(view.GetLogicalDescendants().OfType<HtmlPreview>());
+            Assert.NotNull(html.Resource("https://trayvora-preview.invalid/index.html", "GET", asset: false));
+            Assert.Equal("text/css", html.Resource("https://trayvora-preview.invalid/preview.css", "GET", asset: true)?.Mime);
+            Assert.Null(html.Resource("https://example.test/preview.css", "GET", asset: true));
+            Assert.Null(html.Resource("https://trayvora-preview.invalid/%2e%2e%5cpreview.css", "GET", asset: true));
+            Assert.True(WaitForButton(view, "Open in browser").IsEnabled);
+            if (HtmlPreview.IsRuntimeAvailable())
+            {
+                PumpUntil(() => view.GetLogicalDescendants().OfType<TextBlock>().Any(text => text.Text == "HTML preview"));
+                Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), text => text.Text == "HTML preview");
+            }
+            WaitForButton(view, "Source").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(source => source.Text.Contains("Trayvora HTML test")));
+            Assert.DoesNotContain(view.GetLogicalDescendants().OfType<HtmlPreview>(), _ => true);
+            view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
+            string? openedHtml = null;
+            var markdown = new MarkdownView { OpenHtml = code => openedHtml = code };
+            markdown.Show("```html\n<b>render me</b>\n```");
+            WaitForButton(markdown, "Preview HTML").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("<b>render me</b>", openedHtml);
+            const string fullDocument = "<!doctype html><html><body>Render this page</body></html>";
+            markdown.Show(fullDocument);
+            WaitForButton(markdown, "Preview HTML").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(fullDocument, openedHtml);
+            Assert.Equal(fullDocument, markdown.CopyText);
+            string? openedImage = null;
+            var imageReply = new MarkdownView
+            {
+                PreviewImage = image => FilePreview.ReadThumbnailAsync(image, folder.FullName, null),
+                OpenFile = path => openedImage = path,
+            };
+            imageReply.Show("[Generated image](new-image.png)");
+            WaitForButton(imageReply, "Generated image").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("new-image.png", openedImage);
+
             var viewMenu = view.GetLogicalDescendants().OfType<Menu>().Single().Items.OfType<MenuItem>()
                 .Single(item => Equals(item.Header, "View"));
             viewMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Light theme"))
@@ -458,6 +517,27 @@ public sealed partial class DesktopEventsTests
             Assert.True(nestedRow.IsEffectivelyVisible);
             Assert.True(nestedRow.IsExpanded);
             Assert.Same(firstChangeRow, FindFile("a.txt"));
+
+            var project = Directory.CreateDirectory(Path.Combine(folder.FullName, "project-workspace")).FullName;
+            var checkoutA = Directory.CreateDirectory(Path.Combine(project, "repo-a")).FullName;
+            var checkoutB = Directory.CreateDirectory(Path.Combine(project, "repo-b")).FullName;
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(checkoutA));
+            Pump(LocalActions.InitializeEmptyRepositoryAsync(checkoutB));
+            var changeA = Path.Combine(checkoutA, "repo-a.txt");
+            var changeB = Path.Combine(checkoutB, "repo-b.txt");
+            File.WriteAllText(changeA, "A");
+            File.WriteAllText(changeB, "B");
+            var activeRoom = Assert.IsType<DiscussionRoom>(view.CurrentRoom);
+            Pump(view.SetDiscussionWorkspaceAsync(activeRoom, project));
+            Assert.Equal(project, store.ReadRoom(activeRoom.Id).WorkspaceFolder);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Count == 2);
+            Assert.True(new HashSet<string> { changeA, changeB }.SetEquals(workspaceExplorer.ChangedFiles.Select(change => change.Path)));
+            Assert.Contains((changeA, checkoutA), workspaceExplorer.ChangedFiles);
+            Assert.Contains((changeB, checkoutB), workspaceExplorer.ChangedFiles);
+            Pump(view.SetDiscussionWorkspaceAsync(activeRoom, repository));
+            Assert.Equal(repository, store.ReadRoom(activeRoom.Id).WorkspaceFolder);
+            PumpUntil(() => workspaceExplorer.ChangedFiles.Any(change => change.Path == firstChange));
+            Assert.DoesNotContain(workspaceExplorer.ChangedFiles, change => change.Path == changeA);
             view.Pause();
             Pump(view.PendingSaves);
         }

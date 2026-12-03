@@ -31,7 +31,7 @@ internal sealed class FilePreview : Border, IDisposable
     private const long MaxImagePixels = 16_000_000;
     private static readonly Regex Location = new(@"^(?<path>.+?)(?:(?::|#L)(?<line>\d+)(?:-L?(?<end>\d+))?)?$", RegexOptions.CultureInvariant);
     private static readonly HashSet<string> Extensions = new(
-        ".cs .csproj .sln .slnx .fs .vb .cpp .cc .h .hpp .c .go .rs .py .js .mjs .tsx .jsx .ts .css .html .xml .xaml .axaml .md .txt .json .jsonl .yaml .yml .toml .ini .cfg .log .ps1 .sh .sql .java .kt .swift .rb .php .diff .patch .csv .props .targets .svg".Split(' '),
+        ".cs .csproj .sln .slnx .fs .vb .cpp .cc .h .hpp .c .go .rs .py .js .mjs .tsx .jsx .ts .css .html .htm .xml .xaml .axaml .md .txt .json .jsonl .yaml .yml .toml .ini .cfg .log .ps1 .sh .sql .java .kt .swift .rb .php .diff .patch .csv .props .targets .svg".Split(' '),
         StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> TextNames = new([".gitignore", ".gitattributes", ".editorconfig", "Dockerfile", "Makefile", "LICENSE"],
         StringComparer.OrdinalIgnoreCase);
@@ -155,7 +155,7 @@ internal sealed class FilePreview : Border, IDisposable
     internal Panel HeaderActions { get; }
     internal Panel FooterActions { get; }
 
-    public FilePreview(string reference, string? workspace, string? attachments, Func<FileReviewRequest, string?> reply, bool literalPath = false, bool preferDiff = false)
+    public FilePreview(string reference, string? workspace, string? attachments, Func<FileReviewRequest, string?> reply, bool literalPath = false, bool preferDiff = false, string? inlineHtml = null)
     {
         Focusable = true;
         Padding = new Thickness(16);
@@ -174,7 +174,8 @@ internal sealed class FilePreview : Border, IDisposable
         var goTo = new Button { Content = "Go to line", IsVisible = false };
         var diffText = SplitColumn();
         var unifiedScroll = new ScrollViewer { Content = diffText };
-        var image = new Image { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
+        var image = new ImagePreview();
+        image.Toolbar.IsVisible = false;
         var before = SplitColumn();
         var after = SplitColumn();
         var comparison = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 8 };
@@ -217,7 +218,12 @@ internal sealed class FilePreview : Border, IDisposable
         var source = new Button { Content = "Source", IsEnabled = false };
         var unified = new Button { Content = "Unified diff", IsEnabled = false };
         var sideBySide = new Button { Content = "Split diff", IsEnabled = false };
-        var modes = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { source, unified, sideBySide, foldAll, expandAll, lineNumber, goTo, choose } };
+        var renderHtml = new Button { Content = "Rendered", IsVisible = false };
+        var browser = new Button { Content = "Open in browser", IsVisible = false };
+        Avalonia.Automation.AutomationProperties.SetName(source, "Source");
+        Avalonia.Automation.AutomationProperties.SetName(browser, "Open in browser");
+        byte[]? snippet = null;
+        var modes = new WrapPanel { ItemSpacing = 6, LineSpacing = 4, Children = { source, unified, sideBySide, renderHtml, browser, foldAll, expandAll, lineNumber, goTo, choose, image.Toolbar } };
         HeaderActions = TrayvoraTheme.Row(close);
         var identity = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6, Children =
         {
@@ -231,8 +237,8 @@ internal sealed class FilePreview : Border, IDisposable
         Grid.SetRow(FooterActions, 2);
         grid.Children.AddRange([header, viewport, FooterActions]);
         Child = grid;
-        TrayvoraTheme.StyleControls(source, unified, sideBySide, foldAll, expandAll, lineNumber, goTo, close, choose);
-        foreach (var button in new[] { source, unified, sideBySide }) button.Classes.Add("chip");
+        TrayvoraTheme.StyleControls(source, unified, sideBySide, renderHtml, browser, foldAll, expandAll, lineNumber, goTo, close, choose);
+        foreach (var button in new[] { source, unified, sideBySide, renderHtml }) button.Classes.Add("chip");
 
         WrapPanel Questions(string name)
         {
@@ -409,6 +415,8 @@ internal sealed class FilePreview : Border, IDisposable
                 footerQuestions.IsEnabled = selectedQuestions.IsEnabled = false;
                 foldAll.IsVisible = expandAll.IsVisible = lineNumber.IsVisible = goTo.IsVisible = false;
             }
+            image.Toolbar.IsVisible = false;
+            renderHtml.IsEnabled = browser.IsEnabled = false;
             status.Text = "Opening file…";
             try
             {
@@ -420,6 +428,18 @@ internal sealed class FilePreview : Border, IDisposable
                     baseFolder = Path.GetDirectoryName(picked);
                 }
 
+                if (inlineHtml is not null)
+                {
+                    snippet ??= HtmlPreview.Encode(inlineHtml);
+                    body.Content = new HtmlPreview(snippet, null, message => status.Text = message, () => CloseRequested?.Invoke());
+                    status.Text = "Rendering HTML…";
+                    source.IsVisible = unified.IsVisible = sideBySide.IsVisible = footerQuestions.IsVisible = false;
+                    renderHtml.IsVisible = browser.IsVisible = browser.IsEnabled = true;
+                    TrayvoraTheme.SetSelected(renderHtml, true);
+                    mode = PreviewMode.Html;
+                    return;
+                }
+
                 // A user-picked source is explicitly scoped to its own folder.
                 var path = pickedFile is null
                     ? ResolvePath(location.Path, mustExist: false, literalPath, workspace, attachments)
@@ -427,17 +447,29 @@ internal sealed class FilePreview : Border, IDisposable
                 file = path;
                 title.Text = Path.GetFileName(path);
                 var isImage = ComposerAttachments.IsImage(path);
+                var canRender = HtmlPreview.Supports(path) && File.Exists(path);
+                renderHtml.IsVisible = browser.IsVisible = canRender;
                 var line = jump ?? (pickedFile is null ? location.Line : 1);
                 var end = jump ?? (pickedFile is null ? location.End : 1);
-                mode = requested == PreviewMode.Source && !File.Exists(path) && !isImage ? PreviewMode.Unified : requested;
+                mode = requested == PreviewMode.Html && !canRender ? PreviewMode.Source : requested;
+                if (mode == PreviewMode.Source && !File.Exists(path) && !isImage) mode = PreviewMode.Unified;
                 if (mode != PreviewMode.Source || isImage)
                     foldAll.IsVisible = expandAll.IsVisible = lineNumber.IsVisible = goTo.IsVisible = false;
-                if (mode == PreviewMode.Source && isImage)
+                if (mode == PreviewMode.Html && canRender)
                 {
-                    var bitmap = await Task.Run(() => ReadImage(path, 1600), ct);
+                    var html = await Task.Run(() => HtmlPreview.Read(path), ct);
+                    if (ct.IsCancellationRequested) return;
+                    body.Content = new HtmlPreview(html, Path.GetDirectoryName(path), message => status.Text = message, () => CloseRequested?.Invoke());
+                    version = "Rendering HTML…";
+                    excerpt = "";
+                }
+                else if (mode == PreviewMode.Source && isImage)
+                {
+                    var bitmap = await Task.Run(() => ReadImage(path, 4096), ct);
                     if (ct.IsCancellationRequested) { bitmap.Dispose(); return; }
                     var previous = _bitmap;
-                    image.Source = _bitmap = bitmap;
+                    _bitmap = bitmap;
+                    image.ShowImage(bitmap);
                     previous?.Dispose();
                     body.Content = image;
                     version = $"{bitmap.PixelSize.Width} × {bitmap.PixelSize.Height} preview";
@@ -481,8 +513,9 @@ internal sealed class FilePreview : Border, IDisposable
                 status.Text = string.IsNullOrEmpty(display) || display == "." ? version : $"{display}  ·  {version}";
                 ToolTip.SetTip(status, path);
                 choose.IsVisible = false;
-                footerQuestions.IsEnabled = selectedQuestions.IsEnabled = !isImage;
-                footerQuestions.IsVisible = !isImage;
+                image.Toolbar.IsVisible = isImage;
+                footerQuestions.IsEnabled = selectedQuestions.IsEnabled = !isImage && mode != PreviewMode.Html;
+                footerQuestions.IsVisible = !isImage && mode != PreviewMode.Html;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch (OperationCanceledException)
@@ -506,10 +539,12 @@ internal sealed class FilePreview : Border, IDisposable
                     if (file is not null)
                     {
                         source.IsEnabled = File.Exists(file);
+                        renderHtml.IsEnabled = browser.IsEnabled = renderHtml.IsVisible;
                         unified.IsEnabled = sideBySide.IsEnabled = !ComposerAttachments.IsImage(file);
                         TrayvoraTheme.SetSelected(source, mode == PreviewMode.Source);
                         TrayvoraTheme.SetSelected(unified, mode == PreviewMode.Unified);
                         TrayvoraTheme.SetSelected(sideBySide, mode == PreviewMode.Split);
+                        TrayvoraTheme.SetSelected(renderHtml, mode == PreviewMode.Html);
                     }
                 }
             }
@@ -541,6 +576,20 @@ internal sealed class FilePreview : Border, IDisposable
         source.Click += async (_, _) => { changes = null; await Load(PreviewMode.Source); };
         unified.Click += async (_, _) => await Load(PreviewMode.Unified);
         sideBySide.Click += async (_, _) => await Load(PreviewMode.Split);
+        renderHtml.Click += async (_, _) => await Load(PreviewMode.Html);
+        browser.Click += (_, _) =>
+        {
+            try
+            {
+                if (snippet is not null) HtmlPreview.OpenInBrowser(HtmlPreview.SaveSnippet(snippet));
+                else if (file is not null && HtmlPreview.Supports(file))
+                {
+                    using var validated = OpenRead(file, stable: true);
+                    HtmlPreview.OpenInBrowser(file);
+                }
+            }
+            catch (Exception error) when (IsReadError(error)) { status.Text = "Could not open the page in a browser."; }
+        };
         choose.Click += async (_, _) =>
         {
             if (TopLevel.GetTopLevel(this)?.StorageProvider is not { } picker) return;
@@ -551,7 +600,8 @@ internal sealed class FilePreview : Border, IDisposable
             }
             catch (Exception error) when (IsReadError(error)) { if (!ct.IsCancellationRequested) status.Text = error.Message; }
         };
-        _ = Load(preferDiff && !ComposerAttachments.IsImage(location.Path) ? PreviewMode.Unified : PreviewMode.Source);
+        _ = Load(preferDiff && !ComposerAttachments.IsImage(location.Path) ? PreviewMode.Unified
+            : inlineHtml is not null || HtmlPreview.Supports(location.Path) ? PreviewMode.Html : PreviewMode.Source);
     }
 
     private static void FormatDiff(SelectableTextBlock target, string text, bool numbered = false)
@@ -577,7 +627,7 @@ internal sealed class FilePreview : Border, IDisposable
     }
 
     internal const int MaxQuoteCharacters = 120_000;
-    private enum PreviewMode { Source, Unified, Split }
+    private enum PreviewMode { Source, Unified, Split, Html }
 
     private static SelectableTextBlock SplitColumn() => new DiffText { TextWrapping = TextWrapping.NoWrap, Classes = { "code" } };
 

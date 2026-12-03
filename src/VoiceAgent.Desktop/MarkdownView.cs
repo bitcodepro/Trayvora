@@ -95,7 +95,8 @@ internal sealed partial class MarkdownView : StackPanel
     private TextBox? _selectBox;
     private string? _plain;
     private string? _selectionSource;
-    internal string CopyText => _plain ??= ReadableText(_text ?? "");
+    internal string CopyText => _plain ??= _text is { } source && OpenHtml is not null && IsHtmlDocument(source)
+        ? source : ReadableText(_text ?? "");
 
     internal static string ReadableText(string text) => ReadableText(Markdown.Parse(text, Pipeline));
 
@@ -215,6 +216,19 @@ internal sealed partial class MarkdownView : StackPanel
             _text is null || text.StartsWith(_text, StringComparison.Ordinal);
         _text = text;
         _plain = null;
+        if (OpenHtml is not null && IsHtmlDocument(text))
+        {
+            if (_selectBox is { } plain) UpdateSelection(plain, _plain = text);
+            _imageCount = 0;
+            Truncate(0);
+            var html = Code(text, "html");
+            html.IsVisible = _selectBox is null;
+            Children.Insert(0, html);
+            _blocks.Add((text, html, 0));
+            Rebuilt++;
+            RefreshFormattedSelection(appended);
+            return;
+        }
         var document = Markdown.Parse(text, Pipeline);
         if (_selectBox is { } selecting)
             UpdateSelection(selecting, _plain = ReadableText(document));
@@ -241,6 +255,14 @@ internal sealed partial class MarkdownView : StackPanel
         }
         Truncate(index);
         RefreshFormattedSelection(appended);
+    }
+
+    private static bool IsHtmlDocument(string text)
+    {
+        var start = text.AsSpan().TrimStart();
+        return start.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase) ||
+            start.StartsWith("<html>", StringComparison.OrdinalIgnoreCase) ||
+            start.StartsWith("<html ", StringComparison.OrdinalIgnoreCase);
     }
 
     private void UpdateSelection(TextBox box, string plain)
@@ -334,13 +356,13 @@ internal sealed partial class MarkdownView : StackPanel
     {
         foreach (var inline in container)
         {
-            if (inline is LinkInline { IsImage: true } image)
+            if (inline is LinkInline image)
             {
                 var path = image.GetDynamicUrl?.Invoke() ?? image.Url;
                 if (path is not null && FilePreview.IsReference(path) && ComposerAttachments.IsImage(FilePreview.Parse(path).Path))
                     yield return (path, PlainText(image) is { Length: > 0 } alt ? alt : Path.GetFileName(FilePreview.Parse(path).Path));
             }
-            else if (inline is ContainerInline nested)
+            if (inline is ContainerInline nested)
             {
                 foreach (var item in LocalImages(nested)) yield return item;
             }
@@ -455,6 +477,18 @@ internal sealed partial class MarkdownView : StackPanel
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(12, 4, 4, 0) };
         Grid.SetColumn(copy, 1);
         header.Children.AddRange([name, copy]);
+        if (OpenHtml is { } openHtml && (string.Equals(language?.Trim(), "html", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(language?.Trim(), "htm", StringComparison.OrdinalIgnoreCase)))
+        {
+            header.ColumnDefinitions.Insert(1, new ColumnDefinition(GridLength.Auto));
+            Grid.SetColumn(copy, 2);
+            var preview = new Button { Content = "Preview HTML", FontSize = 11.5, Padding = new Thickness(7, 2), MinHeight = 0 };
+            TrayvoraTheme.Ghost(preview);
+            Avalonia.Automation.AutomationProperties.SetName(preview, "Preview HTML");
+            preview.Click += (_, _) => openHtml(code);
+            Grid.SetColumn(preview, 1);
+            header.Children.Add(preview);
+        }
         var body = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
@@ -659,6 +693,7 @@ internal sealed partial class MarkdownView : StackPanel
 
     internal Action<string>? OpenFile { get; init; }
     internal Func<string, Task<Bitmap?>>? PreviewImage { get; init; }
+    internal Action<string>? OpenHtml { get; init; }
 
     private void AttachLinks(SelectableTextBlock block, List<(int Start, int End, string Url)> links)
     {

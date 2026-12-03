@@ -20,6 +20,10 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="AvaloniaEdit.TextMate" />
     <PackageReference Include="Markdig" />
+    <PackageReference Include="Microsoft.Web.WebView2" GeneratePathProperty="true" ExcludeAssets="all" />
+    <Reference Include="Microsoft.Web.WebView2.Core" HintPath="$(PkgMicrosoft_Web_WebView2)/lib_manual/netcoreapp3.0/Microsoft.Web.WebView2.Core.dll" />
+    <Content Include="$(PkgMicrosoft_Web_WebView2)/runtimes/win-x64/native/WebView2Loader.dll" Link="WebView2Loader.dll"
+        CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="../../integrations/vscode/extension.js" LogicalName="Trayvora.IDE.extension.js" />
     <EmbeddedResource Include="../../integrations/vscode/package.json" LogicalName="Trayvora.IDE.package.json" />
     <EmbeddedResource Include="Assets/tray.png" />
