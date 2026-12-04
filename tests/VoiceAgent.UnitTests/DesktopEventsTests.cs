@@ -174,7 +174,7 @@ public sealed partial class DesktopEventsTests
     private static void VerifyWorkbenchPreview()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-workbench-");
-        var window = new Window { Width = 1180, Height = 720 };
+        var window = new Window { Width = 1028, Height = 720 };
         DiscussionWindow? view = null;
         try
         {
@@ -297,17 +297,39 @@ public sealed partial class DesktopEventsTests
                 splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragDeltaEvent, Vector = new Vector(delta, 0) });
                 splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragCompletedEvent, Vector = new Vector(2, 10) });
             }
-            Drag(leftDivider, 55);
-            PumpUntil(() => sidebar.Bounds.Width > initialSidebar + 45);
-            Assert.InRange(sidebar.Bounds.Width - initialSidebar, 53, 57);
+            const double tolerance = 2;
+            // A small Windows desktop can arrange the window narrower than its requested width.
+            // Leave room for a second drag and a separate check at the chat's minimum width.
+            var leftMove = Math.Floor(Math.Min(55, (initialChat - chatColumn.MinWidth) / 2));
+            Assert.InRange(leftMove, 8, 55);
+            Drag(leftDivider, leftMove);
+            PumpUntil(() => Math.Abs(sidebar.Bounds.Width - initialSidebar - leftMove) <= tolerance);
+            Assert.InRange(sidebar.Bounds.Width - initialSidebar, leftMove - tolerance, leftMove + tolerance);
             Assert.InRange(filesColumn.ActualWidth - initialFiles, -1, 1);
+
             var sidebarWidth = sidebar.Bounds.Width;
-            Drag(rightDivider, -70);
-            PumpUntil(() => filesColumn.ActualWidth > initialFiles + 60);
-            Assert.InRange(filesColumn.ActualWidth - initialFiles, 68, 72);
+            var rightMove = Math.Floor(Math.Min(70, (chatColumn.ActualWidth - chatColumn.MinWidth) / 2));
+            Assert.InRange(rightMove, 8, 70);
+            Drag(rightDivider, -rightMove);
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - initialFiles - rightMove) <= tolerance);
+            Assert.InRange(filesColumn.ActualWidth - initialFiles, rightMove - tolerance, rightMove + tolerance);
             Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
-            Assert.InRange(initialChat - chatColumn.ActualWidth, 123, 127);
+            var totalMove = leftMove + rightMove;
+            Assert.InRange(initialChat - chatColumn.ActualWidth, totalMove - tolerance, totalMove + tolerance);
+
             var filesWidth = filesColumn.ActualWidth;
+            var growthUntilChatMinimum = chatColumn.ActualWidth - chatColumn.MinWidth;
+            Assert.InRange(growthUntilChatMinimum, 8, filesColumn.MaxWidth - filesWidth - tolerance);
+            Drag(rightDivider, -(growthUntilChatMinimum + 32));
+            PumpUntil(() => Math.Abs(chatColumn.ActualWidth - chatColumn.MinWidth) <= tolerance);
+            Assert.InRange(chatColumn.ActualWidth - chatColumn.MinWidth, -tolerance, tolerance);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, growthUntilChatMinimum - tolerance,
+                growthUntilChatMinimum + tolerance);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            Drag(rightDivider, filesColumn.ActualWidth - filesWidth);
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            filesWidth = filesColumn.ActualWidth;
             var storedWidths = settings.PanelWidths;
             Assert.InRange(storedWidths.Discussions!.Value - sidebarWidth, -1, 1);
             Assert.InRange(storedWidths.Files!.Value - filesWidth, -1, 1);
