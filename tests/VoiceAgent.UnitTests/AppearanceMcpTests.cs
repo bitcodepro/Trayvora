@@ -45,6 +45,63 @@ public sealed class AppearanceMcpTests
     }
 
     [Fact]
+    public void TypographyAreasPatchIndependentlyAndKeepTheirLegacyFallbacks()
+    {
+        var folder = Directory.CreateTempSubdirectory("trayvora-typography-mcp-");
+        try
+        {
+            AppearanceProfile.Update(folder.FullName, _ => new AppearanceOptions(
+                Chat: new("Segoe UI", 18, "#334455"),
+                Input: new("Arial", 15, "#223344")));
+            AppearanceProfile.SetAccess(folder.FullName, true);
+            var result = Exchange(folder.FullName, """
+                {"theme":"light","typography":{"agent-replies":{"font":"Georgia","size":22,"color":"#193852"},
+                "composer":{"font":"Consolas","size":17,"color":"#284563"},
+                "sidebar":{"font":"Verdana","size":16,"color":"#391B61"},
+                "buttons":{"font":"Arial","size":15,"color":"#104A40"}}}
+                """).GetProperty("structuredContent");
+            var areas = result.GetProperty("typographyAreas").EnumerateArray()
+                .ToDictionary(area => area.GetProperty("id").GetString()!);
+            foreach (var id in new[] { "agent-replies", "user-messages", "activity", "composer", "sidebar", "buttons" })
+                Assert.False(string.IsNullOrWhiteSpace(areas[id].GetProperty("scope").GetString()));
+
+            var stored = Appearance.Read(AppearanceProfile.PathFor(folder.FullName));
+            Assert.Equal(new TextLook("Georgia", 22, "#193852"), stored.Look(true, "agent-replies"));
+            Assert.Equal(new TextLook("Consolas", 17, "#284563"), stored.Look(true, "composer"));
+            Assert.Equal(new TextLook("Verdana", 16, "#391B61"), stored.Look(true, "sidebar"));
+            Assert.Equal(new TextLook("Arial", 15, "#104A40"), stored.Look(true, "buttons"));
+            Assert.Equal(new TextLook("Segoe UI", 18, "#334455"), stored.Look(true, "user-messages"));
+            Assert.Equal(stored.Chat, stored.Look(false, "agent-replies"));
+            Assert.Equal(stored.Input, stored.Look(false, "composer"));
+            Assert.Equal(new TextLook(), stored.Look(false, "sidebar"));
+
+            var reset = Exchange(folder.FullName, """{"theme":"light","typography":{"agent-replies":{"size":null}}}""")
+                .GetProperty("structuredContent").GetProperty("light").GetProperty("typography");
+            Assert.Equal("Georgia", reset.GetProperty("agent-replies").GetProperty("font").GetString());
+            Assert.Equal(18, reset.GetProperty("agent-replies").GetProperty("size").GetInt32());
+            Assert.Null(Appearance.Read(AppearanceProfile.PathFor(folder.FullName)).Overrides(true, "agent-replies").Size);
+            Assert.Equal("#193852", reset.GetProperty("agent-replies").GetProperty("color").GetString());
+            Assert.Equal(16, reset.GetProperty("sidebar").GetProperty("size").GetInt32());
+
+            var colorOnly = Exchange(folder.FullName, """{"theme":"dark","typography":{"agent-replies":{"color":"#A8CBE5"}}}""");
+            Assert.False(colorOnly.TryGetProperty("isError", out var colorError) && colorError.GetBoolean());
+            stored = Appearance.Read(AppearanceProfile.PathFor(folder.FullName));
+            Assert.Equal(new TextLook(Color: "#A8CBE5"), stored.Overrides(false, "agent-replies"));
+            Assert.Equal(new TextLook("Segoe UI", 18, "#A8CBE5"), stored.Look(false, "agent-replies"));
+
+            var shared = Exchange(folder.FullName, """{"theme":"dark","typography":{"chat":{"font":"Verdana","size":21}}}""")
+                .GetProperty("structuredContent").GetProperty("dark").GetProperty("typography").GetProperty("agent-replies");
+            Assert.Equal("Verdana", shared.GetProperty("font").GetString());
+            Assert.Equal(21, shared.GetProperty("size").GetInt32());
+            Assert.Equal("#A8CBE5", shared.GetProperty("color").GetString());
+            stored = Appearance.Read(AppearanceProfile.PathFor(folder.FullName));
+            Assert.Equal(new TextLook(Color: "#A8CBE5"), stored.Overrides(false, "agent-replies"));
+            Assert.Equal(new TextLook("Verdana", 21, "#A8CBE5"), stored.Look(false, "agent-replies"));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void ResettingPrimaryInkPreservesTheLegacyOnAccentColor()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-appearance-");
@@ -273,13 +330,14 @@ public sealed class AppearanceMcpTests
 
     private static JsonElement Exchange(string directory, string patch)
     {
+        using var arguments = JsonDocument.Parse(patch);
         using var input = new StringReader("""
             {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}
             {"jsonrpc":"2.0","method":"notifications/initialized"}
             {"jsonrpc":"2.0","id":2,"method":"tools/list"}
             {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_appearance"}}
             {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_appearance","arguments":
-            """.TrimEnd() + patch + "}}\n");
+            """.TrimEnd() + JsonSerializer.Serialize(arguments.RootElement) + "}}\n");
         using var output = new StringWriter();
         AppearanceMcp.Run(directory, input, output);
         var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);

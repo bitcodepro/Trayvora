@@ -45,8 +45,8 @@ internal sealed partial class MarkdownView : StackPanel
     private double _size;
     private string? _text;
 
-    /// <param name="fontSize">Size at the default theme; the Theme setting for chat text shifts it.</param>
-    public MarkdownView(double fontSize = 13.5)
+    /// <param name="fontSize">Reply text size when the user has not set an override.</param>
+    public MarkdownView(double fontSize = Appearance.DefaultReplySize)
     {
         _baseSize = fontSize;
         _size = ThemedSize();
@@ -56,7 +56,7 @@ internal sealed partial class MarkdownView : StackPanel
         DetachedFromVisualTree += (_, _) => Appearance.Changed -= Restyle;
     }
 
-    private double ThemedSize() => Math.Clamp(_baseSize + Appearance.ChatSize - Appearance.DefaultChatSize, Appearance.MinSize, Appearance.MaxSize);
+    private double ThemedSize() => Appearance.Look(AppearanceProfile.Replies).Size ?? _baseSize;
 
     /// <summary>Redraws with the new chat text size.</summary>
     private bool _plainByDefault;
@@ -70,7 +70,7 @@ internal sealed partial class MarkdownView : StackPanel
             if (Selecting != _plainByDefault) ToggleSelecting(focus: false);
         }
         var size = ThemedSize();
-        var chat = Appearance.Look("chat");
+        var chat = Appearance.Look(AppearanceProfile.Replies);
         var code = Appearance.Look("code");
         if (size == _size && _chatLook == chat && _codeLook == code) return;
         _chatLook = chat;
@@ -81,6 +81,7 @@ internal sealed partial class MarkdownView : StackPanel
             selected.FontFamily = Appearance.Font(chat);
             selected.Foreground = Appearance.Brush(chat);
             selected.FontSize = size;
+            selected.LineHeight = LineHeight(size);
         }
         var text = _text;
         ClearFormattedSelection();
@@ -166,13 +167,14 @@ internal sealed partial class MarkdownView : StackPanel
             SelectingChanged?.Invoke();
             return;
         }
+        var reply = Appearance.Look(AppearanceProfile.Replies);
         var box = new TextBox
         {
             Text = CopyText, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
             Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
             FontSize = _size, MinHeight = 0, CaretBrush = Brushes.Transparent,
             // Set here so the Theme setting for typed text does not restyle a message.
-            FontFamily = Appearance.Font(Appearance.Look("chat")), Foreground = Appearance.Brush(Appearance.Look("chat")),
+            FontFamily = Appearance.Font(reply), Foreground = Appearance.Brush(reply),
             LineHeight = LineHeight(_size),
         };
         _selectionSource = _text;
@@ -392,10 +394,22 @@ internal sealed partial class MarkdownView : StackPanel
         return panel;
     }
 
-    private SelectableTextBlock Plain(string text) => new()
+    private SelectableTextBlock ReplyText(double size)
     {
-        Text = text, TextWrapping = TextWrapping.Wrap, FontSize = _size, LineHeight = LineHeight(_size),
-    };
+        var look = Appearance.Look(AppearanceProfile.Replies);
+        return new SelectableTextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, FontSize = size, LineHeight = LineHeight(size),
+            FontFamily = Appearance.Font(look), Foreground = Appearance.Brush(look),
+        };
+    }
+
+    private SelectableTextBlock Plain(string text)
+    {
+        var block = ReplyText(_size);
+        block.Text = text;
+        return block;
+    }
 
     private static double LineHeight(double size) => Math.Round(size * 1.48);
 
@@ -553,10 +567,7 @@ internal sealed partial class MarkdownView : StackPanel
 
     private SelectableTextBlock TextOf(ContainerInline? inline, double? size = null)
     {
-        var block = new SelectableTextBlock
-        {
-            TextWrapping = TextWrapping.Wrap, FontSize = size ?? _size, LineHeight = LineHeight(size ?? _size),
-        };
+        var block = ReplyText(size ?? _size);
         if (inline is null) return block;
         // Text without formatting stays a plain string: cheaper, and simple replies read the same as before.
         if (PlainText(inline) is { } plain)

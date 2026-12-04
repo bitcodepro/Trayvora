@@ -263,12 +263,14 @@ internal sealed partial class DiscussionWindow(
         TrayvoraTheme.Ghost(_delete);
         _loadDesktop.IsVisible = desktopChats is not null;
         _editor.Classes.Add("bare");
+        _editor.Classes.Add("discussion-composer-input");
         _title.Classes.Add("bare");
         _scroll.Content = _messages;
         // Follow new text only while the reader is at the bottom; otherwise offer a jump button.
         _scroll.ScrollChanged += (_, args) =>
         {
-            if (args.OffsetDelta.Y == 0) return;
+            // Layout can adjust the offset while a reply grows or the composer resizes.
+            if (args.OffsetDelta.Y == 0 || args.ExtentDelta.Y != 0 || args.ViewportDelta.Y != 0) return;
             _stick = _scroll.Offset.Y >= _scroll.Extent.Height - _scroll.Viewport.Height - 48;
             if (_stick) _jump.IsVisible = false;
         };
@@ -2493,16 +2495,49 @@ internal sealed partial class DiscussionWindow(
         var saved = Persist(room, preserveReply: receivedReply);
         if (ReferenceEquals(room, _room))
         {
-            if (room.Messages.Count == 1) { _messages.Children.Clear(); _rendered.Clear(); }
+            if (room.Messages.Count == 1)
+            {
+                _messages.Children.Clear();
+                _rendered.Clear();
+                foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
+            }
             UpdateTimelineDate();
-            // Finished messages go above the replies that are still being written.
-            foreach (var bubble in _live.Values) _messages.Children.Remove(bubble.Row);
-            Render(message, scroll: false);
-            foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
-            ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
+            // Insert above the live rows without detaching them or moving their selection.
+            Render(message, scroll: false, insertAt: _messages.Children.Count - _live.Count);
+            if (message.Sender == DiscussionMember.Boss && _live.Count > 0 && message.PostId is { } postId)
+                RevealSentMessage(room, postId);
+            else ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
         }
         RefreshList();
         return saved;
+    }
+
+    private void RevealSentMessage(DiscussionRoom room, Guid postId)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!ReferenceEquals(room, _room) ||
+                room.Messages.FindLast(message => message.PostId == postId) is not { } current ||
+                !_rendered.TryGetValue(current, out var row) ||
+                row.TranslatePoint(default, _scroll) is not { } origin) return;
+
+            var viewport = _scroll.Viewport.Height;
+            var height = Math.Min(row.Bounds.Height, viewport);
+            if (height <= 0 || InView(origin.Y)) return;
+            var remaining = Math.Max(0, _scroll.Extent.Height - viewport - _scroll.Offset.Y);
+            if (_stick && InView(origin.Y - remaining))
+            {
+                ScrollToEnd();
+                return;
+            }
+
+            // Leaving the tail to reveal a message must stop the live reply from pulling it away.
+            _stick = false;
+            _jump.IsVisible = true;
+            row.BringIntoView(new Rect(0, 0, row.Bounds.Width, height));
+
+            bool InView(double top) => top >= -1 && top + height <= viewport + 1;
+        }, DispatcherPriority.Loaded);
     }
 
     // ── Rendering ────────────────────────────────────────────────────────
@@ -2829,7 +2864,10 @@ internal sealed partial class DiscussionWindow(
 
     private Control UserMessage(DiscussionMessage message)
     {
-        var text = new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, Classes = { "chat-text" } };
+        var text = new SelectableTextBlock
+        {
+            Text = message.Text, FontSize = 15, LineHeight = 22, TextWrapping = TextWrapping.Wrap, Classes = { "chat-text" },
+        };
         if (_room is not { } room) return text;
         var folder = AttachmentsFolder(room);
         var files = ComposerAttachments.FilesIn(message.Text, folder);
@@ -3179,7 +3217,7 @@ internal sealed partial class DiscussionWindow(
         _jump.IsVisible = false;
         Dispatcher.UIThread.Post(() =>
         {
-            if (_room?.Messages.Count > 0 || _live.Count > 0) _scroll.ScrollToEnd();
+            if (_stick && (_room?.Messages.Count > 0 || _live.Count > 0)) _scroll.ScrollToEnd();
         }, DispatcherPriority.Background);
     }
 

@@ -55,6 +55,7 @@ public sealed partial class DesktopEventsTests
                 VerifyDiscussionRename();
                 VerifyDiscussionFolders();
                 VerifyWorkbenchPreview();
+                VerifyConstrainedWorkbenchSplitter();
                 VerifyHtmlPreviewProfileFailure();
                 VerifySettingsCategories();
                 VerifyAppearanceReload();
@@ -174,7 +175,7 @@ public sealed partial class DesktopEventsTests
     private static void VerifyWorkbenchPreview()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-workbench-");
-        var window = new Window { Width = 1180, Height = 720 };
+        var window = new Window { Width = 1028, Height = 720 };
         DiscussionWindow? view = null;
         try
         {
@@ -277,9 +278,62 @@ public sealed partial class DesktopEventsTests
                 return button;
             }
             void TogglePanel(string name) => VisiblePanelControl(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            GridSplitter Divider(string name) => view.GetLogicalDescendants().OfType<GridSplitter>()
+                .Single(splitter => AutomationProperties.GetName(splitter) == name);
+            var leftDivider = Divider("Resize discussions");
+            var rightDivider = Divider("Resize file explorer");
+            var shell = Assert.IsType<Grid>(leftDivider.Parent);
+            var chatColumn = shell.ColumnDefinitions[2];
+            var filesColumn = shell.ColumnDefinitions[4];
+            var settings = new DiscussionSettings(folder.FullName);
+            settings.SaveRounds(7);
+
+            PumpUntil(() => sidebar.Bounds.Width > 0 && filesColumn.ActualWidth > 0 && chatColumn.ActualWidth > 0);
+            var initialSidebar = sidebar.Bounds.Width;
+            var initialFiles = filesColumn.ActualWidth;
+            var initialChat = chatColumn.ActualWidth;
+            const double tolerance = 2;
+            // A small Windows desktop can arrange the window narrower than its requested width.
+            // Leave room for a second drag and a separate check at the chat's minimum width.
+            var leftMove = Math.Floor(Math.Min(55, (initialChat - chatColumn.MinWidth) / 2));
+            Assert.InRange(leftMove, 8, 55);
+            DragDivider(leftDivider, leftMove);
+            PumpUntil(() => Math.Abs(sidebar.Bounds.Width - initialSidebar - leftMove) <= tolerance);
+            Assert.InRange(sidebar.Bounds.Width - initialSidebar, leftMove - tolerance, leftMove + tolerance);
+            Assert.InRange(filesColumn.ActualWidth - initialFiles, -1, 1);
+
+            var sidebarWidth = sidebar.Bounds.Width;
+            var rightMove = Math.Floor(Math.Min(70, (chatColumn.ActualWidth - chatColumn.MinWidth) / 2));
+            Assert.InRange(rightMove, 8, 70);
+            DragDivider(rightDivider, -rightMove);
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - initialFiles - rightMove) <= tolerance);
+            Assert.InRange(filesColumn.ActualWidth - initialFiles, rightMove - tolerance, rightMove + tolerance);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            var totalMove = leftMove + rightMove;
+            Assert.InRange(initialChat - chatColumn.ActualWidth, totalMove - tolerance, totalMove + tolerance);
+
+            var filesWidth = filesColumn.ActualWidth;
+            var growthUntilChatMinimum = chatColumn.ActualWidth - chatColumn.MinWidth;
+            Assert.InRange(growthUntilChatMinimum, 8, filesColumn.MaxWidth - filesWidth - tolerance);
+            DragDivider(rightDivider, -(growthUntilChatMinimum + 32));
+            PumpUntil(() => Math.Abs(chatColumn.ActualWidth - chatColumn.MinWidth) <= tolerance);
+            Assert.InRange(chatColumn.ActualWidth - chatColumn.MinWidth, -tolerance, tolerance);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, growthUntilChatMinimum - tolerance,
+                growthUntilChatMinimum + tolerance);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            DragDivider(rightDivider, filesColumn.ActualWidth - filesWidth);
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            filesWidth = filesColumn.ActualWidth;
+            var storedWidths = settings.PanelWidths;
+            Assert.InRange(storedWidths.Discussions!.Value - sidebarWidth, -1, 1);
+            Assert.InRange(storedWidths.Files!.Value - filesWidth, -1, 1);
+            Assert.Equal(7, settings.Rounds);
 
             TogglePanel("Collapse discussions");
             TogglePanel("Collapse file explorer");
+            Assert.False(leftDivider.IsEffectivelyVisible);
+            Assert.False(rightDivider.IsEffectivelyVisible);
             var toolbar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-header"));
             var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline")
                 .GetLogicalAncestors().OfType<Grid>().First();
@@ -307,11 +361,32 @@ public sealed partial class DesktopEventsTests
             VisiblePanelControl("Collapse discussions");
             VisiblePanelControl("Collapse file explorer");
             VisiblePanelControl("Collapse header");
+            Assert.True(leftDivider.IsEffectivelyVisible);
+            Assert.True(rightDivider.IsEffectivelyVisible);
+            PumpUntil(() => Math.Abs(sidebar.Bounds.Width - sidebarWidth) < 1 && Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            rightDivider.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right });
+            PumpUntil(() => filesColumn.ActualWidth < filesWidth - 12);
+            Assert.InRange(filesWidth - filesColumn.ActualWidth, 14, 18);
+            filesWidth = filesColumn.ActualWidth;
+            storedWidths = new DiscussionSettings(folder.FullName).PanelWidths;
+            Assert.InRange(storedWidths.Files!.Value - filesWidth, -1, 1);
+            settings.SaveRounds(6);
+            Assert.Equal(storedWidths, settings.PanelWidths);
 
             window.Width = 900;
             TogglePanel("Expand file explorer");
             VisiblePanelControl("Collapse file explorer");
+            PumpUntil(() => filesColumn.ActualWidth > 0 &&
+                Math.Abs(shell.ColumnDefinitions.Sum(column => column.ActualWidth) - shell.Bounds.Width) < 2);
+            Assert.InRange(shell.ColumnDefinitions.Sum(column => column.ActualWidth) - shell.Bounds.Width, -2, 2);
+            Assert.True(chatColumn.ActualWidth >= 419);
+            Assert.Equal(storedWidths, settings.PanelWidths);
             window.Width = 1180;
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
             var codexSearch = view.GetLogicalDescendants().OfType<TextBox>()
                 .Single(box => AutomationProperties.GetName(box) == "Search Codex chats");
             Assert.False(codexSearch.IsEffectivelyVisible);
@@ -334,6 +409,10 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true));
             Assert.Contains(view.GetLogicalDescendants().OfType<SourceCodeView>(), box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true);
             Click("Maximize");
+            var maximized = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            var previewHost = Assert.IsType<Grid>(maximized.Parent);
+            Assert.Same(shell, previewHost.Parent);
+            Assert.Equal(shell.ColumnDefinitions.Count, Grid.GetColumnSpan(previewHost));
             Click("Restore");
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
             Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());
@@ -558,6 +637,105 @@ public sealed partial class DesktopEventsTests
         {
             view?.DisposeWorkbench();
             window.Close();
+            DeleteClosedWorkspace(folder);
+        }
+    }
+
+    private static void DragDivider(GridSplitter splitter, double delta)
+    {
+        splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragStartedEvent, Vector = new Vector(2, 10) });
+        splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragDeltaEvent, Vector = new Vector(delta, 0) });
+        splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragCompletedEvent, Vector = new Vector(2, 10) });
+    }
+
+    private static void VerifyConstrainedWorkbenchSplitter()
+    {
+        const double preferred = 500;
+        const double wideWindow = 1540;
+        var folder = Directory.CreateTempSubdirectory("trayvora-constrained-workbench-");
+        // Exercise exact workbench widths even when the runner's desktop caps native window size.
+        var host = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var window = new Window { Width = 1028, Height = 680, Content = host };
+        var settings = new DiscussionSettings(folder.FullName);
+        settings.SavePanelWidths(preferred, preferred);
+
+        DiscussionWindow CreateView()
+        {
+            var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
+            var workbench = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Resize sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+            {
+                ExplorerSettingsDirectory = folder.FullName,
+                Width = wideWindow,
+            };
+            workbench.Initialize();
+            return workbench;
+        }
+
+        static GridSplitter FilesDivider(DiscussionWindow workbench) =>
+            Assert.Single(workbench.GetLogicalDescendants().OfType<GridSplitter>(),
+                control => AutomationProperties.GetName(control) == "Resize file explorer");
+
+        static void AssertWidths(Grid shell, double discussionsWidth, double filesWidth)
+        {
+            var left = shell.ColumnDefinitions[0];
+            var right = shell.ColumnDefinitions[4];
+            PumpUntil(() => Math.Abs(left.ActualWidth - discussionsWidth) <= 1 && Math.Abs(right.ActualWidth - filesWidth) <= 1);
+            Assert.InRange(left.ActualWidth - discussionsWidth, -1, 1);
+            Assert.InRange(right.ActualWidth - filesWidth, -1, 1);
+        }
+
+        var view = CreateView();
+        try
+        {
+            host.Content = view;
+            window.Show();
+            var splitter = FilesDivider(view);
+            var shell = Assert.IsType<Grid>(splitter.Parent);
+            var left = shell.ColumnDefinitions[0];
+            var right = shell.ColumnDefinitions[4];
+            AssertWidths(shell, preferred, preferred);
+
+            view.Width = 1100;
+            PumpUntil(() => left.ActualWidth < 499 && right.ActualWidth < 499);
+            Assert.InRange(left.ActualWidth, left.MinWidth, 499);
+            Assert.InRange(right.ActualWidth, right.MinWidth + 60, 499);
+            var leftWidth = left.ActualWidth;
+            var rightWidthBeforeDrag = right.ActualWidth;
+            DragDivider(splitter, 60);
+            PumpUntil(() => right.ActualWidth < rightWidthBeforeDrag - 48);
+            Assert.InRange(rightWidthBeforeDrag - right.ActualWidth, 58, 62);
+            Assert.InRange(left.ActualWidth - leftWidth, -1, 1);
+            var rightWidth = right.ActualWidth;
+            var stored = settings.PanelWidths;
+            Assert.Equal(preferred, stored.Discussions);
+            Assert.InRange(stored.Files!.Value - rightWidth, -1, 1);
+
+            WaitForButton(view, "Collapse file explorer").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => !splitter.IsEffectivelyVisible);
+            Assert.False(splitter.IsEffectivelyVisible);
+            WaitForButton(view, "Expand file explorer").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            AssertWidths(shell, leftWidth, rightWidth);
+
+            view.Width = 1150;
+            PumpUntil(() => left.ActualWidth > leftWidth + 10);
+            Assert.InRange(left.ActualWidth, leftWidth + 10, preferred);
+            Assert.InRange(right.ActualWidth - rightWidth, -1, 1);
+
+            view.Width = wideWindow;
+            AssertWidths(shell, preferred, rightWidth);
+            Assert.Equal(stored, new DiscussionSettings(folder.FullName).PanelWidths);
+
+            host.Content = null;
+            view.DisposeWorkbench();
+            view = CreateView();
+            host.Content = view;
+            AssertWidths(Assert.IsType<Grid>(FilesDivider(view).Parent), preferred, rightWidth);
+        }
+        finally
+        {
+            window.Close();
+            view.DisposeWorkbench();
             DeleteClosedWorkspace(folder);
         }
     }
@@ -1556,7 +1734,7 @@ public sealed partial class DesktopEventsTests
     private static void VerifyStreamingSession()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-stream-");
-        var window = new Window { Width = 1000, Height = 700 };
+        var window = new Window { Width = 1480, Height = 700 };
         try
         {
             var store = new DiscussionStore(folder.FullName);
@@ -1603,6 +1781,8 @@ public sealed partial class DesktopEventsTests
             Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == publicSummary);
             var liveLog = reasoning.GetLogicalAncestors().OfType<Expander>().Single(panel => Equals(panel.Header, "Activity"));
             Assert.True(liveLog.IsExpanded);
+            Assert.Equal(Avalonia.Layout.HorizontalAlignment.Left, liveLog.HorizontalAlignment);
+            Assert.Equal(0, liveLog.Bounds.X, precision: 2);
             var liveText = liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>()
                 .Where(block => block.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(block.Text))
                 .Select(block => block.Text!).ToArray();
@@ -1653,6 +1833,7 @@ public sealed partial class DesktopEventsTests
                 .Single(log => Equals(log.Header, "Activity") && log.GetLogicalDescendants().OfType<SelectableTextBlock>()
                     .Any(block => block.Text == "Read · Sample.cs"));
             Assert.False(savedLog.IsExpanded);
+            Assert.Equal(Avalonia.Layout.HorizontalAlignment.Left, savedLog.HorizontalAlignment);
             savedLog.IsExpanded = true;
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
@@ -1660,6 +1841,7 @@ public sealed partial class DesktopEventsTests
             var savedAsk = Assert.Single(savedLog.GetLogicalDescendants().OfType<Button>(),
                 button => Equals(button.Content, "Ask about selected step"));
             AskAboutToolDetails(savedLog, savedAsk);
+            Assert.Equal(0, savedLog.Bounds.X, precision: 2);
             CheckDraft();
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
@@ -1874,7 +2056,7 @@ public sealed partial class DesktopEventsTests
             DiscussionMessage Message(string text) => store.ReadRoom(room.Id).Messages.Single(message => message.Text == text);
             Post("Codex first");
             PumpUntil(() => opened.Count == 1);
-            opened[0].Stream.Activity("Connecting");
+            opened[0].Stream.Activity("Connecting", record: false);
             Assert.Equal(DeliveryRecipients.Codex, Message("Codex first").UnconfirmedFor);
             opened[0].Stream.Append("Codex has started answering");
             PumpUntil(() => Message("Codex first").UnconfirmedFor == DeliveryRecipients.None);
@@ -1887,12 +2069,44 @@ public sealed partial class DesktopEventsTests
                 editor.Text = text;
                 editor.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, KeyModifiers = modifiers });
             }
+            var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline");
+            var scroll = Assert.Single(view.GetLogicalDescendants().OfType<ScrollViewer>(), viewer => ReferenceEquals(viewer.Content, timeline));
+            bool InViewport(string text)
+            {
+                var message = timeline.GetLogicalDescendants().OfType<SelectableTextBlock>().SingleOrDefault(block => block.Text == text);
+                return message?.TranslatePoint(default, scroll) is { } point &&
+                    point.Y >= -1 && point.Y + message.Bounds.Height <= scroll.Viewport.Height + 1;
+            }
+            void ShowLongReply(ReplyStream stream, string lastLine, bool manuallyScroll = true)
+            {
+                stream.Replace(string.Join("\n\n", Enumerable.Range(1, 45).Select(index => $"Live paragraph {index}")) + "\n\n" + lastLine);
+                PumpUntil(() => timeline.GetLogicalDescendants().OfType<SelectableTextBlock>().Any(block => block.Text == lastLine));
+                if (manuallyScroll) scroll.ScrollToEnd();
+                PumpUntil(() => InViewport(lastLine));
+                Assert.True(InViewport(lastLine), $"Live tail was outside the viewport. Offset {scroll.Offset.Y}, extent {scroll.Extent.Height}, viewport {scroll.Viewport.Height}, jump visible {NamedJump().IsVisible}.");
+            }
+
+            Button NamedJump() => view.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "↓  New messages"));
             var updates = new List<(DiscussionMember Agent, string Text)>();
             view.SupportsLiveInput = true;
+            WaitForButton(view, "Collapse header").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => timeline.GetLogicalDescendants().OfType<SelectableTextBlock>().Any(block => block.Text == "Codex has started answering"));
+            NamedJump().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(() => InViewport("Codex has started answering"));
+            Assert.True(InViewport("Codex has started answering"), $"Short reply was outside the viewport. Offset {scroll.Offset.Y}, extent {scroll.Extent.Height}, viewport {scroll.Viewport.Height}.");
             Enter("Keep the public interface");
+            PumpUntil(() => InViewport("Keep the public interface"));
+            Assert.True(InViewport("Keep the public interface"));
+            Pump(Task.Delay(75));
+            Assert.False(NamedJump().IsVisible);
+            ShowLongReply(opened[0].Stream, "End of the live Codex reply", manuallyScroll: false);
             Enter("And keep the old file format");
             Pump(view.PendingSaves);
+            PumpUntil(() => InViewport("And keep the old file format"));
+            Assert.True(InViewport("And keep the old file format"));
+            Assert.False(opened[0].Reply.Task.IsCompleted);
             Assert.Empty(updates);
+            opened[0].Stream.Replace("Codex has started answering");
             opened[0].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Codex, text)); return Task.CompletedTask; };
             PumpUntil(() => updates.Count == 2);
             Assert.Equal([(DiscussionMember.Codex, "Keep the public interface"), (DiscussionMember.Codex, "And keep the old file format")], updates);
@@ -1912,9 +2126,17 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => Message("Claude independent").UnconfirmedFor == DeliveryRecipients.None);
             Assert.Equal(DeliveryRecipients.None, Message("Claude independent").UnconfirmedFor);
             Assert.False(opened[1].Reply.Task.IsCompleted);
-            opened[1].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Claude, text)); return Task.CompletedTask; };
+            ShowLongReply(opened[1].Stream, "End of the live Claude reply");
+            var claudeReceipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            opened[1].Stream.Steer = (text, token) => { updates.Add((DiscussionMember.Claude, text)); return claudeReceipt.Task.WaitAsync(token); };
             Enter("Проверь ещё случай с пустым вводом");
             PumpUntil(() => updates.Count == 3);
+            PumpUntil(() => InViewport("Проверь ещё случай с пустым вводом"));
+            Assert.True(InViewport("Проверь ещё случай с пустым вводом"));
+            Assert.Equal(DeliveryRecipients.Claude, Message("Проверь ещё случай с пустым вводом").UnconfirmedFor);
+            Assert.False(opened[1].Reply.Task.IsCompleted);
+            claudeReceipt.SetResult();
+            PumpUntil(() => Message("Проверь ещё случай с пустым вводом").UnconfirmedFor == DeliveryRecipients.None);
             Pump(view.PendingSaves);
             Assert.Equal((DiscussionMember.Claude, "Проверь ещё случай с пустым вводом"), updates[2]);
             Assert.Equal(DeliveryRecipients.None, Message(updates[2].Text).UnconfirmedFor);

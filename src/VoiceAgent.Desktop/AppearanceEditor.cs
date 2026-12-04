@@ -1,7 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Layout;
 using Avalonia.Media;
 
 namespace VoiceAgent.Desktop;
@@ -23,44 +22,15 @@ internal static partial class Appearance
         var color = new TextBox { PlaceholderText = "#RRGGBB", MaxLength = 7, Width = 112 };
         var clearColor = TrayvoraTheme.Chip("Default color");
 
-        var role = new ComboBox { ItemsSource = AppearanceProfile.Roles.Select(item => UiLanguage.T(item.Label)).ToArray(), SelectedIndex = 0, MinWidth = 170 };
-        var font = new TextBox { MaxLength = 100, Width = 195, PlaceholderText = "Default font" };
-        var families = new ComboBox
-        {
-            ItemsSource = FontManager.Current.SystemFonts.Select(item => item.Name).Distinct().Order().ToArray(),
-            PlaceholderText = "Installed fonts", MinWidth = 145,
-        };
-        var size = new NumericUpDown { Minimum = (decimal)MinSize, Maximum = (decimal)MaxSize, Increment = 0.5m, FormatString = "0.#", Width = 85 };
-        var ink = new TextBox { PlaceholderText = "#RRGGBB", MaxLength = 7, Width = 112 };
-        var clearText = TrayvoraTheme.Chip("Default typography");
-        var sample = new TextBlock { Text = "The quick brown fox · Швидка руда лисиця", TextWrapping = TextWrapping.Wrap };
-        var plain = new CheckBox { Content = "Show replies as plain text by default" };
         var busy = false;
         bool Light() => variant.SelectedIndex == 1;
 
-        TrayvoraTheme.StyleControls(variant, palette, role, color, font, families, size, ink);
-        var colorRow = new WrapPanel { ItemSpacing = 8, LineSpacing = 8, Children = { palette, color, swatch, ColorPicker(color), clearColor } };
-        var typeRow = new WrapPanel { ItemSpacing = 8, LineSpacing = 8, Children = { font, families, size, ink, ColorPicker(ink), clearText } };
+        TrayvoraTheme.StyleControls(variant, palette, color);
+        var colorRow = TrayvoraTheme.Wrap(palette, color, swatch, ColorPicker(color), clearColor);
         var card = TrayvoraTheme.Card(
             TrayvoraTheme.Row(variant, activate),
-            TrayvoraTheme.Heading("Colors"), colorRow,
-            TrayvoraTheme.Heading("Typography"), role, typeRow, sample,
-            plain, feedback);
+            TrayvoraTheme.Heading("Colors"), colorRow, feedback);
         string SelectedColor() => paletteKeys[Math.Max(palette.SelectedIndex, 0)];
-        (string Id, string Label, double Size) SelectedRole() => AppearanceProfile.Roles[Math.Max(role.SelectedIndex, 0)];
-
-        void UpdateSample()
-        {
-            var light = Light();
-            var roleLook = Current.Look(light, SelectedRole().Id);
-            var foreground = roleLook.Color ?? Current.Theme(light).Colors?.GetValueOrDefault("text") ?? AppearanceProfile.DefaultColor("text", light);
-            var background = Current.Theme(light).Colors?.GetValueOrDefault("surface") ?? AppearanceProfile.DefaultColor("surface", light);
-            sample.FontFamily = SelectedRole().Id == "code"
-                ? new FontFamily(roleLook.Font ?? "Cascadia Mono, Consolas, Courier New") : Font(roleLook);
-            sample.FontSize = roleLook.Size ?? SelectedRole().Size;
-            sample.Foreground = Avalonia.Media.Brush.Parse(foreground);
-            sample.Background = Avalonia.Media.Brush.Parse(background);
-        }
 
         void RefreshControls()
         {
@@ -71,14 +41,7 @@ internal static partial class Appearance
             var key = SelectedColor();
             color.Text = theme.Color(key) ?? AppearanceProfile.DefaultColor(key, light);
             swatch.Background = Avalonia.Media.Brush.Parse(color.Text);
-            var look = Current.Look(light, SelectedRole().Id);
-            font.Text = look.Font ?? "";
-            families.SelectedIndex = -1;
-            size.Value = (decimal)(look.Size ?? SelectedRole().Size);
-            ink.Text = look.Color ?? "";
-            plain.IsChecked = Current.PlainReplies;
             activate.IsEnabled = TrayvoraTheme.IsLight != light;
-            UpdateSample();
             busy = false;
         }
 
@@ -93,7 +56,6 @@ internal static partial class Appearance
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { feedback.Text = "Could not save the theme."; }
             finally { busy = false; }
-            UpdateSample();
         }
 
         void SetColor(string? value)
@@ -104,24 +66,8 @@ internal static partial class Appearance
             swatch.Background = Avalonia.Media.Brush.Parse(Current.Theme(light).Color(key) ?? AppearanceProfile.DefaultColor(key, light));
         }
 
-        void SetText(Func<TextLook, TextLook> update)
-        {
-            var light = Light();
-            var id = SelectedRole().Id;
-            Commit(options =>
-            {
-                var theme = options.Theme(light);
-                var text = new Dictionary<string, TextLook>(theme.Text ?? [], StringComparer.Ordinal)
-                {
-                    [id] = update(options.Look(light, id)),
-                };
-                return options.WithTheme(light, theme with { Text = text });
-            });
-        }
-
         variant.SelectionChanged += (_, _) => RefreshControls();
         palette.SelectionChanged += (_, _) => RefreshControls();
-        role.SelectionChanged += (_, _) => RefreshControls();
         activate.Click += (_, _) =>
         {
             Commit(options => options with { ActiveTheme = Light() ? "light" : "dark" });
@@ -132,28 +78,6 @@ internal static partial class Appearance
             if (args.Property == TextBox.TextProperty && !busy && ParseColor(color.Text) is not null) SetColor(color.Text);
         };
         clearColor.Click += (_, _) => { SetColor(null); RefreshControls(); };
-        font.LostFocus += (_, _) =>
-        {
-            if (busy) return;
-            var value = font.Text?.Trim();
-            if (!string.IsNullOrEmpty(value) && !ValidFont(value)) { RefreshControls(); return; }
-            if (Current.Look(Light(), SelectedRole().Id).Font != value)
-                SetText(look => look with { Font = string.IsNullOrEmpty(value) ? null : value });
-        };
-        families.SelectionChanged += (_, _) =>
-        {
-            if (busy || families.SelectedItem is not string value) return;
-            SetText(look => look with { Font = value });
-            RefreshControls();
-        };
-        size.ValueChanged += (_, _) => { if (!busy && size.Value is { } value) SetText(look => look with { Size = (double)value }); };
-        ink.PropertyChanged += (_, args) =>
-        {
-            if (args.Property == TextBox.TextProperty && !busy && (string.IsNullOrEmpty(ink.Text) || ParseColor(ink.Text) is not null))
-                SetText(look => look with { Color = ink.Text });
-        };
-        clearText.Click += (_, _) => { SetText(_ => new()); RefreshControls(); };
-        plain.IsCheckedChanged += (_, _) => { if (!busy) Commit(options => options with { PlainReplies = plain.IsChecked == true }); };
         card.AttachedToVisualTree += (_, _) => { Changed += RefreshControls; RefreshControls(); };
         card.DetachedFromVisualTree += (_, _) => Changed -= RefreshControls;
         RefreshControls();

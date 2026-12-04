@@ -31,15 +31,31 @@ internal sealed record ThemeLook(
 
 internal static class AppearanceProfile
 {
-    internal static readonly (string Id, string Label, double Size)[] Roles =
+    internal const string Replies = "agent-replies", Messages = "user-messages", Composer = "composer", Activity = "activity";
+
+    internal sealed record TypographyArea(string Id, string Label, double Size, string Scope, bool ShowInSettings = true);
+
+    internal static readonly TypographyArea[] Roles =
     [
-        ("interface", "Interface", 13.5), ("chat", "Chat text", 14), ("input", "Text fields", 14),
-        ("menus", "Menus", 13.5), ("dropdowns", "Dropdown lists", 13.5),
-        ("headings", "Headings", 15), ("code", "Code and file previews", 13),
-        ("sidebar", "Sidebars and session list", 13), ("workspace", "Workspace and Activity panes", 12),
-        ("buttons", "Form buttons", 13), ("toggles", "Checkboxes and switches", 13),
-        ("tabs", "Tabs and mode selectors", 13), ("chat-details", "Chat headers and work logs", 12),
-        ("labels", "Form labels", 12), ("tooltips", "Tooltips", 12),
+        new(Replies, "Agent replies", 14, "Reply text and Markdown from Codex, Claude and other chat modes."),
+        new(Messages, "Your messages", 15, "Messages you have sent."),
+        new(Composer, "Message composer", 14, "Text you type in the Discussions composer."),
+        new("chat-details", "Chat headers and status", 12, "Agent names, timestamps and delivery status in the chat."),
+        new(Activity, "Activity and reasoning", 12, "Tool steps, activity headings and agent reasoning summaries."),
+        new("sidebar", "Sidebars and session list", 13, "Session and folder names, sidebar navigation and its buttons."),
+        new("workspace", "File Explorer", 12, "Workspace tree, filenames and workspace labels."),
+        new("buttons", "Action buttons", 13, "Buttons such as Send and Run command. Sidebar, File Explorer, tabs and menus have their own typography."),
+        new("menus", "Menus", 13.5, "Top menus and context menus."),
+        new("dropdowns", "Dropdown lists", 13.5, "Selected values and choices in dropdown controls."),
+        new("tabs", "Tabs and mode selectors", 13, "Discussion tabs and the Chat, Codex CLI and Claude CLI selectors."),
+        new("input", "Other text fields", 14, "Text input outside the Discussions composer."),
+        new("toggles", "Checkboxes and switches", 13, "Labels beside checkboxes, switches and radio buttons."),
+        new("code", "Code and file previews", 13, "Code blocks, source previews and command output."),
+        new("headings", "Section headings", 15, "Section titles across the app."),
+        new("labels", "Labels and hints", 12, "Form labels and informational text outside the chat."),
+        new("tooltips", "Tooltips", 12, "Text that appears when you hover over a control."),
+        new("interface", "Base interface font", 13.5, "The default font for interface text without its own typography."),
+        new("chat", "Shared chat text (legacy)", 14, "Fallback for agent replies and your messages without an area override.", ShowInSettings: false),
     ];
 
     internal static readonly IReadOnlyDictionary<string, (string Dark, string Light)> Palette = new Dictionary<string, (string Dark, string Light)>(StringComparer.Ordinal)
