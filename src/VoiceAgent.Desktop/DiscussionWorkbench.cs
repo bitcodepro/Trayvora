@@ -281,6 +281,7 @@ internal sealed partial class DiscussionWindow
         var (savedDiscussions, savedFiles) = settings?.PanelWidths ?? (null, null);
 
         double leftWidth = 0, rightWidth = 0;
+        var fittedBothPanels = false;
         void LayoutPanels()
         {
             var leftOpen = sidebar.IsVisible;
@@ -295,6 +296,7 @@ internal sealed partial class DiscussionWindow
             var spare = wantedLeft + wantedRight - discussionMin - filesMin;
             // Fit the available width without persisting the temporary reduction.
             var ratio = spare > 0 ? Math.Clamp((available - chatMin - discussionMin - filesMin) / spare, 0, 1) : 1;
+            fittedBothPanels = leftOpen && rightOpen && ratio < 1;
             leftWidth = discussionMin + (wantedLeft - discussionMin) * ratio;
             rightWidth = filesMin + (wantedRight - filesMin) * ratio;
             discussionColumn.MinWidth = discussionMin;
@@ -314,8 +316,12 @@ internal sealed partial class DiscussionWindow
         {
             var measured = discussions ? discussionColumn.Width.Value : filesColumn.Width.Value;
             if (Math.Abs(measured - (discussions ? leftWidth : rightWidth)) < .5) return;
-            if (discussions) savedDiscussions = leftWidth = measured;
-            else savedFiles = rightWidth = measured;
+            if (discussions) leftWidth = measured;
+            else rightWidth = measured;
+            // After resizing a fitted pair, persist both displayed widths so the next layout does not scale them again.
+            if (discussions || fittedBothPanels) savedDiscussions = leftWidth;
+            if (!discussions || fittedBothPanels) savedFiles = rightWidth;
+            fittedBothPanels = false;
             try { settings?.SavePanelWidths(savedDiscussions, savedFiles); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { _status.Text = "Could not save the panel width."; }

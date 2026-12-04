@@ -114,12 +114,15 @@ internal static partial class Appearance
             {
                 var area = Area();
                 var look = Current.Look(Light(), area.Id);
+                var saved = Current.Overrides(Light(), area.Id);
                 heading.Text = area.Label;
                 scope.Text = area.Scope;
-                family.Text = look.Font ?? "";
-                installed.SelectedItem = look.Font;
+                family.Text = saved.Font ?? "";
+                family.PlaceholderText = look.Font ?? "Default font";
+                installed.SelectedItem = saved.Font;
                 size.Value = (decimal)(look.Size ?? area.Size);
-                ink.Text = look.Color ?? "";
+                ink.Text = saved.Color ?? "";
+                ink.PlaceholderText = look.Color ?? "#RRGGBB";
                 plain.IsChecked = Current.PlainReplies;
                 ShowSample();
             }
@@ -148,7 +151,7 @@ internal static partial class Appearance
         {
             var light = Light();
             var area = Area().Id;
-            Save(options => options.WithLook(light, area, update(options.Look(light, area))), reload);
+            Save(options => options.WithLook(light, area, update(options.Overrides(light, area))), reload);
         }
 
         void CommitFamily()
@@ -161,7 +164,7 @@ internal static partial class Appearance
                 feedback.Text = "Enter a local font name or choose an installed font.";
                 return;
             }
-            if (Current.Look(Light(), Area().Id).Font != font) Set(look => look with { Font = font }, reload: true);
+            if (Current.Overrides(Light(), Area().Id).Font != font) Set(look => look with { Font = font }, reload: true);
         }
 
         variant.SelectionChanged += (_, _) => RefreshControls();

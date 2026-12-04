@@ -78,9 +78,25 @@ public sealed class AppearanceMcpTests
             var reset = Exchange(folder.FullName, """{"theme":"light","typography":{"agent-replies":{"size":null}}}""")
                 .GetProperty("structuredContent").GetProperty("light").GetProperty("typography");
             Assert.Equal("Georgia", reset.GetProperty("agent-replies").GetProperty("font").GetString());
-            Assert.Equal(JsonValueKind.Null, reset.GetProperty("agent-replies").GetProperty("size").ValueKind);
+            Assert.Equal(18, reset.GetProperty("agent-replies").GetProperty("size").GetInt32());
+            Assert.Null(Appearance.Read(AppearanceProfile.PathFor(folder.FullName)).Overrides(true, "agent-replies").Size);
             Assert.Equal("#193852", reset.GetProperty("agent-replies").GetProperty("color").GetString());
             Assert.Equal(16, reset.GetProperty("sidebar").GetProperty("size").GetInt32());
+
+            var colorOnly = Exchange(folder.FullName, """{"theme":"dark","typography":{"agent-replies":{"color":"#A8CBE5"}}}""");
+            Assert.False(colorOnly.TryGetProperty("isError", out var colorError) && colorError.GetBoolean());
+            stored = Appearance.Read(AppearanceProfile.PathFor(folder.FullName));
+            Assert.Equal(new TextLook(Color: "#A8CBE5"), stored.Overrides(false, "agent-replies"));
+            Assert.Equal(new TextLook("Segoe UI", 18, "#A8CBE5"), stored.Look(false, "agent-replies"));
+
+            var shared = Exchange(folder.FullName, """{"theme":"dark","typography":{"chat":{"font":"Verdana","size":21}}}""")
+                .GetProperty("structuredContent").GetProperty("dark").GetProperty("typography").GetProperty("agent-replies");
+            Assert.Equal("Verdana", shared.GetProperty("font").GetString());
+            Assert.Equal(21, shared.GetProperty("size").GetInt32());
+            Assert.Equal("#A8CBE5", shared.GetProperty("color").GetString());
+            stored = Appearance.Read(AppearanceProfile.PathFor(folder.FullName));
+            Assert.Equal(new TextLook(Color: "#A8CBE5"), stored.Overrides(false, "agent-replies"));
+            Assert.Equal(new TextLook("Verdana", 21, "#A8CBE5"), stored.Look(false, "agent-replies"));
         }
         finally { folder.Delete(recursive: true); }
     }

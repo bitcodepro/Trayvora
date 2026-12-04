@@ -124,7 +124,7 @@ internal static class AppearanceMcp
             },
             new
             {
-                name = Set, description = "Patch one theme. Use the area IDs from get_appearance to edit font, size, or text color independently for each part of Trayvora. Null restores the default for that field.",
+                name = Set, description = "Patch one theme. Use the area IDs from get_appearance to edit font, size, or text color independently for each part of Trayvora. Null restores inheritance or the built-in default for that field.",
                 inputSchema = (object)new
                 {
                     type = "object", required = new[] { "theme" }, additionalProperties = false,
@@ -308,12 +308,11 @@ internal static class AppearanceMcp
                     }
                     break;
                 case "typography" when property.Value.ValueKind == JsonValueKind.Object:
-                    // Apply shared defaults before patches to areas that may inherit from them.
-                    foreach (var entry in property.Value.EnumerateObject().OrderBy(entry => entry.Name is "chat" or "input" or "chat-details" ? 0 : 1))
+                    foreach (var entry in property.Value.EnumerateObject())
                     {
                         if (!AppearanceProfile.Roles.Any(role => role.Id == entry.Name) || entry.Value.ValueKind != JsonValueKind.Object)
                             throw new ArgumentException("Unknown typography group or invalid value. Read get_appearance.");
-                        var look = current.WithTheme(light, theme with { Text = typography }).Look(light, entry.Name);
+                        var look = typography.GetValueOrDefault(entry.Name) ?? new TextLook();
                         foreach (var field in entry.Value.EnumerateObject())
                         {
                             var reset = field.Value.ValueKind == JsonValueKind.Null;

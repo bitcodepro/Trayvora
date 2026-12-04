@@ -2513,17 +2513,29 @@ internal sealed partial class DiscussionWindow(
 
     private void RevealSentMessage(DiscussionRoom room, Guid postId)
     {
-        // A long live reply can extend well below the message that the user just sent.
-        _stick = false;
-        _jump.IsVisible = true;
         Dispatcher.UIThread.Post(() =>
         {
-            if (!ReferenceEquals(room, _room)) return;
-            if (room.Messages.FindLast(message => message.PostId == postId) is { } current && _rendered.TryGetValue(current, out var row))
+            if (!ReferenceEquals(room, _room) ||
+                room.Messages.FindLast(message => message.PostId == postId) is not { } current ||
+                !_rendered.TryGetValue(current, out var row) ||
+                row.TranslatePoint(default, _scroll) is not { } origin) return;
+
+            var viewport = _scroll.Viewport.Height;
+            var height = Math.Min(row.Bounds.Height, viewport);
+            if (height <= 0 || InView(origin.Y)) return;
+            var remaining = Math.Max(0, _scroll.Extent.Height - viewport - _scroll.Offset.Y);
+            if (_stick && InView(origin.Y - remaining))
             {
-                var height = Math.Min(row.Bounds.Height, _scroll.Viewport.Height);
-                row.BringIntoView(new Rect(0, 0, row.Bounds.Width, height));
+                ScrollToEnd();
+                return;
             }
+
+            // Leaving the tail to reveal a message must stop the live reply from pulling it away.
+            _stick = false;
+            _jump.IsVisible = true;
+            row.BringIntoView(new Rect(0, 0, row.Bounds.Width, height));
+
+            bool InView(double top) => top >= -1 && top + height <= viewport + 1;
         }, DispatcherPriority.Loaded);
     }
 

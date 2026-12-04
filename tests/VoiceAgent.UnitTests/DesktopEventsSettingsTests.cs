@@ -195,6 +195,17 @@ public sealed partial class DesktopEventsTests
             var step = Assert.Single(activity.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Test activity");
             var composer = Assert.Single(workbench.GetLogicalDescendants().OfType<TextBox>(), box => box.Classes.Contains("discussion-composer-input"));
 
+            var originalReplySize = Assert.Single(replyView.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                block => block.Text == "Typography reply").FontSize;
+            Appearance.Change(options => options.WithLook(false, "interface", new("Georgia", 19, "#A8CBE5")));
+            var inheritedReply = Assert.Single(replyView.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                block => block.Text == "Typography reply");
+            Typography(inheritedReply.FontFamily, inheritedReply.FontSize, inheritedReply.Foreground, "Georgia", originalReplySize, "#A8CBE5");
+            replyView.ToggleSelecting(focus: false);
+            var inheritedPlain = Assert.Single(replyView.Children.OfType<TextBox>());
+            Typography(inheritedPlain.FontFamily, inheritedPlain.FontSize, inheritedPlain.Foreground, "Georgia", originalReplySize, "#A8CBE5");
+            replyView.ToggleSelecting(focus: false);
+
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
             {
@@ -262,6 +273,18 @@ public sealed partial class DesktopEventsTests
                 Assert.Equal(new TextLook("Consolas", 20), saved.Look(true, "buttons"));
                 Assert.Equal(new TextLook("Segoe UI", 22, "#60385B"), saved.Look(true, "agent-replies"));
                 Assert.Equal(new TextLook(), saved.Look(false, "agent-replies"));
+
+                areaList.SelectedItem = "Agent replies";
+                SettingsButton(settings, "Reset this area").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Appearance.Change(options => options.WithLook(true, "chat", new("Georgia", 18, "#334455")));
+                Assert.Equal("", family.Text);
+                Assert.Equal("Georgia", family.PlaceholderText);
+                Assert.Equal(18, size.Value);
+                ink.Text = "#60385B";
+                saved = Appearance.Read(AppearanceProfile.PathFor(directory.FullName));
+                Assert.Equal(new TextLook(Color: "#60385B"), saved.Overrides(true, "agent-replies"));
+                Appearance.Change(options => options.WithLook(true, "chat", new("Arial", 21, "#334455")));
+                Typography(plain.FontFamily, plain.FontSize, plain.Foreground, "Arial", 21, "#60385B");
             }
             finally { settings.Close(); }
 

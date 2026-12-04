@@ -6,8 +6,11 @@ using Avalonia.Styling;
 
 namespace VoiceAgent.Desktop;
 
-/// <summary>Font, size and colour of one kind of text; null means the built-in default.</summary>
-internal sealed record TextLook(string? Font = null, double? Size = null, string? Color = null);
+/// <summary>Typography for one area. Unset fields can inherit from a broader area.</summary>
+internal sealed record TextLook(string? Font = null, double? Size = null, string? Color = null)
+{
+    internal TextLook WithFallback(TextLook fallback) => new(Font ?? fallback.Font, Size ?? fallback.Size, Color ?? fallback.Color);
+}
 
 /// <summary>Text looks the user chose: chat replies, the text you type, and the interface (menus, buttons, labels).</summary>
 internal sealed record AppearanceOptions(TextLook? Chat = null, TextLook? Input = null, TextLook? Interface = null, bool PlainReplies = false,
@@ -18,12 +21,14 @@ internal sealed record AppearanceOptions(TextLook? Chat = null, TextLook? Input 
     public TextLook InterfaceLook => Interface ?? new();
     internal ThemeLook Theme(bool light) => (light ? Light : Dark) ?? new();
     internal AppearanceOptions WithTheme(bool light, ThemeLook value) => light ? this with { Light = value } : this with { Dark = value };
+    internal TextLook Overrides(bool light, string role) => Theme(light).Text?.GetValueOrDefault(role) ?? new();
+
     internal TextLook Look(bool light, string role)
     {
-        if (Theme(light).Text?.GetValueOrDefault(role) is { } chosen) return chosen;
-        return role switch
+        var fallback = role switch
         {
-            AppearanceProfile.Replies or AppearanceProfile.Messages => Look(light, "chat"),
+            AppearanceProfile.Replies => Look(light, "chat").WithFallback(Look(light, "interface") with { Size = null }),
+            AppearanceProfile.Messages => Look(light, "chat"),
             AppearanceProfile.Composer => Look(light, "input"),
             AppearanceProfile.Activity => Look(light, "chat-details"),
             "chat" => ChatLook,
@@ -31,6 +36,7 @@ internal sealed record AppearanceOptions(TextLook? Chat = null, TextLook? Input 
             "interface" or "menus" or "dropdowns" or "headings" => InterfaceLook,
             _ => new TextLook(),
         };
+        return Overrides(light, role).WithFallback(fallback);
     }
 
     internal AppearanceOptions WithLook(bool light, string role, TextLook look)
