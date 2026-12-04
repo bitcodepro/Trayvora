@@ -124,7 +124,7 @@ internal static class AppearanceMcp
             },
             new
             {
-                name = Set, description = "Patch one theme. Supply palette keys from get_appearance, typography groups, or activate=true. Null for a color or a typography field restores its default.",
+                name = Set, description = "Patch one theme. Use the area IDs from get_appearance to edit font, size, or text color independently for each part of Trayvora. Null restores the default for that field.",
                 inputSchema = (object)new
                 {
                     type = "object", required = new[] { "theme" }, additionalProperties = false,
@@ -134,7 +134,8 @@ internal static class AppearanceMcp
                         colors = new { type = "object", description = "Map of palette keys to #RRGGBB or null.",
                             propertyNames = new { @enum = AppearanceProfile.ColorRoles.Keys },
                             additionalProperties = new { type = new[] { "string", "null" }, pattern = "^#[0-9A-Fa-f]{6}$" } },
-                        typography = new { type = "object", propertyNames = new { @enum = AppearanceProfile.Roles.Select(role => role.Id) },
+                        typography = new { type = "object", description = "Per-area font, size and text color. Use agent-replies for answers, user-messages for sent messages, composer for drafts, sidebar for session navigation and buttons for actions.",
+                            propertyNames = new { @enum = AppearanceProfile.Roles.Select(role => role.Id) },
                             additionalProperties = new { type = "object", additionalProperties = false, properties = new
                                 {
                                     font = new { type = new[] { "string", "null" }, maxLength = 100 },
@@ -277,7 +278,7 @@ internal static class AppearanceMcp
         return new
         {
             activeTheme = AppearanceProfile.Mode(directory, options), allowChanges = AppearanceProfile.CanWrite(directory),
-            typographyAreas = AppearanceProfile.Roles.Select(role => new { id = role.Id, label = role.Label, defaultSize = role.Size }),
+            typographyAreas = AppearanceProfile.Roles.Select(role => new { id = role.Id, label = role.Label, scope = role.Scope, defaultSize = role.Size, legacy = !role.ShowInSettings }),
             dark = Theme(false), light = Theme(true),
         };
     }
@@ -307,11 +308,12 @@ internal static class AppearanceMcp
                     }
                     break;
                 case "typography" when property.Value.ValueKind == JsonValueKind.Object:
-                    foreach (var entry in property.Value.EnumerateObject())
+                    // Apply shared defaults before patches to areas that may inherit from them.
+                    foreach (var entry in property.Value.EnumerateObject().OrderBy(entry => entry.Name is "chat" or "input" or "chat-details" ? 0 : 1))
                     {
                         if (!AppearanceProfile.Roles.Any(role => role.Id == entry.Name) || entry.Value.ValueKind != JsonValueKind.Object)
                             throw new ArgumentException("Unknown typography group or invalid value. Read get_appearance.");
-                        var look = current.Look(light, entry.Name);
+                        var look = current.WithTheme(light, theme with { Text = typography }).Look(light, entry.Name);
                         foreach (var field in entry.Value.EnumerateObject())
                         {
                             var reset = field.Value.ValueKind == JsonValueKind.Null;
@@ -327,7 +329,7 @@ internal static class AppearanceMcp
                                 _ => throw new ArgumentException("Use a local font name, a size from 10 to 28, or a color in #RRGGBB format."),
                             };
                         }
-                        typography[entry.Name] = look;
+                        if (entry.Value.EnumerateObject().Any()) typography[entry.Name] = look;
                     }
                     break;
                 default:

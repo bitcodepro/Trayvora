@@ -20,15 +20,24 @@ internal sealed record AppearanceOptions(TextLook? Chat = null, TextLook? Input 
     internal AppearanceOptions WithTheme(bool light, ThemeLook value) => light ? this with { Light = value } : this with { Dark = value };
     internal TextLook Look(bool light, string role)
     {
-        var legacy = role switch
+        if (Theme(light).Text?.GetValueOrDefault(role) is { } chosen) return chosen;
+        return role switch
         {
+            AppearanceProfile.Replies or AppearanceProfile.Messages => Look(light, "chat"),
+            AppearanceProfile.Composer => Look(light, "input"),
+            AppearanceProfile.Activity => Look(light, "chat-details"),
             "chat" => ChatLook,
             "input" => InputLook,
             "interface" or "menus" or "dropdowns" or "headings" => InterfaceLook,
             _ => new TextLook(),
         };
-        var chosen = Theme(light).Text?.GetValueOrDefault(role);
-        return chosen ?? legacy;
+    }
+
+    internal AppearanceOptions WithLook(bool light, string role, TextLook look)
+    {
+        var theme = Theme(light);
+        var typography = new Dictionary<string, TextLook>(theme.Text ?? [], StringComparer.Ordinal) { [role] = look };
+        return WithTheme(light, theme with { Text = typography });
     }
 }
 
@@ -39,7 +48,7 @@ internal static partial class Appearance
 {
     public const double MinSize = 10, MaxSize = 28;
     public const string DefaultFont = "Segoe UI Variable Text, Segoe UI, Inter";
-    public const double DefaultChatSize = 14, DefaultInputSize = 14, DefaultInterfaceSize = 13.5;
+    public const double DefaultReplySize = 14, DefaultInputSize = 14, DefaultInterfaceSize = 13.5;
 
     private static string? _directory;
     private static DateTime _writeTime;
@@ -125,7 +134,6 @@ internal static partial class Appearance
 
     public static FontFamily Font(TextLook look) => new(look.Font ?? DefaultFont);
     public static IBrush Brush(TextLook look) => ParseColor(look.Color) is { } color ? new SolidColorBrush(color) : TrayvoraTheme.Text;
-    public static double ChatSize => Look("chat").Size ?? DefaultChatSize;
 
     /// <summary>Called once with the application styles; later styles win in Avalonia, so these override the theme.</summary>
     public static void Install(Styles applicationStyles)
@@ -190,40 +198,13 @@ internal static partial class Appearance
         if (_overrides is not { } styles) return;
         styles.Clear();
         var input = Look("input");
-        // Same selectors as the theme's own TextBox styles (plain, .field, .bare) so these win for every box.
-        foreach (var inputStyle in new Style[] { new(s => s.OfType<TextBox>()), new(s => s.OfType<TextBox>().Class("field")), new(s => s.OfType<TextBox>().Class("bare")) })
-        {
-            if (input.Font is not null) inputStyle.Setters.Add(new Setter(Avalonia.Controls.Primitives.TemplatedControl.FontFamilyProperty, Font(input)));
-            if (input.Size is { } inputSize) inputStyle.Setters.Add(new Setter(Avalonia.Controls.Primitives.TemplatedControl.FontSizeProperty, inputSize));
-            if (input.Color is not null) inputStyle.Setters.Add(new Setter(Avalonia.Controls.Primitives.TemplatedControl.ForegroundProperty, Brush(input)));
-            if (inputStyle.Setters.Count > 0) styles.Add(inputStyle);
-        }
-
-        var chat = Look("chat");
-        var chatStyle = new Style(s => s.OfType<MarkdownView>().Descendant().OfType<SelectableTextBlock>().Not(n => n.Class("code")));
-        var userStyle = new Style(s => s.OfType<SelectableTextBlock>().Class("chat-text"));
-        foreach (var style in new[] { chatStyle, userStyle })
-        {
-            if (chat.Font is not null) style.Setters.Add(new Setter(TextBlock.FontFamilyProperty, Font(chat)));
-            if (chat.Color is not null) style.Setters.Add(new Setter(TextBlock.ForegroundProperty, Brush(chat)));
-            if (style == userStyle)
-            {
-                var size = 1 + (chat.Size ?? DefaultChatSize);
-                style.Setters.Add(new Setter(TextBlock.FontSizeProperty, size));
-                style.Setters.Add(new Setter(TextBlock.LineHeightProperty, Math.Round(size * 1.47)));
-            }
-            if (style.Setters.Count > 0) styles.Add(style);
-        }
 
         AddControl(s => s.OfType<MenuItem>(), Look("menus"));
         AddControl(s => s.OfType<ComboBox>(), Look("dropdowns"));
         AddControl(s => s.OfType<ComboBox>().Class("field"), Look("dropdowns"));
         AddControl(s => s.OfType<ComboBoxItem>(), Look("dropdowns"));
         AddControl(s => s.OfType<NumericUpDown>(), Look("input"));
-        AddControl(s => s.OfType<SplitButton>(), Look("interface"));
         AddControl(s => s.OfType<TextBox>().Class("code"), Look("code"), CodeFont);
-        AddControl(s => s.OfType<Button>().Class("surface"), Look("interface"));
-        AddControl(s => s.OfType<Button>().Class("chip"), Look("interface"));
 
         var heading = Look("headings");
         var headingStyle = new Style(s => s.OfType<TextBlock>().Class("heading"));

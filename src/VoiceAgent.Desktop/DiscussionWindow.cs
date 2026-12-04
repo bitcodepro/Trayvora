@@ -263,6 +263,7 @@ internal sealed partial class DiscussionWindow(
         TrayvoraTheme.Ghost(_delete);
         _loadDesktop.IsVisible = desktopChats is not null;
         _editor.Classes.Add("bare");
+        _editor.Classes.Add("discussion-composer-input");
         _title.Classes.Add("bare");
         _scroll.Content = _messages;
         // Follow new text only while the reader is at the bottom; otherwise offer a jump button.
@@ -2829,7 +2830,10 @@ internal sealed partial class DiscussionWindow(
 
     private Control UserMessage(DiscussionMessage message)
     {
-        var text = new SelectableTextBlock { Text = message.Text, TextWrapping = TextWrapping.Wrap, Classes = { "chat-text" } };
+        var text = new SelectableTextBlock
+        {
+            Text = message.Text, FontSize = 15, LineHeight = 22, TextWrapping = TextWrapping.Wrap, Classes = { "chat-text" },
+        };
         if (_room is not { } room) return text;
         var folder = AttachmentsFolder(room);
         var files = ComposerAttachments.FilesIn(message.Text, folder);

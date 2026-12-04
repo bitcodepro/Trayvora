@@ -8,7 +8,7 @@ using VoiceAgent.Codex;
 
 namespace VoiceAgent.Desktop;
 
-internal enum SettingsCategory { General, Appearance, Shortcuts, Audio, ApiKeys, Agents, Mcp }
+internal enum SettingsCategory { General, Appearance, Typography, Shortcuts, Audio, ApiKeys, Agents, Mcp }
 
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 internal sealed class SettingsWindow : Window
@@ -168,6 +168,7 @@ internal sealed class SettingsWindow : Window
 
         Add(SettingsCategory.General, "General", "\uE771", LanguageCard(settingsDirectory));
         Add(SettingsCategory.Appearance, "Appearance", "\uE790", Appearance.Card());
+        Add(SettingsCategory.Typography, "Typography", "\uE8D2", Appearance.TypographyCard());
         Add(SettingsCategory.Shortcuts, "Shortcuts", "\uE765", voice.Shortcuts);
         var audio = new StackPanel { Spacing = 12 };
         if (playback is not null)
@@ -185,6 +186,7 @@ internal sealed class SettingsWindow : Window
 
         var sidebar = new Border
         {
+            Classes = { "appearance-sidebar" },
             Background = TrayvoraTheme.SidebarFill, BorderBrush = TrayvoraTheme.Border, BorderThickness = new Thickness(0, 0, 1, 0),
             Padding = new Thickness(12, 18),
             Child = new ScrollViewer { Content = new StackPanel { Spacing = 18, Children =

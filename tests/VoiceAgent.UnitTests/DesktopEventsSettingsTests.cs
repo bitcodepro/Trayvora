@@ -1,6 +1,7 @@
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
@@ -65,8 +66,15 @@ public sealed partial class DesktopEventsTests
                 Assert.Equal(SpeechSettings.Hint(replacementKey), speech.Current.KeyHint);
                 Assert.DoesNotContain(replacementKey, File.ReadAllText(Path.Combine(directory.FullName, "speech.json")));
 
-                SelectSettingsCategory(window, "Appearance");
-                Assert.Contains(VisibleSettingsControls(window).OfType<TextBlock>(), block => block.Text == "Typography");
+                SelectSettingsCategory(window, "Typography");
+                Assert.Contains(VisibleSettingsControls(window).OfType<Label>(), label => Equals(label.Content, "Font family"));
+                Assert.Contains(VisibleSettingsControls(window).OfType<Label>(), label => Equals(label.Content, "Font size"));
+                Assert.Contains(VisibleSettingsControls(window).OfType<Label>(), label => Equals(label.Content, "Text color"));
+                var textAreas = Assert.Single(VisibleSettingsControls(window).OfType<ListBox>(),
+                    list => AutomationProperties.GetName(list) == "Typography area");
+                Assert.Contains("Agent replies", textAreas.Items);
+                Assert.Contains("Sidebars and session list", textAreas.Items);
+                Assert.Contains("Action buttons", textAreas.Items);
 
                 SelectSettingsCategory(window, "MCP");
                 Assert.True(SettingsButton(window, "Read MCP configuration").IsEnabled);
@@ -124,7 +132,13 @@ public sealed partial class DesktopEventsTests
             Appearance.Install(Avalonia.Application.Current!.Styles);
             var combo = new ComboBox { ItemsSource = new[] { "One", "Two" }, SelectedIndex = 0 };
             TrayvoraTheme.StyleControls(combo);
-            var workbench = new DiscussionWindow(new DiscussionStore(Path.Combine(directory.FullName, "discussions")),
+            var store = new DiscussionStore(Path.Combine(directory.FullName, "discussions"));
+            var room = store.Create(null);
+            room.Messages.Add(new DiscussionMessage(DiscussionMember.Boss, DiscussionMember.Codex, "Typography question", DateTimeOffset.Now));
+            room.Messages.Add(new DiscussionMessage(DiscussionMember.Codex, DiscussionMember.Boss, "Typography reply", DateTimeOffset.Now,
+                WorkLog: "Test activity"));
+            store.Save(room);
+            var workbench = new DiscussionWindow(store,
                 (_, _, _, _, _, _) => throw new InvalidOperationException("Theme test sent a message."),
                 () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null);
             workbench.Initialize();
@@ -139,7 +153,8 @@ public sealed partial class DesktopEventsTests
             {
                 var button = WaitForButton(workbench, $"Configure {agent} chat");
                 var content = Assert.IsType<Grid>(button.Content);
-                var caption = Assert.Single(content.Children.OfType<TextBlock>(), text => text.Text == agent);
+                var caption = Assert.Single(content.Children.OfType<TextBlock>(),
+                    text => text.Text?.Contains(agent, StringComparison.Ordinal) == true);
                 var chevron = Assert.Single(content.Children.OfType<PathIcon>());
                 PumpUntil(() => chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
                 Assert.True(chevron.Bounds.Height > 0 && caption.Bounds.Height > 0);
@@ -171,6 +186,14 @@ public sealed partial class DesktopEventsTests
             var newTab = WaitForButton(workbench, "New discussion tab");
             var oldButtonSize = send.FontSize;
             var oldSidebarSize = newSession.FontSize;
+            PumpUntil(() => workbench.CurrentRoom?.Id == room.Id && messages.Children.Count >= 2);
+            var replyView = Assert.Single(messages.GetLogicalDescendants().OfType<MarkdownView>());
+            var question = Assert.Single(messages.GetLogicalDescendants().OfType<SelectableTextBlock>(),
+                block => block.Text == "Typography question");
+            var activity = Assert.Single(messages.GetLogicalDescendants().OfType<Expander>(), expander => Equals(expander.Header, "Activity"));
+            activity.IsExpanded = true;
+            var step = Assert.Single(activity.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Test activity");
+            var composer = Assert.Single(workbench.GetLogicalDescendants().OfType<TextBox>(), box => box.Classes.Contains("discussion-composer-input"));
 
             AppearanceProfile.SetAccess(directory.FullName, true);
             AppearanceProfile.Update(directory.FullName, current => current with
@@ -180,7 +203,11 @@ public sealed partial class DesktopEventsTests
                     Text: new()
                     {
                         ["dropdowns"] = new("Georgia", 18, "#312047"),
-                        ["buttons"] = new("Consolas", 20), ["sidebar"] = new("Verdana", 17), ["tabs"] = new("Georgia", 16),
+                        ["buttons"] = new("Consolas", 20, "#152340"),
+                        ["sidebar"] = new("Verdana", 17, "#314B72"), ["tabs"] = new("Georgia", 16),
+                        ["agent-replies"] = new("Georgia", 23, "#2C3953"), ["user-messages"] = new("Verdana", 16, "#452343"),
+                        ["composer"] = new("Consolas", 19, "#303864"), ["input"] = new("Arial", 12, "#374B73"),
+                        ["activity"] = new("Arial", 21, "#234432"),
                     }),
                 ActiveTheme = "light",
             }, agent: true);
@@ -195,6 +222,48 @@ public sealed partial class DesktopEventsTests
             Assert.Equal(("Verdana", 17.0), (newSession.FontFamily.Name, newSession.FontSize));
             Assert.Equal(("Georgia", 16.0), (newTab.FontFamily.Name, newTab.FontSize));
             Assert.Equal(Color.Parse("#FFF4E9"), chatFill.Color);
+            var reply = Assert.Single(replyView.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "Typography reply");
+            Typography(reply.FontFamily, reply.FontSize, reply.Foreground, "Georgia", 23, "#2C3953");
+            Typography(question.FontFamily, question.FontSize, question.Foreground, "Verdana", 16, "#452343");
+            Typography(composer.FontFamily, composer.FontSize, composer.Foreground, "Consolas", 19, "#303864");
+            Typography(step.FontFamily, step.FontSize, step.Foreground, "Arial", 21, "#234432");
+            Typography(send.FontFamily, send.FontSize, send.Foreground, "Consolas", 20, "#152340");
+            Typography(newSession.FontFamily, newSession.FontSize, newSession.Foreground, "Verdana", 17, "#314B72");
+            replyView.ToggleSelecting(focus: false);
+            var plain = Assert.Single(replyView.Children.OfType<TextBox>());
+            PumpUntil(() => plain.Bounds.Height > 0);
+            Typography(plain.FontFamily, plain.FontSize, plain.Foreground, "Georgia", 23, "#2C3953");
+
+            var settings = new Window { Content = Appearance.TypographyCard(), Width = 640, Height = 580 };
+            try
+            {
+                settings.Show();
+                var areaList = Assert.Single(VisibleSettingsControls(settings).OfType<ListBox>());
+                var family = Assert.Single(VisibleSettingsControls(settings).OfType<TextBox>(),
+                    box => AutomationProperties.GetName(box) == "Font family");
+                var size = Assert.Single(VisibleSettingsControls(settings).OfType<NumericUpDown>(),
+                    box => AutomationProperties.GetName(box) == "Font size");
+                var ink = Assert.Single(VisibleSettingsControls(settings).OfType<TextBox>(),
+                    box => AutomationProperties.GetName(box) == "Text color");
+                Assert.Equal("Agent replies", areaList.SelectedItem);
+                Assert.Equal("Georgia", family.Text);
+                family.Text = "Segoe UI";
+                family.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+                size.Value = 22;
+                ink.Text = "#60385B";
+                Typography(plain.FontFamily, plain.FontSize, plain.Foreground, "Segoe UI", 22, "#60385B");
+                areaList.SelectedItem = "Action buttons";
+                Assert.Equal("Consolas", family.Text);
+                Assert.Equal(20, size.Value);
+                Assert.Equal("#152340", ink.Text);
+                SettingsButton(settings, "Reset color").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var saved = Appearance.Read(AppearanceProfile.PathFor(directory.FullName));
+                Assert.Equal(new TextLook("Consolas", 20), saved.Look(true, "buttons"));
+                Assert.Equal(new TextLook("Segoe UI", 22, "#60385B"), saved.Look(true, "agent-replies"));
+                Assert.Equal(new TextLook(), saved.Look(false, "agent-replies"));
+            }
+            finally { settings.Close(); }
+
             TrayvoraTheme.Select(false);
             Assert.Equal(Color.Parse("#171128"), chatFill.Color);
             Assert.Equal(Color.Parse("#1F2638"), railFill.Color);
@@ -209,6 +278,13 @@ public sealed partial class DesktopEventsTests
             TrayvoraTheme.Select(wasLight);
             directory.Delete(recursive: true);
         }
+    }
+
+    private static void Typography(FontFamily family, double size, IBrush? ink, string expectedFamily, double expectedSize, string expectedInk)
+    {
+        Assert.Equal(expectedFamily, family.Name);
+        Assert.Equal(expectedSize, size);
+        Assert.Equal(Color.Parse(expectedInk), Assert.IsAssignableFrom<ISolidColorBrush>(ink).Color);
     }
 
     private static void VerifyPrimaryButtonAppearance()
@@ -231,14 +307,19 @@ public sealed partial class DesktopEventsTests
             presenter.Transitions = null;
             var state = (IPseudoClasses)button.Classes;
 
-            void CheckStates(Color? savedForeground = null)
+            void CheckStates(Color? savedForeground = null, bool typographyOverride = false)
             {
                 foreach (var (hover, pressed) in new[] { (false, false), (true, false), (true, true), (false, true) })
                 {
                     state.Set(":pointerover", hover);
                     state.Set(":pressed", pressed);
                     Pump(Task.Delay(140));
-                    Assert.Same(TrayvoraTheme.OnPrimary, button.Foreground);
+                    if (typographyOverride)
+                    {
+                        Typography(button.FontFamily, button.FontSize, button.Foreground, "Georgia", 19, "#FFFFFF");
+                        Typography(presenter.FontFamily, presenter.FontSize, presenter.Foreground, "Georgia", 19, "#FFFFFF");
+                    }
+                    else Assert.Same(TrayvoraTheme.OnPrimary, button.Foreground);
                     var foreground = Assert.IsAssignableFrom<ISolidColorBrush>(presenter.Foreground).Color;
                     if (savedForeground is { } expected)
                     {
@@ -289,6 +370,11 @@ public sealed partial class DesktopEventsTests
             CheckStates(Color.Parse(expected));
             Assert.Equal("#F4E7C0", Appearance.Current.Theme(true).Color("on-accent"));
             Assert.Equal("#DFE8F7", Appearance.Current.Theme(false).Color("primary-ink"));
+
+            Appearance.Change(options => options.WithLook(true, "buttons", new TextLook("Georgia", 19, "#FFFFFF")));
+            CheckStates(Colors.White, typographyOverride: true);
+            Appearance.Change(options => options.WithLook(true, "buttons", new TextLook()));
+            CheckStates(Color.Parse(expected));
         }
         finally
         {

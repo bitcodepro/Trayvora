@@ -46,7 +46,8 @@ internal static class AppearanceMcpSettings
         return TrayvoraTheme.Card(TrayvoraTheme.Heading("Trayvora MCP"),
             TrayvoraTheme.Hint("Copy this block into Codex config.toml or ask Codex to add it as a local MCP server."),
             snippet, copy, write,
-            TrayvoraTheme.Hint("Appearance runs locally. Audio tools use your saved OpenAI API key when OpenAI is selected for recognition or playback."),
+            TrayvoraTheme.Hint("Use get_appearance to find the typography areas. With permission, set_appearance can change the font, size and text color for each area and theme."),
+            TrayvoraTheme.Hint("Audio tools use your saved OpenAI API key when OpenAI is selected for recognition or playback."),
             feedback);
     }
 }

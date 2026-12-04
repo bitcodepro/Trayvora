@@ -182,7 +182,7 @@ internal sealed class ChatFeed : UserControl
         Background = TrayvoraTheme.AccentSoft,
         CornerRadius = new CornerRadius(16, 16, 4, 16),
         Padding = new Thickness(14, 9),
-        Child = new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13.5, LineHeight = 20 },
+        Child = new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13.5, LineHeight = 20, Classes = { "chat-text" } },
     };
 
     private (Control Bubble, MarkdownView View, TextBlock Waiting, StackPanel Tools, TextBlock Steps) ReplyBubble(Entry entry)
