@@ -45,7 +45,7 @@ internal sealed partial class DiscussionWindow
             Header = "Activity";
             IsExpanded = expanded;
             IsVisible = false;
-            HorizontalAlignment = HorizontalAlignment.Stretch;
+            HorizontalAlignment = HorizontalAlignment.Left;
             MaxWidth = 704;
             Classes.Add("agent-activity");
             _content.Children.Add(_items);

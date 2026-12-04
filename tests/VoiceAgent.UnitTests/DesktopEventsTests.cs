@@ -1556,7 +1556,7 @@ public sealed partial class DesktopEventsTests
     private static void VerifyStreamingSession()
     {
         var folder = Directory.CreateTempSubdirectory("trayvora-stream-");
-        var window = new Window { Width = 1000, Height = 700 };
+        var window = new Window { Width = 1480, Height = 700 };
         try
         {
             var store = new DiscussionStore(folder.FullName);
@@ -1603,6 +1603,8 @@ public sealed partial class DesktopEventsTests
             Assert.Contains(reasoning.GetLogicalDescendants().OfType<SelectableTextBlock>(), text => text.Text == publicSummary);
             var liveLog = reasoning.GetLogicalAncestors().OfType<Expander>().Single(panel => Equals(panel.Header, "Activity"));
             Assert.True(liveLog.IsExpanded);
+            Assert.Equal(Avalonia.Layout.HorizontalAlignment.Left, liveLog.HorizontalAlignment);
+            Assert.Equal(0, liveLog.Bounds.X, precision: 2);
             var liveText = liveLog.GetLogicalDescendants().OfType<SelectableTextBlock>()
                 .Where(block => block.IsEffectivelyVisible && !string.IsNullOrWhiteSpace(block.Text))
                 .Select(block => block.Text!).ToArray();
@@ -1653,6 +1655,7 @@ public sealed partial class DesktopEventsTests
                 .Single(log => Equals(log.Header, "Activity") && log.GetLogicalDescendants().OfType<SelectableTextBlock>()
                     .Any(block => block.Text == "Read · Sample.cs"));
             Assert.False(savedLog.IsExpanded);
+            Assert.Equal(Avalonia.Layout.HorizontalAlignment.Left, savedLog.HorizontalAlignment);
             savedLog.IsExpanded = true;
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == publicSummary);
             Assert.Contains(savedLog.GetLogicalDescendants().OfType<SelectableTextBlock>(), block => block.Text == "dotnet test\nFixture command failed.");
@@ -1660,6 +1663,7 @@ public sealed partial class DesktopEventsTests
             var savedAsk = Assert.Single(savedLog.GetLogicalDescendants().OfType<Button>(),
                 button => Equals(button.Content, "Ask about selected step"));
             AskAboutToolDetails(savedLog, savedAsk);
+            Assert.Equal(0, savedLog.Bounds.X, precision: 2);
             CheckDraft();
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text == "⏸ interrupted");
             Assert.Contains(view.GetLogicalDescendants().OfType<TextBlock>(), block => block.Text?.StartsWith("Session stopped", StringComparison.Ordinal) == true);
