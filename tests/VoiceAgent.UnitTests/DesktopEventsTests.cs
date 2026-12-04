@@ -1891,12 +1891,34 @@ public sealed partial class DesktopEventsTests
                 editor.Text = text;
                 editor.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, KeyModifiers = modifiers });
             }
+            var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline");
+            var scroll = Assert.Single(view.GetLogicalDescendants().OfType<ScrollViewer>(), viewer => ReferenceEquals(viewer.Content, timeline));
+            bool InViewport(string text)
+            {
+                var message = timeline.GetLogicalDescendants().OfType<SelectableTextBlock>().SingleOrDefault(block => block.Text == text);
+                return message?.TranslatePoint(default, scroll) is { } point &&
+                    point.Y >= -1 && point.Y + message.Bounds.Height <= scroll.Viewport.Height + 1;
+            }
+            void ShowLongReply(ReplyStream stream, string lastLine)
+            {
+                stream.Replace(string.Join("\n\n", Enumerable.Range(1, 45).Select(index => $"Live paragraph {index}")) + "\n\n" + lastLine);
+                PumpUntil(() => timeline.GetLogicalDescendants().OfType<SelectableTextBlock>().Any(block => block.Text == lastLine));
+                scroll.ScrollToEnd();
+                PumpUntil(() => InViewport(lastLine));
+                Assert.True(InViewport(lastLine));
+            }
+
             var updates = new List<(DiscussionMember Agent, string Text)>();
             view.SupportsLiveInput = true;
+            ShowLongReply(opened[0].Stream, "End of the live Codex reply");
             Enter("Keep the public interface");
             Enter("And keep the old file format");
             Pump(view.PendingSaves);
+            PumpUntil(() => InViewport("And keep the old file format"));
+            Assert.True(InViewport("And keep the old file format"));
+            Assert.False(opened[0].Reply.Task.IsCompleted);
             Assert.Empty(updates);
+            opened[0].Stream.Replace("Codex has started answering");
             opened[0].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Codex, text)); return Task.CompletedTask; };
             PumpUntil(() => updates.Count == 2);
             Assert.Equal([(DiscussionMember.Codex, "Keep the public interface"), (DiscussionMember.Codex, "And keep the old file format")], updates);
@@ -1916,9 +1938,17 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => Message("Claude independent").UnconfirmedFor == DeliveryRecipients.None);
             Assert.Equal(DeliveryRecipients.None, Message("Claude independent").UnconfirmedFor);
             Assert.False(opened[1].Reply.Task.IsCompleted);
-            opened[1].Stream.Steer = (text, _) => { updates.Add((DiscussionMember.Claude, text)); return Task.CompletedTask; };
+            ShowLongReply(opened[1].Stream, "End of the live Claude reply");
+            var claudeReceipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            opened[1].Stream.Steer = (text, token) => { updates.Add((DiscussionMember.Claude, text)); return claudeReceipt.Task.WaitAsync(token); };
             Enter("Проверь ещё случай с пустым вводом");
             PumpUntil(() => updates.Count == 3);
+            PumpUntil(() => InViewport("Проверь ещё случай с пустым вводом"));
+            Assert.True(InViewport("Проверь ещё случай с пустым вводом"));
+            Assert.Equal(DeliveryRecipients.Claude, Message("Проверь ещё случай с пустым вводом").UnconfirmedFor);
+            Assert.False(opened[1].Reply.Task.IsCompleted);
+            claudeReceipt.SetResult();
+            PumpUntil(() => Message("Проверь ещё случай с пустым вводом").UnconfirmedFor == DeliveryRecipients.None);
             Pump(view.PendingSaves);
             Assert.Equal((DiscussionMember.Claude, "Проверь ещё случай с пустым вводом"), updates[2]);
             Assert.Equal(DeliveryRecipients.None, Message(updates[2].Text).UnconfirmedFor);

@@ -2494,16 +2494,37 @@ internal sealed partial class DiscussionWindow(
         var saved = Persist(room, preserveReply: receivedReply);
         if (ReferenceEquals(room, _room))
         {
-            if (room.Messages.Count == 1) { _messages.Children.Clear(); _rendered.Clear(); }
+            if (room.Messages.Count == 1)
+            {
+                _messages.Children.Clear();
+                _rendered.Clear();
+                foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
+            }
             UpdateTimelineDate();
-            // Finished messages go above the replies that are still being written.
-            foreach (var bubble in _live.Values) _messages.Children.Remove(bubble.Row);
-            Render(message, scroll: false);
-            foreach (var bubble in _live.Values) _messages.Children.Add(bubble.Row);
-            ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
+            // Insert above the live rows without detaching them or moving their selection.
+            Render(message, scroll: false, insertAt: _messages.Children.Count - _live.Count);
+            if (message.Sender == DiscussionMember.Boss && _live.Count > 0 && message.PostId is { } postId)
+                RevealSentMessage(room, postId);
+            else ScrollToEnd(force: message.Sender == DiscussionMember.Boss);
         }
         RefreshList();
         return saved;
+    }
+
+    private void RevealSentMessage(DiscussionRoom room, Guid postId)
+    {
+        // A long live reply can extend well below the message that the user just sent.
+        _stick = false;
+        _jump.IsVisible = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!ReferenceEquals(room, _room)) return;
+            if (room.Messages.FindLast(message => message.PostId == postId) is { } current && _rendered.TryGetValue(current, out var row))
+            {
+                var height = Math.Min(row.Bounds.Height, _scroll.Viewport.Height);
+                row.BringIntoView(new Rect(0, 0, row.Bounds.Width, height));
+            }
+        }, DispatcherPriority.Loaded);
     }
 
     // ── Rendering ────────────────────────────────────────────────────────
@@ -3183,7 +3204,7 @@ internal sealed partial class DiscussionWindow(
         _jump.IsVisible = false;
         Dispatcher.UIThread.Post(() =>
         {
-            if (_room?.Messages.Count > 0 || _live.Count > 0) _scroll.ScrollToEnd();
+            if (_stick && (_room?.Messages.Count > 0 || _live.Count > 0)) _scroll.ScrollToEnd();
         }, DispatcherPriority.Background);
     }
 
