@@ -653,7 +653,9 @@ public sealed partial class DesktopEventsTests
         const double preferred = 500;
         const double wideWindow = 1540;
         var folder = Directory.CreateTempSubdirectory("trayvora-constrained-workbench-");
-        var window = new Window { Width = wideWindow, Height = 680 };
+        // Exercise exact workbench widths even when the runner's desktop caps native window size.
+        var host = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var window = new Window { Width = 1028, Height = 680, Content = host };
         var settings = new DiscussionSettings(folder.FullName);
         settings.SavePanelWidths(preferred, preferred);
 
@@ -664,6 +666,7 @@ public sealed partial class DesktopEventsTests
                 () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
             {
                 ExplorerSettingsDirectory = folder.FullName,
+                Width = wideWindow,
             };
             workbench.Initialize();
             return workbench;
@@ -685,7 +688,7 @@ public sealed partial class DesktopEventsTests
         var view = CreateView();
         try
         {
-            window.Content = view;
+            host.Content = view;
             window.Show();
             var splitter = FilesDivider(view);
             var shell = Assert.IsType<Grid>(splitter.Parent);
@@ -693,7 +696,7 @@ public sealed partial class DesktopEventsTests
             var right = shell.ColumnDefinitions[4];
             AssertWidths(shell, preferred, preferred);
 
-            window.Width = 1100;
+            view.Width = 1100;
             PumpUntil(() => left.ActualWidth < 499 && right.ActualWidth < 499);
             Assert.InRange(left.ActualWidth, left.MinWidth, 499);
             Assert.InRange(right.ActualWidth, right.MinWidth + 60, 499);
@@ -714,19 +717,19 @@ public sealed partial class DesktopEventsTests
             WaitForButton(view, "Expand file explorer").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             AssertWidths(shell, leftWidth, rightWidth);
 
-            window.Width = 1150;
+            view.Width = 1150;
             PumpUntil(() => left.ActualWidth > leftWidth + 10);
             Assert.InRange(left.ActualWidth, leftWidth + 10, preferred);
             Assert.InRange(right.ActualWidth - rightWidth, -1, 1);
 
-            window.Width = wideWindow;
+            view.Width = wideWindow;
             AssertWidths(shell, preferred, rightWidth);
             Assert.Equal(stored, new DiscussionSettings(folder.FullName).PanelWidths);
 
-            window.Content = null;
+            host.Content = null;
             view.DisposeWorkbench();
             view = CreateView();
-            window.Content = view;
+            host.Content = view;
             AssertWidths(Assert.IsType<Grid>(FilesDivider(view).Parent), preferred, rightWidth);
         }
         finally

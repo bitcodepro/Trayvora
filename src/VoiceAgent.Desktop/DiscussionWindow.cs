@@ -269,7 +269,8 @@ internal sealed partial class DiscussionWindow(
         // Follow new text only while the reader is at the bottom; otherwise offer a jump button.
         _scroll.ScrollChanged += (_, args) =>
         {
-            if (args.OffsetDelta.Y == 0) return;
+            // Layout can adjust the offset while a reply grows or the composer resizes.
+            if (args.OffsetDelta.Y == 0 || args.ExtentDelta.Y != 0 || args.ViewportDelta.Y != 0) return;
             _stick = _scroll.Offset.Y >= _scroll.Extent.Height - _scroll.Viewport.Height - 48;
             if (_stick) _jump.IsVisible = false;
         };
