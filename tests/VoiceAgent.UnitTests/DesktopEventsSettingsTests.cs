@@ -124,7 +124,7 @@ public sealed partial class DesktopEventsTests
     private static void VerifyAppearanceReload()
     {
         var directory = Directory.CreateTempSubdirectory("trayvora-live-theme-");
-        var window = new Window();
+        var window = new Window { Width = 1180, Height = 720 };
         var wasLight = TrayvoraTheme.IsLight;
         try
         {
@@ -147,8 +147,8 @@ public sealed partial class DesktopEventsTests
             window.Show();
             var rail = workbench.GetLogicalDescendants().OfType<Border>().Single(panel => panel.Classes.Contains("discussion-sidebar"));
             TrayvoraTheme.Select(false);
-            PumpUntil(() => rail.Width == 250);
-            Assert.Equal(250, rail.Width);
+            PumpUntil(() => Math.Abs(rail.Bounds.Width - 250) < 1);
+            Assert.InRange(rail.Bounds.Width, 249, 251);
             foreach (var agent in new[] { "Codex", "Claude" })
             {
                 var button = WaitForButton(workbench, $"Configure {agent} chat");
@@ -215,7 +215,8 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => TrayvoraTheme.IsLight && combo.FontSize == 18);
             Assert.True(TrayvoraTheme.IsLight);
             Assert.Equal("Georgia", combo.FontFamily.Name);
-            Assert.Equal(206, rail.Width);
+            PumpUntil(() => Math.Abs(rail.Bounds.Width - 206) < 1);
+            Assert.InRange(rail.Bounds.Width, 205, 207);
             Assert.Equal(Color.Parse("#F7EEE6"), railFill.Color);
             Assert.Equal(18, combo.FontSize);
             Assert.Equal(("Consolas", 20.0), (send.FontFamily.Name, send.FontSize));

@@ -277,9 +277,46 @@ public sealed partial class DesktopEventsTests
                 return button;
             }
             void TogglePanel(string name) => VisiblePanelControl(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            GridSplitter Divider(string name) => view.GetLogicalDescendants().OfType<GridSplitter>()
+                .Single(splitter => AutomationProperties.GetName(splitter) == name);
+            var leftDivider = Divider("Resize discussions");
+            var rightDivider = Divider("Resize file explorer");
+            var shell = Assert.IsType<Grid>(leftDivider.Parent);
+            var chatColumn = shell.ColumnDefinitions[2];
+            var filesColumn = shell.ColumnDefinitions[4];
+            var settings = new DiscussionSettings(folder.FullName);
+            settings.SaveRounds(7);
+
+            PumpUntil(() => sidebar.Bounds.Width > 0 && filesColumn.ActualWidth > 0 && chatColumn.ActualWidth > 0);
+            var initialSidebar = sidebar.Bounds.Width;
+            var initialFiles = filesColumn.ActualWidth;
+            var initialChat = chatColumn.ActualWidth;
+            void Drag(GridSplitter splitter, double delta)
+            {
+                splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragStartedEvent, Vector = new Vector(2, 10) });
+                splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragDeltaEvent, Vector = new Vector(delta, 0) });
+                splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Thumb.DragCompletedEvent, Vector = new Vector(2, 10) });
+            }
+            Drag(leftDivider, 55);
+            PumpUntil(() => sidebar.Bounds.Width > initialSidebar + 45);
+            Assert.InRange(sidebar.Bounds.Width - initialSidebar, 53, 57);
+            Assert.InRange(filesColumn.ActualWidth - initialFiles, -1, 1);
+            var sidebarWidth = sidebar.Bounds.Width;
+            Drag(rightDivider, -70);
+            PumpUntil(() => filesColumn.ActualWidth > initialFiles + 60);
+            Assert.InRange(filesColumn.ActualWidth - initialFiles, 68, 72);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            Assert.InRange(initialChat - chatColumn.ActualWidth, 123, 127);
+            var filesWidth = filesColumn.ActualWidth;
+            var storedWidths = settings.PanelWidths;
+            Assert.InRange(storedWidths.Discussions!.Value - sidebarWidth, -1, 1);
+            Assert.InRange(storedWidths.Files!.Value - filesWidth, -1, 1);
+            Assert.Equal(7, settings.Rounds);
 
             TogglePanel("Collapse discussions");
             TogglePanel("Collapse file explorer");
+            Assert.False(leftDivider.IsEffectivelyVisible);
+            Assert.False(rightDivider.IsEffectivelyVisible);
             var toolbar = Assert.Single(view.GetLogicalDescendants().OfType<Border>(), panel => panel.Classes.Contains("discussion-header"));
             var timeline = Assert.Single(view.GetLogicalDescendants().OfType<StackPanel>(), panel => panel.Name == "DiscussionTimeline")
                 .GetLogicalAncestors().OfType<Grid>().First();
@@ -307,11 +344,32 @@ public sealed partial class DesktopEventsTests
             VisiblePanelControl("Collapse discussions");
             VisiblePanelControl("Collapse file explorer");
             VisiblePanelControl("Collapse header");
+            Assert.True(leftDivider.IsEffectivelyVisible);
+            Assert.True(rightDivider.IsEffectivelyVisible);
+            PumpUntil(() => Math.Abs(sidebar.Bounds.Width - sidebarWidth) < 1 && Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            rightDivider.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right });
+            PumpUntil(() => filesColumn.ActualWidth < filesWidth - 12);
+            Assert.InRange(filesWidth - filesColumn.ActualWidth, 14, 18);
+            filesWidth = filesColumn.ActualWidth;
+            storedWidths = new DiscussionSettings(folder.FullName).PanelWidths;
+            Assert.InRange(storedWidths.Files!.Value - filesWidth, -1, 1);
+            settings.SaveRounds(6);
+            Assert.Equal(storedWidths, settings.PanelWidths);
 
             window.Width = 900;
             TogglePanel("Expand file explorer");
             VisiblePanelControl("Collapse file explorer");
+            PumpUntil(() => filesColumn.ActualWidth > 0 &&
+                Math.Abs(shell.ColumnDefinitions.Sum(column => column.ActualWidth) - shell.Bounds.Width) < 2);
+            Assert.InRange(shell.ColumnDefinitions.Sum(column => column.ActualWidth) - shell.Bounds.Width, -2, 2);
+            Assert.True(chatColumn.ActualWidth >= 419);
+            Assert.Equal(storedWidths, settings.PanelWidths);
             window.Width = 1180;
+            PumpUntil(() => Math.Abs(filesColumn.ActualWidth - filesWidth) < 1);
+            Assert.InRange(filesColumn.ActualWidth - filesWidth, -1, 1);
+            Assert.InRange(sidebar.Bounds.Width - sidebarWidth, -1, 1);
             var codexSearch = view.GetLogicalDescendants().OfType<TextBox>()
                 .Single(box => AutomationProperties.GetName(box) == "Search Codex chats");
             Assert.False(codexSearch.IsEffectivelyVisible);
@@ -334,6 +392,10 @@ public sealed partial class DesktopEventsTests
             PumpUntil(() => view.GetLogicalDescendants().OfType<SourceCodeView>().Any(box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true));
             Assert.Contains(view.GetLogicalDescendants().OfType<SourceCodeView>(), box => box.Text?.Contains("Explorer preview fixture", StringComparison.Ordinal) == true);
             Click("Maximize");
+            var maximized = Assert.Single(view.GetLogicalDescendants().OfType<FilePreview>());
+            var previewHost = Assert.IsType<Grid>(maximized.Parent);
+            Assert.Same(shell, previewHost.Parent);
+            Assert.Equal(shell.ColumnDefinitions.Count, Grid.GetColumnSpan(previewHost));
             Click("Restore");
             view.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape });
             Assert.Empty(view.GetLogicalDescendants().OfType<FilePreview>());

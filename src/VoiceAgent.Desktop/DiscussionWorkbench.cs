@@ -12,6 +12,10 @@ namespace VoiceAgent.Desktop;
 
 internal sealed partial class DiscussionWindow
 {
+    private const double PanelDividerWidth = 7, CollapsedRailWidth = 46;
+    private const double MinDiscussionsWidth = 180, MaxDiscussionsWidth = 520;
+    private const double MinFilesWidth = 200, MaxFilesWidth = 720;
+    private const double PreferredChatMinimum = 420;
     private readonly Button _foldDiscussions = new();
     private readonly Button _expandDiscussions = new()
     {
@@ -81,7 +85,7 @@ internal sealed partial class DiscussionWindow
         });
         Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-sidebar"))
         {
-            Setters = { new Setter(WidthProperty, 206.0), new Setter(Border.PaddingProperty, new Thickness(12, 13, 12, 12)) },
+            Setters = { new Setter(Border.PaddingProperty, new Thickness(12, 13, 12, 12)) },
         });
         Styles.Add(new Style(s => s.OfType<Border>().Class("discussion-header"))
         {
@@ -99,13 +103,13 @@ internal sealed partial class DiscussionWindow
         Selector Night(Selector? s) => s.OfType<Grid>().Class("night").Descendant();
         Styles.Add(new Style(s => Night(s).OfType<Border>().Class("discussion-sidebar"))
         {
-            Setters =
-            {
-                new Setter(WidthProperty, 250.0),
-                new Setter(Border.PaddingProperty, new Thickness(13, 13, 13, 12)),
-                new Setter(Border.BorderThicknessProperty, new Thickness(0, 0, 1, 0)),
-            },
+            Setters = { new Setter(Border.PaddingProperty, new Thickness(13, 13, 13, 12)) },
         });
+        foreach (var state in new[] { ":pointerover", ":pressed", ":focus-visible" })
+            Styles.Add(new Style(s => s.OfType<GridSplitter>().Class("workbench-divider").Class(state))
+            {
+                Setters = { new Setter(GridSplitter.BackgroundProperty, TrayvoraTheme.Accent) },
+            });
         Styles.Add(new Style(s => Night(s).OfType<StackPanel>().Class("discussion-sidebar-top"))
         {
             Setters = { new Setter(StackPanel.SpacingProperty, 12.0) },
@@ -237,7 +241,7 @@ internal sealed partial class DiscussionWindow
         var sidebar = BuildSidebar();
         var collapsedSidebar = new Border
         {
-            Background = TrayvoraTheme.RailFill, Width = 46, Padding = new Thickness(5, 12),
+            Background = TrayvoraTheme.RailFill, Padding = new Thickness(5, 12),
             Child = _expandDiscussions,
         };
         var left = new Grid { Children = { sidebar, collapsedSidebar } };
@@ -257,15 +261,67 @@ internal sealed partial class DiscussionWindow
         Grid.SetRow(_explorer, 1);
         var right = new Border
         {
-            Classes = { "appearance-workspace" }, Background = TrayvoraTheme.RailFill, BorderBrush = TrayvoraTheme.Border,
-            BorderThickness = new Thickness(1, 0, 0, 0),
+            Classes = { "appearance-workspace" }, Background = TrayvoraTheme.RailFill, ClipToBounds = true,
             Child = explorerBody,
         };
+        var discussionColumn = new ColumnDefinition();
+        var leftDividerColumn = new ColumnDefinition();
+        var chatColumn = new ColumnDefinition(GridLength.Star);
+        var rightDividerColumn = new ColumnDefinition();
+        var filesColumn = new ColumnDefinition();
         var shell = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto"),
+            ColumnDefinitions = new ColumnDefinitions { discussionColumn, leftDividerColumn, chatColumn, rightDividerColumn, filesColumn },
+            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto"),
             Background = TrayvoraTheme.WindowFill,
         };
+        var leftDivider = PanelDivider("Resize discussions");
+        var rightDivider = PanelDivider("Resize file explorer");
+        var settings = ExplorerSettingsDirectory is { } directory ? new DiscussionSettings(directory) : null;
+        var (savedDiscussions, savedFiles) = settings?.PanelWidths ?? (null, null);
+
+        double leftWidth = 0, rightWidth = 0;
+        void LayoutPanels()
+        {
+            var leftOpen = sidebar.IsVisible;
+            var rightOpen = right.IsVisible;
+            var dividerWidth = (leftOpen ? PanelDividerWidth : 0) + (rightOpen ? PanelDividerWidth : 0);
+            var discussionMin = leftOpen ? MinDiscussionsWidth : CollapsedRailWidth;
+            var filesMin = rightOpen ? MinFilesWidth : 0;
+            var available = Bounds.Width > 0 ? Bounds.Width - dividerWidth : double.PositiveInfinity;
+            var chatMin = Math.Clamp(available - discussionMin - filesMin, 0, PreferredChatMinimum);
+            var wantedLeft = leftOpen ? PanelWidth(savedDiscussions, MinDiscussionsWidth, MaxDiscussionsWidth, TrayvoraTheme.IsLight ? 206 : 250) : discussionMin;
+            var wantedRight = rightOpen ? PanelWidth(savedFiles, MinFilesWidth, MaxFilesWidth, Math.Clamp(Bounds.Width * .20, 225, 300)) : 0;
+            var spare = wantedLeft + wantedRight - discussionMin - filesMin;
+            // Fit the available width without persisting the temporary reduction.
+            var ratio = spare > 0 ? Math.Clamp((available - chatMin - discussionMin - filesMin) / spare, 0, 1) : 1;
+            leftWidth = discussionMin + (wantedLeft - discussionMin) * ratio;
+            rightWidth = filesMin + (wantedRight - filesMin) * ratio;
+            discussionColumn.MinWidth = discussionMin;
+            discussionColumn.MaxWidth = leftOpen ? MaxDiscussionsWidth : CollapsedRailWidth;
+            discussionColumn.Width = new GridLength(leftWidth);
+            filesColumn.MinWidth = filesMin;
+            filesColumn.MaxWidth = rightOpen ? MaxFilesWidth : 0;
+            filesColumn.Width = new GridLength(rightWidth);
+            chatColumn.MinWidth = chatMin;
+            leftDividerColumn.Width = new GridLength(leftOpen ? PanelDividerWidth : 0);
+            rightDividerColumn.Width = new GridLength(rightOpen ? PanelDividerWidth : 0);
+            leftDivider.IsVisible = leftOpen;
+            rightDivider.IsVisible = rightOpen;
+        }
+
+        void RememberWidth(bool discussions)
+        {
+            var measured = discussions ? discussionColumn.Width.Value : filesColumn.Width.Value;
+            if (Math.Abs(measured - (discussions ? leftWidth : rightWidth)) < .5) return;
+            if (discussions) savedDiscussions = leftWidth = measured;
+            else savedFiles = rightWidth = measured;
+            try { settings?.SavePanelWidths(savedDiscussions, savedFiles); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { _status.Text = "Could not save the panel width."; }
+        }
+        WatchDivider(leftDivider, () => RememberWidth(true));
+        WatchDivider(rightDivider, () => RememberWidth(false));
         var header = BuildHeader();
         var footer = new Border
         {
@@ -273,47 +329,57 @@ internal sealed partial class DiscussionWindow
             Padding = new Thickness(14, 4), Child = _workspaceFooter,
         };
         AddWorkbenchThemeStyles();
-        void RefreshWorkbenchTheme() => shell.Classes.Set("night", !TrayvoraTheme.IsLight);
+        void RefreshWorkbenchTheme()
+        {
+            shell.Classes.Set("night", !TrayvoraTheme.IsLight);
+            LayoutPanels();
+        }
         RefreshWorkbenchTheme();
         ActualThemeVariantChanged += (_, _) => RefreshWorkbenchTheme();
         _workbenchShell = shell;
         footer.Bind(IsVisibleProperty, _workspaceCaption.GetObservable(IsVisibleProperty));
         chat.SizeChanged += (_, _) => LayoutPreview();
         var menu = BuildWorkbenchMenu();
-        Grid.SetColumnSpan(menu, 3);
+        Grid.SetColumnSpan(menu, shell.ColumnDefinitions.Count);
         var tabs = BuildSessionTabs();
-        Grid.SetColumn(tabs, 1);
-        Grid.SetColumnSpan(tabs, 2);
+        Grid.SetColumn(tabs, 2);
+        Grid.SetColumnSpan(tabs, 3);
         Grid.SetRow(tabs, 1);
         Grid.SetRow(left, 1);
         Grid.SetRowSpan(left, 4);
-        Grid.SetColumn(header, 1);
+        Grid.SetColumn(leftDivider, 1);
+        Grid.SetRow(leftDivider, 1);
+        Grid.SetRowSpan(leftDivider, 4);
+        Grid.SetColumn(header, 2);
         Grid.SetRow(header, 2);
-        Grid.SetColumn(chat, 1);
+        Grid.SetColumn(chat, 2);
         Grid.SetRow(chat, 3);
-        Grid.SetColumn(right, 2);
+        Grid.SetColumn(rightDivider, 3);
+        Grid.SetRow(rightDivider, 2);
+        Grid.SetRowSpan(rightDivider, 2);
+        Grid.SetColumn(right, 4);
         Grid.SetRow(right, 2);
         Grid.SetRowSpan(right, 2);
-        Grid.SetColumn(footer, 1);
-        Grid.SetColumnSpan(footer, 2);
+        Grid.SetColumn(footer, 2);
+        Grid.SetColumnSpan(footer, 3);
         Grid.SetRow(footer, 4);
-        shell.Children.AddRange([menu, left, tabs, header, chat, right, footer]);
+        shell.Children.AddRange([menu, left, tabs, header, chat, right, footer, leftDivider, rightDivider]);
 
         void ToggleDiscussions(bool visible)
         {
             sidebar.IsVisible = visible;
             collapsedSidebar.IsVisible = !visible;
+            LayoutPanels();
             (visible ? _foldDiscussions : _expandDiscussions).Focus();
         }
         void ToggleExplorer(bool visible)
         {
             _explorerVisible = visible;
             right.IsVisible = visible;
-            right.Width = ContextWidth();
+            LayoutPanels();
             _expandContext.IsVisible = !visible;
             SyncExplorerActivity();
         }
-        double ContextWidth() => Math.Clamp(Bounds.Width * .20, 225, 300);
         _toggleContextPanel = () => ToggleExplorer(!_explorerVisible);
         _showContextPanel = () => ToggleExplorer(true);
         _toggleSessionsPanel = () => ToggleDiscussions(!sidebar.IsVisible);
@@ -331,7 +397,7 @@ internal sealed partial class DiscussionWindow
         {
             var narrow = Bounds.Width < 940;
             if (narrow && !wasNarrow) ToggleExplorer(false);
-            if (right.IsVisible) right.Width = ContextWidth();
+            else LayoutPanels();
             wasNarrow = narrow;
             LayoutPreview();
         };
@@ -348,6 +414,40 @@ internal sealed partial class DiscussionWindow
             args.Handled = true;
         }, RoutingStrategies.Tunnel);
         return shell;
+    }
+
+    private static double PanelWidth(double? saved, double minimum, double maximum, double fallback) =>
+        saved is { } width && double.IsFinite(width) ? Math.Clamp(width, minimum, maximum) : fallback;
+
+    private static GridSplitter PanelDivider(string label)
+    {
+        var splitter = new GridSplitter
+        {
+            ResizeDirection = GridResizeDirection.Columns, ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+            KeyboardIncrement = 16, Focusable = true, Background = TrayvoraTheme.Border,
+            Classes = { "workbench-divider" },
+            Template = new Avalonia.Controls.Templates.FuncControlTemplate<GridSplitter>((owner, _) => new Border
+            {
+                Background = Brushes.Transparent,
+                Child = new Border
+                {
+                    Width = 1, HorizontalAlignment = HorizontalAlignment.Center,
+                    [!Border.BackgroundProperty] = owner.GetObservable(GridSplitter.BackgroundProperty).ToBinding(),
+                },
+            }),
+        };
+        Avalonia.Automation.AutomationProperties.SetName(splitter, label);
+        ToolTip.SetTip(splitter, "Drag to resize, or use Left and Right arrow keys");
+        return splitter;
+    }
+
+    private static void WatchDivider(GridSplitter splitter, Action remember)
+    {
+        splitter.DragCompleted += (_, _) => remember();
+        splitter.AddHandler(KeyDownEvent, (_, args) =>
+        {
+            if (args.Handled && args.Key is Key.Left or Key.Right) remember();
+        }, handledEventsToo: true);
     }
 
     private void SetWorkbenchTheme(bool light)
@@ -589,7 +689,7 @@ internal sealed partial class DiscussionWindow
         if (host.Parent is Grid old) old.Children.Remove(host);
         host.ColumnDefinitions[0].Width = new GridLength(_previewMaximized ? 0 : 8);
         host.Children[0].IsVisible = !_previewMaximized;
-        Grid.SetColumnSpan(host, _previewMaximized ? 3 : 1);
+        Grid.SetColumnSpan(host, _previewMaximized ? _workbenchShell.ColumnDefinitions.Count : 1);
         Grid.SetRow(host, 0);
         Grid.SetRowSpan(host, _previewMaximized ? _workbenchShell.RowDefinitions.Count : _conversation.RowDefinitions.Count);
         (_previewMaximized ? _workbenchShell : _conversation).Children.Add(host);
