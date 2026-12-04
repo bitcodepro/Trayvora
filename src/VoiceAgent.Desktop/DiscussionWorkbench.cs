@@ -281,7 +281,10 @@ internal sealed partial class DiscussionWindow
         var (savedDiscussions, savedFiles) = settings?.PanelWidths ?? (null, null);
 
         double leftWidth = 0, rightWidth = 0;
-        var fittedBothPanels = false;
+        (bool Left, double Width, double WindowWidth)? fittedNeighbor = null;
+        double PreferredDiscussions() => PanelWidth(savedDiscussions, MinDiscussionsWidth, MaxDiscussionsWidth, TrayvoraTheme.IsLight ? 206 : 250);
+        double PreferredFiles() => PanelWidth(savedFiles, MinFilesWidth, MaxFilesWidth, Math.Clamp(Bounds.Width * .20, 225, 300));
+
         void LayoutPanels()
         {
             var leftOpen = sidebar.IsVisible;
@@ -291,12 +294,18 @@ internal sealed partial class DiscussionWindow
             var filesMin = rightOpen ? MinFilesWidth : 0;
             var available = Bounds.Width > 0 ? Bounds.Width - dividerWidth : double.PositiveInfinity;
             var chatMin = Math.Clamp(available - discussionMin - filesMin, 0, PreferredChatMinimum);
-            var wantedLeft = leftOpen ? PanelWidth(savedDiscussions, MinDiscussionsWidth, MaxDiscussionsWidth, TrayvoraTheme.IsLight ? 206 : 250) : discussionMin;
-            var wantedRight = rightOpen ? PanelWidth(savedFiles, MinFilesWidth, MaxFilesWidth, Math.Clamp(Bounds.Width * .20, 225, 300)) : 0;
+            var wantedLeft = leftOpen ? PreferredDiscussions() : discussionMin;
+            var wantedRight = rightOpen ? PreferredFiles() : 0;
+            if (leftOpen && rightOpen && fittedNeighbor is { } neighbor)
+            {
+                // Keep the untouched panel in place after a fold. Give it space back when the window grows.
+                var limit = neighbor.Width + Math.Max(0, Bounds.Width - neighbor.WindowWidth);
+                if (neighbor.Left) wantedLeft = Math.Min(wantedLeft, limit);
+                else wantedRight = Math.Min(wantedRight, limit);
+            }
             var spare = wantedLeft + wantedRight - discussionMin - filesMin;
             // Fit the available width without persisting the temporary reduction.
             var ratio = spare > 0 ? Math.Clamp((available - chatMin - discussionMin - filesMin) / spare, 0, 1) : 1;
-            fittedBothPanels = leftOpen && rightOpen && ratio < 1;
             leftWidth = discussionMin + (wantedLeft - discussionMin) * ratio;
             rightWidth = filesMin + (wantedRight - filesMin) * ratio;
             discussionColumn.MinWidth = discussionMin;
@@ -316,12 +325,13 @@ internal sealed partial class DiscussionWindow
         {
             var measured = discussions ? discussionColumn.Width.Value : filesColumn.Width.Value;
             if (Math.Abs(measured - (discussions ? leftWidth : rightWidth)) < .5) return;
-            if (discussions) leftWidth = measured;
-            else rightWidth = measured;
-            // After resizing a fitted pair, persist both displayed widths so the next layout does not scale them again.
-            if (discussions || fittedBothPanels) savedDiscussions = leftWidth;
-            if (!discussions || fittedBothPanels) savedFiles = rightWidth;
-            fittedBothPanels = false;
+            var neighborWidth = discussions ? rightWidth : leftWidth;
+            var neighborPreference = discussions ? PreferredFiles() : PreferredDiscussions();
+            fittedNeighbor = sidebar.IsVisible && right.IsVisible && neighborWidth < neighborPreference - .5
+                ? (!discussions, neighborWidth, Bounds.Width)
+                : null;
+            if (discussions) savedDiscussions = leftWidth = measured;
+            else savedFiles = rightWidth = measured;
             try { settings?.SavePanelWidths(savedDiscussions, savedFiles); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { _status.Text = "Could not save the panel width."; }

@@ -650,27 +650,51 @@ public sealed partial class DesktopEventsTests
 
     private static void VerifyConstrainedWorkbenchSplitter()
     {
+        const double preferred = 500;
+        const double wideWindow = 1540;
         var folder = Directory.CreateTempSubdirectory("trayvora-constrained-workbench-");
-        var window = new Window { Width = 1100, Height = 680 };
+        var window = new Window { Width = wideWindow, Height = 680 };
         var settings = new DiscussionSettings(folder.FullName);
-        settings.SavePanelWidths(500, 500);
-        var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
-        var view = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Resize sent a message."),
-            () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+        settings.SavePanelWidths(preferred, preferred);
+
+        DiscussionWindow CreateView()
         {
-            ExplorerSettingsDirectory = folder.FullName,
-        };
+            var store = new DiscussionStore(Path.Combine(folder.FullName, "discussions"));
+            var workbench = new DiscussionWindow(store, (_, _, _, _, _, _) => throw new InvalidOperationException("Resize sent a message."),
+                () => [], null, () => Task.FromResult<IReadOnlyList<ClaudeChat>>([]), () => null)
+            {
+                ExplorerSettingsDirectory = folder.FullName,
+            };
+            workbench.Initialize();
+            return workbench;
+        }
+
+        static GridSplitter FilesDivider(DiscussionWindow workbench) =>
+            Assert.Single(workbench.GetLogicalDescendants().OfType<GridSplitter>(),
+                control => AutomationProperties.GetName(control) == "Resize file explorer");
+
+        static void AssertWidths(Grid shell, double discussionsWidth, double filesWidth)
+        {
+            var left = shell.ColumnDefinitions[0];
+            var right = shell.ColumnDefinitions[4];
+            PumpUntil(() => Math.Abs(left.ActualWidth - discussionsWidth) <= 1 && Math.Abs(right.ActualWidth - filesWidth) <= 1);
+            Assert.InRange(left.ActualWidth - discussionsWidth, -1, 1);
+            Assert.InRange(right.ActualWidth - filesWidth, -1, 1);
+        }
+
+        var view = CreateView();
         try
         {
-            view.Initialize();
             window.Content = view;
             window.Show();
-            var splitter = Assert.Single(view.GetLogicalDescendants().OfType<GridSplitter>(),
-                control => AutomationProperties.GetName(control) == "Resize file explorer");
+            var splitter = FilesDivider(view);
             var shell = Assert.IsType<Grid>(splitter.Parent);
             var left = shell.ColumnDefinitions[0];
             var right = shell.ColumnDefinitions[4];
-            PumpUntil(() => left.ActualWidth > 0 && right.ActualWidth > 0);
+            AssertWidths(shell, preferred, preferred);
+
+            window.Width = 1100;
+            PumpUntil(() => left.ActualWidth < 499 && right.ActualWidth < 499);
             Assert.InRange(left.ActualWidth, left.MinWidth, 499);
             Assert.InRange(right.ActualWidth, right.MinWidth + 60, 499);
             var leftWidth = left.ActualWidth;
@@ -681,16 +705,29 @@ public sealed partial class DesktopEventsTests
             Assert.InRange(left.ActualWidth - leftWidth, -1, 1);
             var rightWidth = right.ActualWidth;
             var stored = settings.PanelWidths;
-            Assert.InRange(stored.Discussions!.Value - leftWidth, -1, 1);
+            Assert.Equal(preferred, stored.Discussions);
             Assert.InRange(stored.Files!.Value - rightWidth, -1, 1);
 
             WaitForButton(view, "Collapse file explorer").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             PumpUntil(() => !splitter.IsEffectivelyVisible);
             Assert.False(splitter.IsEffectivelyVisible);
             WaitForButton(view, "Expand file explorer").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            PumpUntil(() => splitter.IsEffectivelyVisible && Math.Abs(right.ActualWidth - rightWidth) < 2);
-            Assert.InRange(left.ActualWidth - leftWidth, -1, 1);
+            AssertWidths(shell, leftWidth, rightWidth);
+
+            window.Width = 1150;
+            PumpUntil(() => left.ActualWidth > leftWidth + 10);
+            Assert.InRange(left.ActualWidth, leftWidth + 10, preferred);
             Assert.InRange(right.ActualWidth - rightWidth, -1, 1);
+
+            window.Width = wideWindow;
+            AssertWidths(shell, preferred, rightWidth);
+            Assert.Equal(stored, new DiscussionSettings(folder.FullName).PanelWidths);
+
+            window.Content = null;
+            view.DisposeWorkbench();
+            view = CreateView();
+            window.Content = view;
+            AssertWidths(Assert.IsType<Grid>(FilesDivider(view).Parent), preferred, rightWidth);
         }
         finally
         {
