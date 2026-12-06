@@ -1,0 +1,209 @@
+.agent-readiness {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.agent-readiness > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-readiness-dot {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 8px;
+  background: var(--text-faint);
+}
+.agent-readiness-state {
+  color: var(--text-faint);
+}
+.agent-readiness-signedIn .agent-readiness-dot {
+  background: var(--green);
+}
+.agent-readiness-signInRequired .agent-readiness-dot {
+  background: var(--amber);
+}
+.agent-readiness-unavailable .agent-readiness-dot {
+  background: var(--red);
+}
+.agent-readiness-checking .agent-readiness-dot {
+  background: var(--blue);
+}
+.account-readiness {
+  color: var(--text);
+  min-width: 0;
+}
+.account-readiness-heading h2 {
+  margin: 0 0 6px;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+.account-readiness-heading > p {
+  margin: 0 0 20px;
+  font-size: var(--fs);
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.account-readiness-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.account-readiness-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+}
+.account-readiness-card-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+.account-readiness-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev2);
+  color: var(--text-faint);
+}
+.account-readiness-signedIn .account-readiness-icon {
+  color: var(--green);
+  background: var(--green-soft);
+}
+.account-readiness-signInRequired .account-readiness-icon {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+.account-readiness-unavailable .account-readiness-icon {
+  color: var(--red);
+  background: var(--red-soft);
+}
+.account-readiness-checking .account-readiness-icon {
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+.account-readiness-copy {
+  min-width: 0;
+}
+.account-readiness-copy h3 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.account-readiness-label {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  margin-top: 3px;
+}
+.account-readiness-copy p {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.account-readiness-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.account-readiness-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0;
+  min-height: 33px;
+  padding: 6px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev2);
+  color: var(--text);
+}
+.account-readiness-actions button:hover {
+  background: var(--bg-hover-strong);
+}
+.account-readiness-actions button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.account-readiness-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.account-readiness-actions .account-readiness-signin {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.account-readiness-empty {
+  color: var(--text-faint);
+  font-size: var(--fs);
+}
+.account-readiness-spinning {
+  animation: account-readiness-spin 1.5s linear infinite;
+}
+@keyframes account-readiness-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .account-readiness-spinning {
+    animation: none;
+  }
+}
+@media (max-width: 620px) {
+  .account-readiness-card {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 14px;
+    padding: 14px;
+  }
+  .account-readiness-actions {
+    padding-left: 48px;
+  }
+}
+.account-readiness-badges {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.account-readiness-route {
+  font-family: var(--font-code);
+  font-size: var(--fs-xs) !important;
+}
+.account-readiness-error {
+  color: var(--red);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.account-readiness-waiting {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}

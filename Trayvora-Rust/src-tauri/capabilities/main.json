@@ -1,0 +1,14 @@
+{
+  "identifier": "main",
+  "description": "Trayvora main window",
+  "windows": [
+    "main",
+    "voice-review"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}

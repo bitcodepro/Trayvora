@@ -1,0 +1,28 @@
+{
+  "productName": "Trayvora Rust",
+  "mainBinaryName": "Trayvora-Rust",
+  "identifier": "dev.trayvora.rust.preview",
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Trayvora",
+    "shortDescription": "Trayvora Rust agent workspace",
+    "category": "DeveloperTool",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    },
+    "resources": {
+      "../whisper/": "whisper/",
+      "../models/ggml-base.bin": "models/ggml-base.bin"
+    }
+  }
+}

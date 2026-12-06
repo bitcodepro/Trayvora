@@ -1,0 +1,207 @@
+.sidebar,
+.files {
+  background: var(--appearance-rail, var(--bg-elev));
+  color: var(--appearance-rail-ink, var(--text));
+}
+.sidebar {
+  background: var(--appearance-sidebar, var(--appearance-rail, var(--bg-elev)));
+}
+button:not(.primary) {
+  color: var(--appearance-button-ink, inherit);
+}
+:root[data-appearance-button-border] button:not(.primary) {
+  border-color: var(--appearance-button-border);
+}
+:root[data-appearance-button-hover-text] button:not(.primary):hover {
+  color: var(--appearance-button-hover-ink);
+}
+:root[data-appearance-button-hover-bg] button:not(.primary):hover {
+  background-color: var(--appearance-button-hover-bg);
+}
+:root[data-appearance-primary-ink] button.primary {
+  color: var(--look-buttons-color, var(--appearance-primary-ink));
+}
+:root[data-appearance-menu-bg] .discussion-tree-menu {
+  background-color: var(--appearance-menu-bg);
+}
+:root[data-appearance-menu-hover] .discussion-tree-menu button:hover {
+  background-color: var(--appearance-menu-hover);
+}
+:root[data-appearance-dropdown-bg] :is(select, .command-suggestions) {
+  background-color: var(--appearance-dropdown-bg);
+}
+:root[data-appearance-dropdown-hover] .command-suggestions button:hover {
+  background-color: var(--appearance-dropdown-hover);
+}
+.readable-reply-text {
+  white-space: pre-wrap;
+  user-select: text;
+}
+.message-text code,
+.preview pre,
+.mcp-config {
+  color: var(--appearance-code-ink, inherit);
+  background-color: var(--appearance-code-bg, transparent);
+}
+:root[data-look-interface-font] :is(body) {
+  font-family: var(--look-interface-font);
+}
+:root[data-look-interface-size] :is(body) {
+  font-size: var(--look-interface-size);
+}
+:root[data-look-interface-color] :is(body) {
+  color: var(--look-interface-color);
+}
+:root[data-look-agent-replies-font] :is(.message:not(.user) .message-text) {
+  font-family: var(--look-agent-replies-font);
+}
+:root[data-look-agent-replies-size] :is(.message:not(.user) .message-text) {
+  font-size: var(--look-agent-replies-size);
+}
+:root[data-look-agent-replies-color] :is(.message:not(.user) .message-text) {
+  color: var(--look-agent-replies-color);
+}
+:root[data-look-user-messages-font] :is(.message.user .message-text) {
+  font-family: var(--look-user-messages-font);
+}
+:root[data-look-user-messages-size] :is(.message.user .message-text) {
+  font-size: var(--look-user-messages-size);
+}
+:root[data-look-user-messages-color] :is(.message.user .message-text) {
+  color: var(--look-user-messages-color);
+}
+:root[data-look-composer-font] :is(.composer textarea) {
+  font-family: var(--look-composer-font);
+}
+:root[data-look-composer-size] :is(.composer textarea) {
+  font-size: var(--look-composer-size);
+}
+:root[data-look-composer-color] :is(.composer textarea) {
+  color: var(--look-composer-color);
+}
+:root[data-look-chat-details-font] .message-header {
+  font-family: var(--look-chat-details-font);
+}
+:root[data-look-chat-details-size] .message-header {
+  font-size: var(--look-chat-details-size);
+}
+:root[data-look-chat-details-color] .message-header {
+  color: var(--look-chat-details-color);
+}
+:root[data-look-activity-font] :is(.message-activity) {
+  font-family: var(--look-activity-font);
+}
+:root[data-look-activity-size] :is(.message-activity) {
+  font-size: var(--look-activity-size);
+}
+:root[data-look-activity-color] :is(.message-activity) {
+  color: var(--look-activity-color);
+}
+:root[data-look-sidebar-font] :is(.sidebar) {
+  font-family: var(--look-sidebar-font);
+}
+:root[data-look-sidebar-size] :is(.sidebar) {
+  font-size: var(--look-sidebar-size);
+}
+:root[data-look-sidebar-color] :is(.sidebar) {
+  color: var(--look-sidebar-color);
+}
+:root[data-look-workspace-font] :is(.files) {
+  font-family: var(--look-workspace-font);
+}
+:root[data-look-workspace-size] :is(.files) {
+  font-size: var(--look-workspace-size);
+}
+:root[data-look-workspace-color] :is(.files) {
+  color: var(--look-workspace-color);
+}
+:root[data-look-buttons-font] :is(button) {
+  font-family: var(--look-buttons-font);
+}
+:root[data-look-buttons-size] :is(button) {
+  font-size: var(--look-buttons-size);
+}
+:root[data-look-buttons-color] :is(button) {
+  color: var(--look-buttons-color);
+}
+:root[data-look-menus-font] :is(.modal) {
+  font-family: var(--look-menus-font);
+}
+:root[data-look-menus-size] :is(.modal) {
+  font-size: var(--look-menus-size);
+}
+:root[data-look-menus-color] :is(.modal) {
+  color: var(--look-menus-color);
+}
+:root[data-look-dropdowns-font] :is(select) {
+  font-family: var(--look-dropdowns-font);
+}
+:root[data-look-dropdowns-size] :is(select) {
+  font-size: var(--look-dropdowns-size);
+}
+:root[data-look-dropdowns-color] :is(select) {
+  color: var(--look-dropdowns-color);
+}
+:root[data-look-tabs-font] :is(.tab) {
+  font-family: var(--look-tabs-font);
+}
+:root[data-look-tabs-size] :is(.tab) {
+  font-size: var(--look-tabs-size);
+}
+:root[data-look-tabs-color] :is(.tab) {
+  color: var(--look-tabs-color);
+}
+:root[data-look-input-font] :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea:not(.composer textarea)) {
+  font-family: var(--look-input-font);
+}
+:root[data-look-input-size] :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea:not(.composer textarea)) {
+  font-size: var(--look-input-size);
+}
+:root[data-look-input-color] :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea:not(.composer textarea)) {
+  color: var(--look-input-color);
+}
+:root[data-look-code-font] :is(.message-text code, .preview pre, .mcp-config) {
+  font-family: var(--look-code-font);
+}
+:root[data-look-code-size] :is(.message-text code, .preview pre, .mcp-config) {
+  font-size: var(--look-code-size);
+}
+:root[data-look-code-color] :is(.message-text code, .preview pre, .mcp-config) {
+  color: var(--look-code-color);
+}
+:root[data-look-headings-font] :is(h1, h2, h3, .toolbar strong) {
+  font-family: var(--look-headings-font);
+}
+:root[data-look-headings-size] :is(h1, h2, h3, .toolbar strong) {
+  font-size: var(--look-headings-size);
+}
+:root[data-look-headings-color] :is(h1, h2, h3, .toolbar strong) {
+  color: var(--look-headings-color);
+}
+:root[data-look-labels-font] :is(label, .subtle) {
+  font-family: var(--look-labels-font);
+}
+:root[data-look-labels-size] :is(label, .subtle) {
+  font-size: var(--look-labels-size);
+}
+:root[data-look-labels-color] :is(label, .subtle) {
+  color: var(--look-labels-color);
+}
+:root[data-look-toggles-font] label:has(> input:is([type="checkbox"], [type="radio"])) {
+  font-family: var(--look-toggles-font);
+}
+:root[data-look-toggles-size] label:has(> input:is([type="checkbox"], [type="radio"])) {
+  font-size: var(--look-toggles-size);
+}
+:root[data-look-toggles-color] label:has(> input:is([type="checkbox"], [type="radio"])) {
+  color: var(--look-toggles-color);
+}
+:root[data-look-tooltips-font] :is([role="tooltip"]) {
+  font-family: var(--look-tooltips-font);
+}
+:root[data-look-tooltips-size] :is([role="tooltip"]) {
+  font-size: var(--look-tooltips-size);
+}
+:root[data-look-tooltips-color] :is([role="tooltip"]) {
+  color: var(--look-tooltips-color);
+}

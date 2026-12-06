@@ -1,0 +1,1295 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub role: String,
+    pub agent: String,
+    pub content: String,
+    pub status: String,
+    pub created_at: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub activity: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity_details: Vec<crate::agent_activity::Activity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub delivery_id: Option<String>,
+    /// The workspace used for this reply, independent of later discussion or agent changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_workspace: Option<String>,
+    #[serde(default)]
+    pub remote_thread_id: Option<String>,
+    #[serde(default)]
+    pub remote_turn_id: Option<String>,
+    #[serde(default)]
+    pub desktop_delivery_marker: Option<String>,
+    #[serde(default)]
+    pub decision: Option<crate::decisions::Decision>,
+    #[serde(default)]
+    pub decision_audience: Option<crate::decisions::Audience>,
+    #[serde(default)]
+    pub resolves_decision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub explorer_folders: Vec<String>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub provider_sessions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub route_bindings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub desktop_draft: bool,
+    #[serde(default)]
+    pub claude_binding: Option<crate::claude_binding::ClaudeBinding>,
+    #[serde(default)]
+    pub claude_run_profile: Option<PathBuf>,
+    #[serde(default)]
+    pub claude_model: Option<String>,
+    #[serde(default)]
+    pub claude_effort: Option<String>,
+    #[serde(default)]
+    pub shared_brief: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<crate::queue::Entry>,
+    #[serde(default)]
+    pub queue_paused: bool,
+    #[serde(default)]
+    pub draft: Option<crate::queue::Draft>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_room: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_visit: Option<Vec<(String, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_import_token: Option<String>,
+}
+
+fn legacy_delivery_warning(row: &Value) -> Option<&'static str> {
+    let recipients = |key| match &row[key] {
+        Value::Number(value) => value.as_u64().is_some_and(|mask| mask != 0),
+        Value::String(value) => !value.is_empty() && value != "None",
+        _ => false,
+    };
+    if recipients("UnconfirmedFor") {
+        Some("Delivery was unconfirmed when imported. Check the original agent chat before retrying.")
+    } else if recipients("NotSentTo") || recipients("PendingFor") {
+        Some("Not delivered in the old application. Send manually if still needed.")
+    } else {
+        None
+    }
+}
+
+fn legacy_draft(value: &Value) -> Option<crate::queue::Draft> {
+    let draft = value.get("Draft")?.as_object()?;
+    let recipient = match draft.get("To") {
+        Some(Value::Number(value)) if value.as_u64() == Some(1) => "claude",
+        Some(Value::Number(value)) if value.as_u64() == Some(2) => "both",
+        Some(Value::String(value)) if value == "Claude" => "claude",
+        Some(Value::String(value)) if value == "Both" => "both",
+        _ => "codex",
+    };
+    let set = |name| draft.get(name).and_then(Value::as_bool) == Some(true);
+    let next = if recipient != "both" && set("Discuss") {
+        "discuss"
+    } else if (recipient == "codex" && set("RelayCodex"))
+        || (recipient == "claude" && set("RelayClaude"))
+    {
+        "relay"
+    } else {
+        "reply"
+    };
+    Some(crate::queue::Draft {
+        text: draft
+            .get("Text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        recipient: recipient.into(),
+        delivery: serde_json::from_value(serde_json::json!({"next":next})).unwrap_or_default(),
+        attachment_ids: vec![],
+    })
+}
+
+fn legacy_claude_option(value: &Value, field: &str, command: &str) -> Option<String> {
+    let value = value.get(field)?.as_str()?.trim();
+    match crate::provider_commands::parse("claude", &format!("/{command} {value}")).ok()? {
+        crate::provider_commands::Command::SetModel(value)
+        | crate::provider_commands::Command::SetEffort(value) => value,
+        _ => None,
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+    gate: Mutex<std::collections::BTreeMap<String, Session>>,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(root.join("sessions")).map_err(|e| e.to_string())?;
+        Ok(Self {
+            root,
+            gate: Mutex::new(Default::default()),
+        })
+    }
+    fn session_path(&self, id: &str) -> Result<PathBuf, String> {
+        Uuid::parse_str(id).map_err(|_| "Invalid session ID".to_string())?;
+        Ok(self.root.join("sessions").join(format!("{id}.json")))
+    }
+    pub fn list_sessions(&self) -> Result<Vec<Session>, String> {
+        let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(self.root.join("sessions")).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|v| v.to_str()),
+                Some("json" | "recovery")
+            ) {
+                if let Some(id) = path.file_stem().and_then(|v| v.to_str()) {
+                    if Uuid::parse_str(id).is_ok() {
+                        ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+        let mut sessions = Vec::new();
+        for id in ids {
+            let path = self.session_path(&id)?;
+            if path.with_extension("deleted").exists() {
+                remove_session_files(&path);
+            } else if let Ok(session) = read_observed(&path, &mut observed, false) {
+                sessions.push(session);
+            }
+        }
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(sessions)
+    }
+    pub fn create_session(
+        &self,
+        title: String,
+        workspace: Option<String>,
+    ) -> Result<Session, String> {
+        self.create_session_configured(title, workspace, |_| {})
+    }
+    pub(crate) fn create_session_configured(
+        &self,
+        title: String,
+        workspace: Option<String>,
+        configure: impl FnOnce(&mut Session),
+    ) -> Result<Session, String> {
+        let mut session = Session {
+            id: Uuid::new_v4().to_string(),
+            title,
+            workspace,
+            explorer_folders: vec![],
+            messages: vec![],
+            updated_at: now(),
+            provider_sessions: Default::default(),
+            route_bindings: Default::default(),
+            desktop_draft: false,
+            claude_binding: None,
+            claude_run_profile: None,
+            claude_model: None,
+            claude_effort: None,
+            shared_brief: None,
+            queue: vec![],
+            queue_paused: false,
+            draft: None,
+            revision: 0,
+            parent_room: None,
+            aside_agent: None,
+            last_visit: None,
+            legacy_import_token: None,
+        };
+        configure(&mut session);
+        self.save_session(&session)?;
+        Ok(session)
+    }
+    pub fn get_session(&self, id: &str) -> Result<Session, String> {
+        let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
+        read_observed(&self.session_path(id)?, &mut observed, false)
+    }
+
+    /// Attachment copy already holds the attachment lock, as does discussion deletion.
+    /// Inspect its durable record without reversing the queue's store-to-attachment lock order.
+    pub(crate) fn require_attachment_session(&self, id: &str) -> Result<(), String> {
+        let path = self.session_path(id)?;
+        let exists = |path: &Path| path.try_exists().map_err(|error| error.to_string());
+        if exists(&path.with_extension("deleted"))?
+            || (!exists(&path)? && !exists(&path.with_extension("recovery"))?)
+        {
+            return Err("This discussion is no longer available.".into());
+        }
+        Ok(())
+    }
+
+    pub fn save_session(&self, session: &Session) -> Result<(), String> {
+        let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
+        let path = self.session_path(&session.id)?;
+        if path
+            .with_extension("deleted")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err("This session was deleted.".into());
+        }
+        if path.try_exists().map_err(|e| e.to_string())?
+            || path
+                .with_extension("recovery")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            let current = read_observed(&path, &mut observed, false)?;
+            if current.revision > session.revision {
+                return Err("A newer session snapshot is already saved.".into());
+            }
+        }
+        store_session(&path, session, false)?;
+        observe(&mut observed, session);
+        Ok(())
+    }
+    pub fn update_session<R>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Session) -> Result<R, String>,
+    ) -> Result<(Session, R), String> {
+        self.edit_session(id, edit, false)
+    }
+
+    pub fn update_session_preserving_reply<R>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Session) -> Result<R, String>,
+    ) -> Result<(Session, R), String> {
+        self.edit_session(id, edit, true)
+    }
+
+    fn edit_session<R>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Session) -> Result<R, String>,
+        preserve: bool,
+    ) -> Result<(Session, R), String> {
+        let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
+        let path = self.session_path(id)?;
+        let mut session = read_observed(&path, &mut observed, preserve)?;
+        let result = edit(&mut session)?;
+        if session.id != id {
+            return Err("An edit cannot change the session ID.".into());
+        }
+        session.revision = session
+            .revision
+            .checked_add(1)
+            .ok_or("Session revision overflow")?;
+        store_session(&path, &session, preserve)?;
+        observe(&mut observed, &session);
+        Ok((session, result))
+    }
+
+    pub fn was_deleted(&self, id: &str) -> Result<bool, String> {
+        self.session_path(id)?
+            .with_extension("deleted")
+            .try_exists()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn folder_session_ids(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ),
+        String,
+    > {
+        let mut sessions = std::collections::BTreeSet::new();
+        let mut deleted = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(self.root.join("sessions")).map_err(|error| error.to_string())? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|id| Uuid::parse_str(id).is_ok())
+            else {
+                continue;
+            };
+            match path.extension().and_then(|extension| extension.to_str()) {
+                Some("json" | "recovery") => {
+                    sessions.insert(id.to_owned());
+                }
+                Some("deleted") => {
+                    deleted.insert(id.to_owned());
+                }
+                _ => {}
+            }
+        }
+        sessions.retain(|id| !deleted.contains(id));
+        Ok((sessions, deleted))
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
+        let path = self.session_path(id)?;
+        // A durable deletion intent prevents late replies and failed cleanup from recreating a chat.
+        write_json(&path.with_extension("deleted"), &true)?;
+        observed.remove(id);
+        remove_session_files(&path);
+        // Keep the tiny marker so save_session cannot resurrect an old snapshot after deletion.
+        Ok(())
+    }
+    pub fn import_legacy(&self, path: &Path) -> Result<Session, String> {
+        self.import_legacy_with_id(path, Uuid::new_v4().to_string(), None)
+    }
+
+    pub(crate) fn legacy_target_state(
+        &self,
+        id: &str,
+        token: &str,
+    ) -> Result<crate::legacy_import::TargetState, String> {
+        use crate::legacy_import::TargetState;
+        let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
+        let path = self.session_path(id)?;
+        let present = |path: &Path| path.try_exists().map_err(|error| error.to_string());
+        if present(&path.with_extension("deleted"))? {
+            return Ok(TargetState::Deleted);
+        }
+        if !present(&path)? && !present(&path.with_extension("recovery"))? {
+            return Ok(TargetState::Absent);
+        }
+        Ok(match read_observed(&path, &mut observed, false) {
+            Ok(session) if session.legacy_import_token.as_deref() == Some(token) => {
+                TargetState::Owned
+            }
+            _ => TargetState::Conflict,
+        })
+    }
+
+    pub(crate) fn import_legacy_at(
+        &self,
+        path: &Path,
+        target: &str,
+        token: &str,
+    ) -> Result<Session, String> {
+        use crate::legacy_import::TargetState;
+        Uuid::parse_str(token).map_err(|_| "Invalid import receipt.")?;
+        if self.legacy_target_state(target, token)? != TargetState::Absent {
+            return Err("The reserved discussion already exists or was deleted.".into());
+        }
+        self.import_legacy_with_id(path, target.to_owned(), Some(token))
+    }
+
+    fn import_legacy_with_id(
+        &self,
+        path: &Path,
+        id: String,
+        receipt: Option<&str>,
+    ) -> Result<Session, String> {
+        let source_root = crate::legacy_catalog::safe_root(
+            path.parent()
+                .ok_or("Choose a legacy discussion file with an absolute path.")?,
+        )?;
+        let source = source_root.join(
+            path.file_name()
+                .ok_or("Invalid legacy discussion filename.")?,
+        );
+        let path = source.as_path();
+        let value = crate::legacy_catalog::bounded_json(path, 32 * 1024 * 1024)?;
+        if receipt.is_some() {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| Uuid::parse_str(stem).ok());
+            let recorded = value["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+            if id.is_none() || id != recorded {
+                return Err(
+                    "The legacy discussion file does not match its reserved identity.".into(),
+                );
+            }
+        }
+        let object = value
+            .as_object()
+            .ok_or("Expected a discussion JSON object")?;
+        let rows = object
+            .get("Messages")
+            .and_then(Value::as_array)
+            .ok_or("This is not a legacy Trayvora discussion")?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let sender = match row.get("Sender") {
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(0) => "user",
+                    Some(1) => "codex",
+                    Some(2) => "claude",
+                    _ => return Err("Unknown legacy sender".into()),
+                },
+                Some(Value::String(s)) => match s.as_str() {
+                    "Boss" => "user",
+                    "Codex" => "codex",
+                    "Claude" => "claude",
+                    _ => return Err("Unknown legacy sender".into()),
+                },
+                _ => return Err("Missing legacy sender".into()),
+            };
+            let content = row
+                .get("Text")
+                .and_then(Value::as_str)
+                .ok_or("Missing legacy message text")?
+                .to_string();
+            let failed = row.get("Failed").and_then(Value::as_bool).unwrap_or(false);
+            let imported_warning = legacy_delivery_warning(row);
+            let interrupted = row
+                .get("Interrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            messages.push(Message {
+                id: Uuid::new_v4().to_string(),
+                role: if row["Command"].as_str().is_some_and(|text| !text.is_empty()) {
+                    "command"
+                } else if sender == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                }
+                .into(),
+                agent: if sender == "user" {
+                    match row.get("To") {
+                        Some(Value::Number(value)) if value.as_u64() == Some(2) => "claude",
+                        Some(Value::String(value)) if value == "Claude" => "claude",
+                        _ => "codex",
+                    }
+                } else {
+                    sender
+                }
+                .into(),
+                content,
+                status: if imported_warning.is_some() {
+                    "unconfirmed"
+                } else if failed {
+                    "failed"
+                } else if interrupted {
+                    "interrupted"
+                } else {
+                    "complete"
+                }
+                .into(),
+                created_at: row
+                    .get("Time")
+                    .and_then(Value::as_str)
+                    .and_then(legacy_time)
+                    .unwrap_or_else(now),
+                error: match (row["Note"].as_str(), imported_warning) {
+                    (Some(note), Some(warning)) => Some(format!("{note}\n{warning}")),
+                    (note, warning) => note.or(warning).map(str::to_owned),
+                },
+                activity: row["WorkLog"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(80)
+                    .map(|line| line.chars().take(2000).collect())
+                    .collect(),
+                activity_details: vec![],
+                attachment_ids: vec![],
+                delivery_id: None,
+                source_workspace: row["Workspace"]
+                    .as_str()
+                    .filter(|path| sender != "user" && Path::new(path).is_absolute())
+                    .map(str::to_owned),
+                remote_thread_id: None,
+                remote_turn_id: None,
+                desktop_delivery_marker: None,
+                decision: None,
+                decision_audience: None,
+                resolves_decision: None,
+            });
+        }
+        let mut session = Session {
+            id,
+            title: object
+                .get("Title")
+                .and_then(Value::as_str)
+                .unwrap_or("Imported discussion")
+                .into(),
+            workspace: object
+                .get("WorkspaceFolder")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("CodexWorkspace").and_then(Value::as_str))
+                .map(str::to_owned),
+            explorer_folders: vec![],
+            messages,
+            updated_at: object
+                .get("Updated")
+                .and_then(Value::as_str)
+                .and_then(legacy_time)
+                .unwrap_or_else(now),
+            provider_sessions: Default::default(),
+            route_bindings: Default::default(),
+            desktop_draft: false,
+            claude_binding: None,
+            claude_run_profile: None,
+            claude_model: legacy_claude_option(&value, "ClaudeModel", "model"),
+            claude_effort: legacy_claude_option(&value, "ClaudeEffort", "effort"),
+            shared_brief: object
+                .get("Brief")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            queue: vec![],
+            queue_paused: false,
+            draft: legacy_draft(&value),
+            revision: 0,
+            parent_room: object
+                .get("ParentRoom")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .map(|id| id.to_string()),
+            aside_agent: object
+                .get("AsideAgent")
+                .and_then(|value| match value.as_str() {
+                    Some("Claude") => Some("claude".into()),
+                    Some("Codex") => Some("codex".into()),
+                    _ => None,
+                }),
+            last_visit: None,
+            legacy_import_token: receipt.map(str::to_owned),
+        };
+        if let Some(id) = object
+            .get("CodexChatId")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                Uuid::parse_str(id).is_ok() && *id != "00000000-0000-0000-0000-000000000000"
+            })
+        {
+            let provider = if object.get("CodexDesktop").and_then(Value::as_bool) == Some(true) {
+                "codex-desktop"
+            } else {
+                "codex"
+            };
+            if provider != "codex" || !is_retired_route_id(id) {
+                session.provider_sessions.insert(provider.into(), id.into());
+            }
+        }
+        if let Some(id) = object
+            .get("Claude")
+            .and_then(|v| v.get("Id"))
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil())
+        {
+            if receipt.is_none() {
+                session
+                    .provider_sessions
+                    .insert("claude".into(), id.to_string());
+            } else if let Some(message) = session.messages.last_mut() {
+                let notice = format!("Reconnect the original Claude chat ({id}) in the chat picker to confirm its profile.");
+                message.error = Some(match message.error.take() {
+                    Some(note) => format!("{note}\n{notice}"),
+                    None => notice,
+                });
+            }
+        }
+        let attachments = crate::attachments::AttachmentStore::new(self.root.join("attachments"))?;
+        if receipt.is_some() {
+            // A crash can leave only attachment copies behind. An absent journal-owned
+            // target starts with an empty attachment store on the next attempt.
+            attachments.delete_session(&session.id)?;
+        }
+        if let Err(error) = import_legacy_attachments(path, &value, &mut session, &attachments)
+            .and_then(|_| self.create_imported_session(&session))
+        {
+            let _ = attachments.delete_session(&session.id);
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    fn create_imported_session(&self, session: &Session) -> Result<(), String> {
+        use std::io::Write;
+        let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
+        let path = self.session_path(&session.id)?;
+        for extension in ["json", "recovery", "deleted"] {
+            if path
+                .with_extension(extension)
+                .try_exists()
+                .map_err(|error| error.to_string())?
+            {
+                return Err("A discussion already occupies the reserved import ID.".into());
+            }
+        }
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing sessions directory.")?)
+                .map_err(|error| error.to_string())?;
+        serde_json::to_writer_pretty(&mut file, session).map_err(|error| error.to_string())?;
+        file.flush().map_err(|error| error.to_string())?;
+        file.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        file.persist_noclobber(&path)
+            .map_err(|error| error.error.to_string())?;
+        observe(&mut observed, session);
+        Ok(())
+    }
+    pub fn load_settings(&self) -> Result<Value, String> {
+        let _guard = self.gate.lock().map_err(|e| e.to_string())?;
+        let path = self.root.join("settings.json");
+        if !path.exists() {
+            return Ok(serde_json::json!({"theme":"dark"}));
+        }
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    }
+    pub fn save_settings(&self, settings: &Value) -> Result<(), String> {
+        let _guard = self.gate.lock().map_err(|e| e.to_string())?;
+        write_json(&self.root.join("settings.json"), settings)
+    }
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn legacy_time(value: &str) -> Option<u64> {
+    let (date, clock) = value.split_once('T')?;
+    let fields: Vec<i64> = date
+        .split('-')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if fields.len() != 3 {
+        return None;
+    }
+    let (mut year, month, day) = (fields[0], fields[1], fields[2]);
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let zone = clock.find(['Z', '+', '-'])?;
+    let time: Vec<i64> = clock[..zone]
+        .split(':')
+        .map(|v| v.split('.').next()?.parse().ok())
+        .collect::<Option<_>>()?;
+    if time.len() != 3 || time[0] > 23 || time[1] > 59 || time[2] > 59 {
+        return None;
+    }
+    let offset = if &clock[zone..] == "Z" {
+        0
+    } else {
+        let offset: Vec<i64> = clock[zone + 1..]
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if offset.len() != 2 || offset[0] > 23 || offset[1] > 59 {
+            return None;
+        }
+        (offset[0] * 3600 + offset[1] * 60)
+            * if clock.as_bytes()[zone] == b'-' {
+                -1
+            } else {
+                1
+            }
+    };
+    year -= if month <= 2 { 1 } else { 0 };
+    let era = year.div_euclid(400);
+    let y = year - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let days = era * 146097 + y * 365 + y / 4 - y / 100 + (153 * m + 2) / 5 + day - 1 - 719468;
+    u64::try_from(days * 86400 + time[0] * 3600 + time[1] * 60 + time[2] - offset).ok()
+}
+
+fn import_legacy_attachments(
+    source: &Path,
+    value: &Value,
+    session: &mut Session,
+    store: &crate::attachments::AttachmentStore,
+) -> Result<(), String> {
+    const MARKER: &str = "[Attached files — open them before answering:]";
+    let Some(id) = value["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(());
+    };
+    let parent = source.parent().ok_or("Legacy source has no parent")?;
+    let folder = parent.join("attachments").join(id.simple().to_string());
+    let legacy_root = fs::canonicalize(parent).map_err(|error| error.to_string())?;
+    let base = crate::legacy_catalog::safe_root(&folder)
+        .ok()
+        .filter(|path| path.starts_with(&legacy_root));
+    let mut copied = std::collections::BTreeMap::<PathBuf, (String, String)>::new();
+    let mut copied_bytes = 0u64;
+    let mut copy = |source: &str| -> Result<(String, String), String> {
+        let declared = Path::new(source);
+        let legacy_parent = declared.parent().ok_or("Invalid legacy attachment path.")?;
+        if legacy_parent
+            .file_name()
+            .and_then(|id| id.to_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+            != Some(id)
+            || !legacy_parent
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("attachments"))
+        {
+            return Err("Legacy attachment is outside its session folder.".into());
+        }
+        let name = declared
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.contains([':', '\\', '/']))
+            .ok_or("Invalid legacy attachment filename.")?;
+        let base = base
+            .as_ref()
+            .ok_or("Legacy attachment folder is missing.")?;
+        let local = base.join(name);
+        let metadata =
+            fs::symlink_metadata(&local).map_err(|_| "A legacy attachment is missing.")?;
+        if crate::legacy_catalog::reparse(&metadata) || !metadata.is_file() {
+            return Err("Legacy attachment must be a plain file.".into());
+        }
+        if let Some(saved) = copied.get(&local) {
+            return Ok(saved.clone());
+        }
+        copied_bytes = copied_bytes.saturating_add(metadata.len());
+        if copied_bytes > 128 * 1024 * 1024 || copied.len() >= 256 {
+            return Err("This discussion exceeds the supported attachment import size.".into());
+        }
+        let records = store.add(&session.id, &[local.clone()])?;
+        let record = records
+            .first()
+            .ok_or("Could not copy a legacy attachment.")?;
+        let target = store
+            .path(&session.id, &record.id)?
+            .to_string_lossy()
+            .to_string();
+        let pair = (record.id.clone(), target);
+        copied.insert(local, pair.clone());
+        Ok(pair)
+    };
+    for message in &mut session.messages {
+        let Some((body, list)) = message.content.rsplit_once(&format!("\n\n{MARKER}")) else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        for line in list.lines().filter_map(|line| line.strip_prefix("- ")) {
+            let (attachment_id, target) = copy(line.trim())?;
+            if !message.attachment_ids.contains(&attachment_id) {
+                message.attachment_ids.push(attachment_id);
+            }
+            paths.push(target);
+        }
+        message.content = if paths.is_empty() {
+            body.to_string()
+        } else {
+            format!(
+                "{body}\n\n{MARKER}\n{}",
+                paths
+                    .iter()
+                    .map(|p| format!("- {p}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+    }
+    if let (Some(draft), Some(files)) = (&mut session.draft, value["Draft"]["Files"].as_array()) {
+        for path in files.iter().filter_map(Value::as_str) {
+            let (attachment_id, _) = copy(path)?;
+            if !draft.attachment_ids.contains(&attachment_id) {
+                draft.attachment_ids.push(attachment_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn import_discards_retired_local_route_but_keeps_desktop_threads() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().join("new")).unwrap();
+        for desktop in [false, true] {
+            let source = folder.path().join(format!("legacy-{desktop}.json"));
+            let value = serde_json::json!({"Title":"Imported session","CodexChatId":RETIRED_LOCAL_ROUTE_ID,"CodexDesktop":desktop,"Messages":[]});
+            fs::write(&source, serde_json::to_vec(&value).unwrap()).unwrap();
+            let imported = store.import_legacy(&source).unwrap();
+            assert!(!imported.provider_sessions.contains_key("codex"));
+            assert_eq!(
+                imported
+                    .provider_sessions
+                    .get("codex-desktop")
+                    .map(String::as_str),
+                desktop.then_some(RETIRED_LOCAL_ROUTE_ID)
+            );
+        }
+        let real = Uuid::new_v4().to_string();
+        let source = folder.path().join("desktop.json");
+        fs::write(
+            &source,
+            serde_json::to_vec(
+                &serde_json::json!({"CodexChatId":real,"CodexDesktop":true,"Messages":[]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let imported = store.import_legacy(&source).unwrap();
+        assert_eq!(imported.provider_sessions.get("codex-desktop"), Some(&real));
+    }
+    #[test]
+    fn reading_released_rust_marker_preserves_real_threads_and_other_state() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().join("new")).unwrap();
+        let session = store
+            .create_session_configured("Legacy Rust".into(), None, |_| {})
+            .unwrap();
+        let path = store.session_path(&session.id).unwrap();
+        let mut value = serde_json::to_value(&session).unwrap();
+        let claude = Uuid::new_v4().to_string();
+        value["providerSessions"] = serde_json::json!({"codex":RETIRED_LOCAL_ROUTE_ID.to_uppercase(),"codex-desktop":RETIRED_LOCAL_ROUTE_ID,"claude":claude});
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let normalized = read_record(&path).unwrap();
+        assert!(!normalized.provider_sessions.contains_key("codex"));
+        assert_eq!(
+            normalized
+                .provider_sessions
+                .get("codex-desktop")
+                .map(String::as_str),
+            Some(RETIRED_LOCAL_ROUTE_ID)
+        );
+        assert_eq!(normalized.provider_sessions.get("claude"), Some(&claude));
+        assert_eq!(normalized.title, "Legacy Rust");
+        let real = Uuid::new_v4().to_string();
+        value["providerSessions"]["codex"] = serde_json::json!(real);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let normal = read_record(&path).unwrap();
+        assert_eq!(normal.provider_sessions.get("codex"), Some(&real));
+    }
+    #[test]
+    fn importing_legacy_keeps_source_and_creates_independent_session() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("legacy.json");
+        let original = r#"{"Id":"69af2300-4c79-41e8-b951-76f0e85857a2","Title":"Legacy","WorkspaceFolder":"E:\\project","Messages":[{"Sender":0,"Text":"Question"},{"Sender":2,"Text":"Partial reply","Interrupted":true}]}"#;
+        fs::write(&source, original).unwrap();
+        let store = Store::new(folder.path().join("new")).unwrap();
+        let session = store.import_legacy(&source).unwrap();
+        assert_ne!(session.id, "69af2300-4c79-41e8-b951-76f0e85857a2");
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(session.messages[1].agent, "claude");
+        assert_eq!(session.messages[1].status, "interrupted");
+        assert_eq!(fs::read_to_string(source).unwrap(), original);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+    #[test]
+    fn legacy_dates_and_attachments_survive_source_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let old = temp
+            .path()
+            .join("attachments")
+            .join(id.simple().to_string());
+        fs::create_dir_all(&old).unwrap();
+        let attached = old.join("file.txt");
+        fs::write(&attached, "source bytes").unwrap();
+        let source = temp.path().join("legacy.json");
+        let value = serde_json::json!({"Id":id.to_string(),"Title":"Imported","Updated":"2026-12-04T18:00:00+02:00","Brief":"Keep context","Messages":[{"Sender":0,"To":2,"Time":"2026-12-04T18:00:00+02:00","Text":format!("Question\n\n[Attached files — open them before answering:]\n- {}",attached.display())}]});
+        fs::write(&source, serde_json::to_vec(&value).unwrap()).unwrap();
+        let store = Store::new(temp.path().join("new")).unwrap();
+        let imported = store.import_legacy(&source).unwrap();
+        assert_eq!(imported.shared_brief.as_deref(), Some("Keep context"));
+        assert_eq!(imported.messages[0].agent, "claude");
+        assert_eq!(
+            imported.updated_at,
+            legacy_time("2026-12-04T16:00:00Z").unwrap()
+        );
+        assert_eq!(imported.messages[0].created_at, imported.updated_at);
+        let copies =
+            crate::attachments::AttachmentStore::new(temp.path().join("new/attachments")).unwrap();
+        let files = copies.list(&imported.id).unwrap();
+        assert_eq!(files.len(), 1);
+        fs::write(&attached, "changed").unwrap();
+        assert_eq!(
+            copies
+                .preview(&imported.id, &files[0].id)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("source bytes")
+        );
+        assert!(imported.messages[0].content.contains(
+            &copies
+                .path(&imported.id, &files[0].id)
+                .unwrap()
+                .display()
+                .to_string()
+        ));
+    }
+}
+
+fn remove_session_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(path.with_extension("recovery"));
+}
+
+// Classic used this UUID as a route selector. It never identified a local thread.
+const RETIRED_LOCAL_ROUTE_ID: &str = "535f53d3-bb51-4ee7-842e-bd1cd30451df";
+
+fn is_retired_route_id(id: &str) -> bool {
+    match (Uuid::parse_str(id), Uuid::parse_str(RETIRED_LOCAL_ROUTE_ID)) {
+        (Ok(id), Ok(sentinel)) => id == sentinel,
+        _ => false,
+    }
+}
+fn read_record(path: &Path) -> Result<Session, String> {
+    let mut session: Session = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if session
+        .provider_sessions
+        .get("codex")
+        .is_some_and(|id| is_retired_route_id(id))
+    {
+        session.provider_sessions.remove("codex");
+    }
+    let by_post = session
+        .queue
+        .iter()
+        .filter(|entry| !entry.attachment_ids.is_empty())
+        .map(|entry| (&entry.post_id, &entry.attachment_ids))
+        .collect::<std::collections::HashMap<_, _>>();
+    for message in &mut session.messages {
+        if message.attachment_ids.is_empty() {
+            if let Some(ids) = by_post.get(&message.id) {
+                message.attachment_ids = ids.to_vec();
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn read_session(path: &Path) -> Result<Session, String> {
+    if path
+        .with_extension("deleted")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("This session was deleted.".into());
+    }
+    let recovery = path.with_extension("recovery");
+    let session = if recovery.try_exists().map_err(|e| e.to_string())? {
+        let recovered = read_record(&recovery)?;
+        match read_record(path) {
+            Ok(primary) if primary.revision > recovered.revision => primary,
+            _ => recovered,
+        }
+    } else {
+        read_record(path)?
+    };
+    if path.file_stem().and_then(|id| id.to_str()) != Some(session.id.as_str()) {
+        return Err("Session record ID does not match its file.".into());
+    }
+    Ok(session)
+}
+
+fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), String> {
+    let recovery = path.with_extension("recovery");
+    if recovery.try_exists().map_err(|e| e.to_string())? {
+        // Recovery stays authoritative until the same snapshot is durable in the primary.
+        write_json(&recovery, session)?;
+        if write_json(path, session).is_ok() {
+            let _ = fs::remove_file(&recovery);
+        }
+        return Ok(());
+    }
+    match write_json(path, session) {
+        Ok(()) => Ok(()),
+        Err(primary) if preserve => write_json(&recovery, session).map_err(|fallback| {
+            format!("Could not save reply. Primary: {primary}; recovery: {fallback}")
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn edits_build_on_recovery_and_deletion_blocks_late_snapshots() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let session = store.create_session("Original".into(), None).unwrap();
+        let mut recovered = session.clone();
+        recovered.title = "Recovered reply".into();
+        recovered.revision = 2;
+        write_json(
+            &store
+                .session_path(&session.id)
+                .unwrap()
+                .with_extension("recovery"),
+            &recovered,
+        )
+        .unwrap();
+        let reopened = Store::new(folder.path().to_owned()).unwrap();
+        assert_eq!(
+            reopened.list_sessions().unwrap()[0].title,
+            "Recovered reply"
+        );
+        let (edited, ()) = reopened
+            .update_session(&session.id, |session| {
+                session.title.push_str(" edited");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(edited.revision, 3);
+        assert_eq!(
+            reopened.get_session(&session.id).unwrap().title,
+            "Recovered reply edited"
+        );
+        reopened.delete_session(&session.id).unwrap();
+        assert!(reopened
+            .update_session_preserving_reply(&session.id, |_| Ok(()))
+            .is_err());
+        assert!(reopened.save_session(&edited).is_err());
+        assert!(Store::new(folder.path().to_owned())
+            .unwrap()
+            .list_sessions()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_primary_saves_reply_and_later_edits_in_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let original = store.create_session("Original".into(), None).unwrap();
+        let path = store.session_path(&original.id).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let (reply, ()) = store
+            .update_session_preserving_reply(&original.id, |session| {
+                session.title = "Reply saved".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(path.with_extension("recovery").is_file());
+        let reopened = Store::new(folder.path().to_owned()).unwrap();
+        assert_eq!(
+            reopened.get_session(&original.id).unwrap().title,
+            "Reply saved"
+        );
+        reopened
+            .update_session(&original.id, |session| {
+                session.queue_paused = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(reopened.get_session(&original.id).unwrap().queue_paused);
+        drop(held);
+        reopened.update_session(&original.id, |_| Ok(())).unwrap();
+        assert!(!path.with_extension("recovery").exists());
+        assert_eq!(read_record(&path).unwrap().title, reply.title);
+    }
+
+    #[test]
+    fn invalid_recovery_never_rolls_back_to_old_primary() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let original = store.create_session("Old".into(), None).unwrap();
+        fs::write(
+            store
+                .session_path(&original.id)
+                .unwrap()
+                .with_extension("recovery"),
+            b"broken",
+        )
+        .unwrap();
+        assert!(store.get_session(&original.id).is_err());
+        assert!(store.list_sessions().unwrap().is_empty());
+    }
+}
+
+/// Recent snapshots exist solely to preserve a received reply while an external process
+/// holds an exclusive Windows file lock. Disk remains authoritative for ordinary reads.
+fn observe(cache: &mut std::collections::BTreeMap<String, Session>, session: &Session) {
+    const MAX_SNAPSHOTS: usize = 64;
+    cache.insert(session.id.clone(), session.clone());
+    while cache.len() > MAX_SNAPSHOTS {
+        let victim = cache.keys().find(|id| *id != &session.id).cloned();
+        if let Some(id) = victim {
+            cache.remove(&id);
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_observed(
+    path: &Path,
+    cache: &mut std::collections::BTreeMap<String, Session>,
+    preserve: bool,
+) -> Result<Session, String> {
+    match read_session(path) {
+        Ok(session) => {
+            observe(cache, &session);
+            Ok(session)
+        }
+        Err(error) => {
+            #[cfg(windows)]
+            if preserve
+                && !path
+                    .with_extension("deleted")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                && !path
+                    .with_extension("recovery")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+            {
+                // Retry the typed I/O operation solely to distinguish lock violations from
+                // missing files, permissions, malformed JSON and all other read failures.
+                if fs::read(path).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33))) {
+                    let id = path
+                        .file_stem()
+                        .and_then(|id| id.to_str())
+                        .ok_or("Invalid session path")?;
+                    if let Some(session) = cache.get(id) {
+                        return Ok(session.clone());
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = preserve;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod exclusive_recovery_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn exclusive_primary_lock_uses_observed_state_then_survives_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let session = store.create_session("Initial".into(), None).unwrap();
+        let (latest, ()) = store
+            .update_session(&session.id, |session| {
+                session.title = "Latest before lock".into();
+                Ok(())
+            })
+            .unwrap();
+        let path = store.session_path(&session.id).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let (saved, ()) = store
+            .update_session_preserving_reply(&session.id, |session| {
+                assert_eq!(session.title, latest.title);
+                session.title = "Received final answer".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(path.with_extension("recovery").is_file());
+        let reopened = Store::new(folder.path().to_owned()).unwrap();
+        assert_eq!(
+            reopened.get_session(&session.id).unwrap().title,
+            saved.title
+        );
+        assert_eq!(
+            reopened.list_sessions().unwrap()[0].revision,
+            saved.revision
+        );
+        drop(held);
+        reopened
+            .update_session(&session.id, |session| {
+                session.queue_paused = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read_record(&path).unwrap().title, saved.title);
+        assert!(!path.with_extension("recovery").exists());
+    }
+
+    #[test]
+    fn cache_does_not_mask_deleted_or_corrupt_records_or_recovery() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().to_owned()).unwrap();
+        let session = store.create_session("Initial".into(), None).unwrap();
+        let path = store.session_path(&session.id).unwrap();
+        fs::write(&path, b"corrupt").unwrap();
+        assert!(store
+            .update_session_preserving_reply(&session.id, |_| Ok(()))
+            .is_err());
+        write_json(&path, &session).unwrap();
+        fs::write(path.with_extension("recovery"), b"corrupt").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(store
+            .update_session_preserving_reply(&session.id, |_| Ok(()))
+            .is_err());
+        drop(held);
+        fs::remove_file(path.with_extension("recovery")).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(store
+            .update_session_preserving_reply(&session.id, |_| Ok(()))
+            .is_err());
+        assert!(!path.with_extension("recovery").exists());
+    }
+}
