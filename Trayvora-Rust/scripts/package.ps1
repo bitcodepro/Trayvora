@@ -19,6 +19,9 @@ try {
     if ($release.identifier -ne 'dev.trayvora.rust.preview' -or $release.productName -ne 'Trayvora Rust' -or $release.mainBinaryName -ne 'Trayvora-Rust') {
         throw 'Unexpected installer identity.'
     }
+    npm.cmd ci --no-fund
+    if ($LASTEXITCODE -ne 0) { throw 'npm dependency installation failed.' }
+    & (Join-Path $PSScriptRoot 'prepare-whisper.ps1') -Project $project
     $resources = & (Join-Path $PSScriptRoot 'verify-resources.ps1') -Project $project
     if (!$resources.verified) { throw 'Whisper bundle verification failed.' }
     $buildArgs = @('build','--ci','--no-sign','--bundles','nsis','--config',$config)

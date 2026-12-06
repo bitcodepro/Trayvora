@@ -21,7 +21,11 @@
       }
     },
     "resources": {
-      "../whisper/": "whisper/",
+      "../whisper/whisper-cli.exe": "whisper/whisper-cli.exe",
+      "../whisper/whisper.dll": "whisper/whisper.dll",
+      "../whisper/ggml.dll": "whisper/ggml.dll",
+      "../whisper/ggml-base.dll": "whisper/ggml-base.dll",
+      "../whisper/ggml-cpu.dll": "whisper/ggml-cpu.dll",
       "../models/ggml-base.bin": "models/ggml-base.bin"
     }
   }

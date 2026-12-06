@@ -1,0 +1,55 @@
+name: Windows Rust
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Trayvora-Rust/**'
+      - '.github/workflows/windows-rust.yml'
+  push:
+    tags:
+      - 'trayvora-rust-v*'
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+    working-directory: Trayvora-Rust
+jobs:
+  check:
+    name: Build and test Rust desktop
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Build and test
+        run: ./scripts/build.ps1
+  installer:
+    name: Package and smoke-test Rust installer
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Build verified-resource installer
+        run: ./scripts/package.ps1
+      - name: Smoke-test installer
+        run: ./scripts/test-installer.ps1 -ReportPath .runtime/package-target/release/bundle/nsis/package-verification.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: trayvora-rust-installer
+          path: |
+            Trayvora-Rust/.runtime/package-target/release/bundle/nsis/*.exe
+            Trayvora-Rust/.runtime/package-target/release/bundle/nsis/package-verification.json
+          if-no-files-found: error
+          retention-days: 7

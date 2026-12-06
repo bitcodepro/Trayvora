@@ -6,13 +6,17 @@ A Windows desktop workbench for Codex and Claude Code. This is the separate Taur
 
 Open `Trayvora.exe` in this folder after building. Microsoft Edge WebView2 Runtime is required. Trayvora detects installed provider CLIs, or you can set their executable paths in Settings. Authentication and CLI-side session files use the selected CLI's existing profile. Choose a Git workspace for Codex where its CLI requires one.
 
-Build from this folder with the installed Rust MSVC toolchain and Node.js:
+Build from this folder with PowerShell 7, the Rust MSVC toolchain, Visual Studio C++ Build Tools, and Node.js 22.12 or newer:
 
 ```powershell
 .\scripts\build.ps1
 ```
 
-The script installs locked npm dependencies, builds the UI, runs Rust tests and produces the executable. Run `.\scripts\package.ps1` to build an unsigned, per-user NSIS installer under `.runtime/package-target/release/bundle/nsis`. It uses the separate product name **Trayvora Rust** and application identifier `dev.trayvora.rust.preview`. Build caches are confined to `.runtime`. The app stores sessions, settings and its WebView2 profile in `trayvora-data` next to the executable. Set `TRAYVORA_RUST_DATA_DIR` to an absolute path to use an alternate profile.
+The script installs locked npm dependencies, builds the UI, runs Rust tests and produces the executable. The development build and PR checks do not download Whisper.
+
+Run `.\scripts\package.ps1` from this folder to build an unsigned, per-user Windows x64 NSIS installer from a clean checkout. The script installs the locked npm dependencies and downloads the pinned whisper.cpp runtime and Whisper Base model when missing or invalid. It checks byte counts and SHA-256 before packaging and reuses verified files on later runs. The installer and `package-verification.json` are written under `.runtime/package-target/release/bundle/nsis`. On a disposable Windows account, run `.\scripts\test-installer.ps1 -ReportPath .runtime/package-target/release/bundle/nsis/package-verification.json` to install, verify the bundled files, check the MCP and Whisper executables, and uninstall. The Windows Rust workflow runs this installer check on `trayvora-rust-v*` tags and manual release runs.
+
+The installer uses the separate product name **Trayvora Rust** and application identifier `dev.trayvora.rust.preview`. Build caches are confined to `.runtime`. The app stores sessions, settings and its WebView2 profile in `trayvora-data` next to the executable. Set `TRAYVORA_RUST_DATA_DIR` to an absolute path to use an alternate profile.
 
 ## Available in this migration
 
