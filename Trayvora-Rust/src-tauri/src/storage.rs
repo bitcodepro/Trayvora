@@ -94,6 +94,8 @@ pub struct Session {
     pub last_visit: Option<Vec<(String, String)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_import_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_legacy_attachments: Vec<String>,
 }
 
 fn legacy_delivery_warning(row: &Value) -> Option<&'static str> {
@@ -233,6 +235,7 @@ impl Store {
             aside_agent: None,
             last_visit: None,
             legacy_import_token: None,
+            missing_legacy_attachments: vec![],
         };
         configure(&mut session);
         self.save_session(&session)?;
@@ -585,6 +588,7 @@ impl Store {
                 }),
             last_visit: None,
             legacy_import_token: receipt.map(str::to_owned),
+            missing_legacy_attachments: vec![],
         };
         if let Some(id) = object
             .get("CodexChatId")
@@ -759,12 +763,20 @@ fn import_legacy_attachments(
     let parent = source.parent().ok_or("Legacy source has no parent")?;
     let folder = parent.join("attachments").join(id.simple().to_string());
     let legacy_root = fs::canonicalize(parent).map_err(|error| error.to_string())?;
-    let base = crate::legacy_catalog::safe_root(&folder)
-        .ok()
-        .filter(|path| path.starts_with(&legacy_root));
+    let base = match fs::symlink_metadata(&folder) {
+        Ok(_) => crate::legacy_catalog::safe_root(&folder).and_then(|path| {
+            if !path.starts_with(&legacy_root) {
+                return Err("Legacy attachment folder is outside its source.".into());
+            }
+            Ok(Some(path))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
     let mut copied = std::collections::BTreeMap::<PathBuf, (String, String)>::new();
+    let mut missing = std::collections::BTreeSet::new();
     let mut copied_bytes = 0u64;
-    let mut copy = |source: &str| -> Result<(String, String), String> {
+    let mut copy = |source: &str| -> Result<Option<(String, String)>, String> {
         let declared = Path::new(source);
         let legacy_parent = declared.parent().ok_or("Invalid legacy attachment path.")?;
         if legacy_parent
@@ -784,17 +796,24 @@ fn import_legacy_attachments(
             .and_then(|name| name.to_str())
             .filter(|name| !name.contains([':', '\\', '/']))
             .ok_or("Invalid legacy attachment filename.")?;
-        let base = base
-            .as_ref()
-            .ok_or("Legacy attachment folder is missing.")?;
+        let Some(base) = base.as_ref().map_err(Clone::clone)? else {
+            missing.insert(name.to_owned());
+            return Ok(None);
+        };
         let local = base.join(name);
-        let metadata =
-            fs::symlink_metadata(&local).map_err(|_| "A legacy attachment is missing.")?;
+        let metadata = match fs::symlink_metadata(&local) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.insert(name.to_owned());
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if crate::legacy_catalog::reparse(&metadata) || !metadata.is_file() {
             return Err("Legacy attachment must be a plain file.".into());
         }
         if let Some(saved) = copied.get(&local) {
-            return Ok(saved.clone());
+            return Ok(Some(saved.clone()));
         }
         copied_bytes = copied_bytes.saturating_add(metadata.len());
         if copied_bytes > 128 * 1024 * 1024 || copied.len() >= 256 {
@@ -810,7 +829,7 @@ fn import_legacy_attachments(
             .to_string();
         let pair = (record.id.clone(), target);
         copied.insert(local, pair.clone());
-        Ok(pair)
+        Ok(Some(pair))
     };
     for message in &mut session.messages {
         let Some((body, list)) = message.content.rsplit_once(&format!("\n\n{MARKER}")) else {
@@ -818,7 +837,9 @@ fn import_legacy_attachments(
         };
         let mut paths = Vec::new();
         for line in list.lines().filter_map(|line| line.strip_prefix("- ")) {
-            let (attachment_id, target) = copy(line.trim())?;
+            let Some((attachment_id, target)) = copy(line.trim())? else {
+                continue;
+            };
             if !message.attachment_ids.contains(&attachment_id) {
                 message.attachment_ids.push(attachment_id);
             }
@@ -839,12 +860,15 @@ fn import_legacy_attachments(
     }
     if let (Some(draft), Some(files)) = (&mut session.draft, value["Draft"]["Files"].as_array()) {
         for path in files.iter().filter_map(Value::as_str) {
-            let (attachment_id, _) = copy(path)?;
+            let Some((attachment_id, _)) = copy(path)? else {
+                continue;
+            };
             if !draft.attachment_ids.contains(&attachment_id) {
                 draft.attachment_ids.push(attachment_id);
             }
         }
     }
+    session.missing_legacy_attachments = missing.into_iter().collect();
     Ok(())
 }
 
@@ -926,6 +950,75 @@ mod tests {
         assert_eq!(fs::read_to_string(source).unwrap(), original);
         assert_eq!(store.list_sessions().unwrap().len(), 1);
     }
+    #[test]
+    fn imports_chat_and_draft_with_available_files_and_records_the_missing_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let id = Uuid::new_v4();
+        let source = root.join("legacy.json");
+        let old = root.join("attachments").join(id.simple().to_string());
+        fs::create_dir_all(&old).unwrap();
+        let present = old.join("present.txt");
+        let missing = old.join("missing.txt");
+        let draft_only = old.join("draft-only.txt");
+        fs::write(&present, "available bytes").unwrap();
+        let original = serde_json::json!({
+            "Id": id.to_string(),
+            "Messages": [{
+                "Sender": 0,
+                "Text": format!("Question\n\n[Attached files — open them before answering:]\n- {}\n- {}", missing.display(), present.display())
+            }, {
+                "Sender": 1,
+                "Text": "Reply"
+            }],
+            "Draft": { "Text": "Draft text", "Files": [present, missing, draft_only] }
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let store = Store::new(root.join("new")).unwrap();
+        let imported = store.import_legacy(&source).unwrap();
+        let persisted = read_record(&store.session_path(&imported.id).unwrap()).unwrap();
+
+        assert!(persisted.messages[0].content.starts_with("Question\n"));
+        assert!(!persisted.messages[0].content.contains("missing.txt"));
+        assert_eq!(persisted.messages[1].content, "Reply");
+        assert_eq!(persisted.messages[0].attachment_ids.len(), 1);
+        let draft = persisted.draft.unwrap();
+        assert_eq!(draft.text, "Draft text");
+        assert_eq!(draft.attachment_ids, persisted.messages[0].attachment_ids);
+        assert_eq!(
+            persisted.missing_legacy_attachments,
+            ["draft-only.txt", "missing.txt"]
+        );
+        let copies =
+            crate::attachments::AttachmentStore::new(root.join("new/attachments")).unwrap();
+        let copied = copies.path(&imported.id, &draft.attachment_ids[0]).unwrap();
+        assert_eq!(fs::read_to_string(copied).unwrap(), "available bytes");
+        assert_eq!(copies.list(&imported.id).unwrap().len(), 1);
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn imports_text_when_the_classic_attachment_folder_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let id = Uuid::new_v4();
+        let source = root.join("legacy.json");
+        let missing = root
+            .join("attachments")
+            .join(id.simple().to_string())
+            .join("gone.txt");
+        fs::write(&source, serde_json::to_vec(&serde_json::json!({
+            "Id": id.to_string(),
+            "Messages": [{"Sender":0, "Text":format!("Question\n\n[Attached files — open them before answering:]\n- {}",missing.display())}]
+        })).unwrap()).unwrap();
+        let store = Store::new(root.join("new")).unwrap();
+        let imported = store.import_legacy(&source).unwrap();
+        assert_eq!(imported.messages[0].content, "Question");
+        assert!(imported.messages[0].attachment_ids.is_empty());
+        assert_eq!(imported.missing_legacy_attachments, ["gone.txt"]);
+    }
+
     #[test]
     fn legacy_dates_and_attachments_survive_source_changes() {
         let temp = tempfile::tempdir().unwrap();

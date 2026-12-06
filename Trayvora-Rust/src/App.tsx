@@ -124,6 +124,7 @@ type Session = {
   workspace: string | null;
   explorerFolders?: string[];
   messages: Message[];
+  missingLegacyAttachments?: string[];
   updatedAt: number;
   providerSessions?: Record<string, string>;
   desktopDraft?: boolean;
@@ -2581,6 +2582,20 @@ export default function App() {
               <PanelRightClose size={16} />
             </button>
           </div>
+          {!!active?.missingLegacyAttachments?.length && (
+            <details className="notice">
+              <summary>
+                {active.missingLegacyAttachments.length === 1
+                  ? "One attachment was missing from Trayvora Classic"
+                  : `${active.missingLegacyAttachments.length} attachments were missing from Trayvora Classic`}
+              </summary>
+              <ul>
+                {active.missingLegacyAttachments.map((name) => (
+                  <li key={name}>{name}</li>
+                ))}
+              </ul>
+            </details>
+          )}
           <div
             className="conversation"
             ref={scroll}
