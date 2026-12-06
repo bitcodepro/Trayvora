@@ -22,8 +22,8 @@ pub trait Backend {
     /// Ownership is a persisted receipt token, not merely a matching target UUID.
     fn target_state(&mut self, id: &str, token: &str) -> Result<TargetState, String>;
     /// Create-only. Revalidate source UUID-N basename against inner Id immediately before copying;
-    /// revalidate plain local files/attachments, persist token in session, never overwrite/delete.
-    fn import_new(&mut self, source: &Path, id: &str, token: &str) -> Result<(), String>;
+    /// Revalidate local files and persist the receipt. Return any non-fatal import notices.
+    fn import_new(&mut self, source: &Path, id: &str, token: &str) -> Result<Vec<String>, String>;
     /// Idempotent merge under organizer lock. Preserve any existing user's moved/renamed entries.
     fn apply_layout(&mut self, placement: &Placement) -> Result<(), String>;
 }
@@ -322,19 +322,22 @@ impl LegacyImport {
                         ));
                         continue;
                     }
-                    if let Err(error) =
-                        backend.import_new(&chat.path, &receipt.target, &receipt.token)
-                    {
-                        report
-                            .diagnostics
-                            .push(format!("Discussion {old} did not import: {error}"));
-                        continue;
-                    }
+                    let notices =
+                        match backend.import_new(&chat.path, &receipt.target, &receipt.token) {
+                            Ok(notices) => notices,
+                            Err(error) => {
+                                report
+                                    .diagnostics
+                                    .push(format!("Discussion {old} did not import: {error}"));
+                                continue;
+                            }
+                        };
                     if backend.target_state(&receipt.target, &receipt.token)? != TargetState::Owned
                     {
                         return Err("Import did not persist its ownership receipt.".into());
                     }
                     report.imported.push(receipt.target.clone());
+                    report.diagnostics.extend(notices);
                 }
             }
             receipt.saved = true;
@@ -415,6 +418,7 @@ mod tests {
     struct Fake {
         targets: BTreeMap<String, String>,
         copies: usize,
+        notices: Vec<String>,
         layout_fail: bool,
         last: Option<Placement>,
     }
@@ -427,13 +431,13 @@ mod tests {
                 _ => TargetState::Conflict,
             })
         }
-        fn import_new(&mut self, _: &Path, id: &str, token: &str) -> Result<(), String> {
+        fn import_new(&mut self, _: &Path, id: &str, token: &str) -> Result<Vec<String>, String> {
             if self.targets.contains_key(id) {
                 return Err("overwrite".into());
             }
             self.targets.insert(id.into(), token.into());
             self.copies += 1;
-            Ok(())
+            Ok(self.notices.clone())
         }
         fn apply_layout(&mut self, p: &Placement) -> Result<(), String> {
             if self.layout_fail {
@@ -452,6 +456,27 @@ mod tests {
         .unwrap();
         id.to_string()
     }
+    #[test]
+    fn non_fatal_notices_are_reported_for_a_successfully_imported_discussion() {
+        let src = tempfile::tempdir().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let src = fs::canonicalize(src.path()).unwrap();
+        let app = fs::canonicalize(app.path()).unwrap();
+        source(&src);
+        let notice = "Imported without missing.txt".to_owned();
+        let mut backend = Fake {
+            notices: vec![notice.clone()],
+            ..Default::default()
+        };
+        let report = LegacyImport::new(&app)
+            .unwrap()
+            .run(&src, &mut backend)
+            .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert!(report.diagnostics.contains(&notice));
+        assert_eq!(backend.copies, 1);
+    }
+
     #[test]
     fn retry_after_layout_failure_reuses_owned_chat_without_copying() {
         let src = tempfile::tempdir().unwrap();
@@ -528,9 +553,9 @@ mod lost_source_tests {
                 TargetState::Absent
             })
         }
-        fn import_new(&mut self, _: &Path, id: &str, token: &str) -> Result<(), String> {
+        fn import_new(&mut self, _: &Path, id: &str, token: &str) -> Result<Vec<String>, String> {
             self.owned.insert(id.into(), token.into());
-            Ok(())
+            Ok(vec![])
         }
         fn apply_layout(&mut self, p: &Placement) -> Result<(), String> {
             if self.fail {

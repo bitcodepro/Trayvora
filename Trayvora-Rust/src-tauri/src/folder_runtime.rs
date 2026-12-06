@@ -74,11 +74,18 @@ impl crate::legacy_import::Backend for OrganizerImport<'_> {
         source: &std::path::Path,
         id: &str,
         receipt: &str,
-    ) -> Result<(), String> {
-        self.0
-            .store
-            .import_legacy_at(source, id, receipt)
-            .map(|_| ())
+    ) -> Result<Vec<String>, String> {
+        let session = self.0.store.import_legacy_at(source, id, receipt)?;
+        Ok(session
+            .missing_legacy_attachments
+            .iter()
+            .map(|name| {
+                format!(
+                    "Imported “{}” without the missing attachment “{name}”.",
+                    session.title
+                )
+            })
+            .collect())
     }
 
     fn apply_layout(&mut self, placement: &crate::legacy_import::Placement) -> Result<(), String> {
