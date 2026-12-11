@@ -1218,5 +1218,14 @@
   "Claude model for this discussion's next request": "Модель Claude для наступного запиту в цьому обговоренні",
   "Claude reasoning effort for this discussion's next request": "Зусилля міркувань Claude для наступного запиту в цьому обговоренні",
   "Choose a supported Claude model.": "Виберіть підтримувану модель Claude.",
-  "Choose a supported reasoning effort.": "Виберіть підтримуване зусилля міркувань."
+  "Choose a supported reasoning effort.": "Виберіть підтримуване зусилля міркувань.",
+  "Effort: None": "Зусилля: без міркувань",
+  "Effort: Minimal": "Зусилля: мінімальне",
+  "Effort: model default": "Зусилля: як у моделі",
+  "Codex: default model": "Codex: модель за замовчуванням",
+  "Codex model": "Модель Codex",
+  "Codex reasoning effort": "Зусилля міркувань Codex",
+  "Codex reasoning effort for this discussion's next request": "Зусилля міркувань Codex для наступного запиту в цьому обговоренні",
+  "Choose a Codex model from the list.": "Виберіть модель Codex зі списку.",
+  "Codex model for this discussion's next request.\nWith the default, a linked Codex Desktop chat keeps its own model.": "Модель Codex для наступного запиту в цьому обговоренні.\nЗа замовчуванням пов'язаний чат Codex Desktop залишає свою модель."
 }

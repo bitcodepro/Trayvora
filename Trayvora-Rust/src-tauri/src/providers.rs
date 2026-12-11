@@ -63,6 +63,14 @@ fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
         args.push("--disable".into());
         args.push(feature.into());
     }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .filter(|effort| crate::codex_desktop::CODEX_EFFORTS.contains(effort))
+    {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort=\"{effort}\"").into());
+    }
     if let Some(revqora) = &request.revqora {
         for value in crate::revqora::config_overrides(revqora) {
             args.push("-c".into());
@@ -610,6 +618,23 @@ mod tests {
         assert!(exec_image(&image));
         assert!(!exec_image(std::path::Path::new("relative.png")));
         assert!(!exec_image(&std::env::temp_dir().join("a,b.png")));
+    }
+
+    #[test]
+    fn exec_passes_the_chosen_codex_reasoning_effort_as_config() {
+        let mut chosen = request(Some("thread-1"), vec![]);
+        chosen.effort = Some("high".into());
+        let args = strings(exec_args(&chosen));
+        let config = args
+            .iter()
+            .position(|arg| arg == "model_reasoning_effort=\"high\"")
+            .unwrap();
+        assert_eq!(args[config - 1], "-c");
+        assert!(config < args.iter().position(|arg| arg == "resume").unwrap());
+        chosen.effort = Some("extreme\"".into());
+        assert!(!strings(exec_args(&chosen))
+            .iter()
+            .any(|arg| arg.starts_with("model_reasoning_effort")));
     }
 
     #[test]

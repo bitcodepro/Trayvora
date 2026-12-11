@@ -681,6 +681,8 @@ impl Run {
                 None => None,
             };
             let mut client = codex_desktop::Client::connect(&executable, profile.as_deref()).await?;
+            // The model chosen in Trayvora applies from this turn; Codex keeps it for the chat.
+            client.set_turn_options(session.codex_model.as_deref(), session.codex_effort.as_deref());
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
@@ -801,12 +803,16 @@ impl Run {
                 } else {
                     prompt
                 },
-                model: (agent == collaboration::Agent::Claude)
-                    .then(|| session.claude_model.clone())
-                    .flatten(),
-                effort: (agent == collaboration::Agent::Claude)
-                    .then(|| session.claude_effort.clone())
-                    .flatten(),
+                model: if agent == collaboration::Agent::Claude {
+                    session.claude_model.clone()
+                } else {
+                    session.codex_model.clone()
+                },
+                effort: if agent == collaboration::Agent::Claude {
+                    session.claude_effort.clone()
+                } else {
+                    session.codex_effort.clone()
+                },
                 images: turn_files
                     .iter()
                     .filter(|file| file.image && providers::exec_image(&file.path))

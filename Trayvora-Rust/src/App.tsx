@@ -140,12 +140,30 @@ type Session = {
   claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
   claudeModel?: string | null;
   claudeEffort?: string | null;
+  codexModel?: string | null;
+  codexEffort?: string | null;
   claudeBinding?: {
     profile: string;
     workspace: string;
     title: string;
     threadId: string;
   } | null;
+};
+type CodexModel = {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort?: string | null;
+  isDefault: boolean;
+};
+const CODEX_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const EFFORT_LABELS: Record<string, string> = {
+  none: "Effort: None",
+  minimal: "Effort: Minimal",
+  low: "Effort: Low",
+  medium: "Effort: Medium",
+  high: "Effort: High",
+  xhigh: "Effort: Extra high",
 };
 type Preferences = {
   theme: "system" | "dark" | "light";
@@ -277,6 +295,9 @@ export default function App() {
   >("reply");
   const [discussionRounds, setDiscussionRounds] = useState(5);
   const [codexRoute, setCodexRoute] = useState<CodexRoute>("auto");
+  // Models the Codex profile offers; null until Codex answers (or when it is unavailable).
+  const [codexModels, setCodexModels] = useState<CodexModel[] | null>(null);
+  const codexModelsLoading = useRef(false);
   const [briefOpen, setBriefOpen] = useState(false);
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
@@ -298,6 +319,21 @@ export default function App() {
     }[]
   >([]);
   const [settings, setSettings] = useState<Preferences>({ theme: "dark" });
+  function loadCodexModels() {
+    if (codexModelsLoading.current) return;
+    codexModelsLoading.current = true;
+    // Quietly: without Codex the picker keeps only the default model.
+    void invoke<CodexModel[]>("codex_models")
+      .then(setCodexModels)
+      .catch(() => undefined)
+      .finally(() => {
+        codexModelsLoading.current = false;
+      });
+  }
+  useEffect(() => {
+    if (agent === "codex" && !codexModels) loadCodexModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent, settings.codexPath]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>();
   const [legacyPreferencesRevision, setLegacyPreferencesRevision] = useState(0);
@@ -3574,6 +3610,92 @@ export default function App() {
                   Use local Codex
                 </button>
               )}
+              <select
+                className="codex-model"
+                disabled={!active}
+                aria-label="Codex model"
+                title={
+                  "Codex model for this discussion's next request.\n" +
+                  "With the default, a linked Codex Desktop chat keeps its own model."
+                }
+                value={active?.codexModel ?? "auto"}
+                onFocus={() => {
+                  if (!codexModels) loadCodexModels();
+                }}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const model = event.target.value;
+                  const offered = codexModels?.find((item) => item.id === model);
+                  const effort =
+                    active.codexEffort &&
+                    offered?.efforts.length &&
+                    !offered.efforts.includes(active.codexEffort)
+                      ? "auto"
+                      : (active.codexEffort ?? "auto");
+                  const updated = await run<Session>("set_codex_options", {
+                    id: active.id,
+                    model,
+                    effort,
+                  });
+                  if (updated) {
+                    upsert(updated);
+                    if (activeId.current === updated.id) setActive(updated);
+                  }
+                }}
+              >
+                <option value="auto">Codex: default model</option>
+                {(codexModels ?? []).map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {"Codex: " + model.label}
+                  </option>
+                ))}
+                {active?.codexModel &&
+                  !codexModels?.some((model) => model.id === active.codexModel) && (
+                    <option value={active.codexModel}>
+                      {"Codex: " + active.codexModel}
+                    </option>
+                  )}
+              </select>
+              <select
+                className="codex-effort"
+                disabled={!active}
+                aria-label="Codex reasoning effort"
+                title="Codex reasoning effort for this discussion's next request"
+                value={active?.codexEffort ?? "auto"}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const updated = await run<Session>("set_codex_options", {
+                    id: active.id,
+                    model: active.codexModel ?? "auto",
+                    effort: event.target.value,
+                  });
+                  if (updated) {
+                    upsert(updated);
+                    if (activeId.current === updated.id) setActive(updated);
+                  }
+                }}
+              >
+                <option value="auto">Effort: model default</option>
+                {(() => {
+                  const offered = codexModels?.find(
+                    (model) =>
+                      model.id === active?.codexModel ||
+                      (!active?.codexModel && model.isDefault),
+                  );
+                  const efforts = offered?.efforts.length
+                    ? offered.efforts
+                    : CODEX_EFFORTS;
+                  const shown =
+                    active?.codexEffort && !efforts.includes(active.codexEffort)
+                      ? [...efforts, active.codexEffort]
+                      : efforts;
+                  return shown.map((effort) => (
+                    <option key={effort} value={effort}>
+                      {EFFORT_LABELS[effort] ?? effort}
+                    </option>
+                  ));
+                })()}
+              </select>
               {canSteer && (
                 <button
                   disabled={!draft.trim() || steering || sending}

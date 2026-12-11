@@ -204,6 +204,49 @@ pub(crate) fn set_claude_options(
         .map(|(session, ())| session)
 }
 
+/// The Codex model and reasoning effort for this discussion's next request, chosen in the composer.
+/// "auto" (or none) keeps the Codex profile's default model and the model's default effort.
+#[tauri::command]
+pub(crate) fn set_codex_options(
+    engine: crate::AppState<'_>,
+    id: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Session, String> {
+    let (model, effort) = codex_options(model, effort)?;
+    engine
+        .store
+        .update_session(&id, |session| {
+            session.codex_model = model;
+            session.codex_effort = effort;
+            session.updated_at = crate::storage::now();
+            Ok(())
+        })
+        .map(|(session, ())| session)
+}
+
+fn codex_options(
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let chosen = |value: Option<String>| value.filter(|value| value != "auto" && !value.is_empty());
+    let model = chosen(model);
+    if model
+        .as_deref()
+        .is_some_and(|model| !crate::codex_desktop::valid_model(model))
+    {
+        return Err("Choose a Codex model from the list.".into());
+    }
+    let effort = chosen(effort).map(|effort| effort.to_ascii_lowercase());
+    if effort
+        .as_deref()
+        .is_some_and(|effort| !crate::codex_desktop::CODEX_EFFORTS.contains(&effort))
+    {
+        return Err("Choose a supported reasoning effort.".into());
+    }
+    Ok((model, effort))
+}
+
 fn claude_options(
     model: Option<String>,
     effort: Option<String>,
@@ -247,6 +290,20 @@ mod tests {
         );
         assert!(claude_options(Some("gpt-5".into()), None).is_err());
         assert!(claude_options(None, Some("extreme".into())).is_err());
+    }
+
+    #[test]
+    fn codex_options_accept_listed_names_and_known_efforts() {
+        assert_eq!(
+            codex_options(Some("gpt-5.1-codex".into()), Some("XHigh".into())).unwrap(),
+            (Some("gpt-5.1-codex".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            codex_options(Some("auto".into()), Some("auto".into())).unwrap(),
+            (None, None)
+        );
+        assert!(codex_options(Some("gpt 5".into()), None).is_err());
+        assert!(codex_options(None, Some("max".into())).is_err());
     }
 
     #[test]

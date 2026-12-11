@@ -138,7 +138,91 @@ pub struct Client {
     output: JsonLineReader<BufReader<ChildStdout>>,
     sequence: u64,
     events: VecDeque<Value>,
+    /// Model and reasoning effort added to `turn/start`; empty keeps the chat's own choice.
+    turn_options: serde_json::Map<String, Value>,
 }
+
+/// A Codex model the App Server offers (`model/list`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModel {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub is_default: bool,
+}
+
+/// Reasoning efforts Codex accepts for a turn.
+pub const CODEX_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// A model name Codex can be given: letters, digits and `-._:/`, at most 100 characters.
+pub fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/".contains(c))
+}
+
+/// Visible models from one `model/list` page, skipping entries without a usable name.
+pub fn parse_models(value: &Value) -> Vec<CodexModel> {
+    let Some(items) = value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return vec![];
+    };
+    items
+        .iter()
+        .filter(|item| item.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter_map(|item| {
+            let id = item
+                .get("model")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| valid_model(id))?
+                .to_owned();
+            let label = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            let efforts = item
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|efforts| {
+                    efforts
+                        .iter()
+                        .filter_map(|effort| {
+                            effort
+                                .get("reasoningEffort")
+                                .or(Some(effort))
+                                .and_then(Value::as_str)
+                        })
+                        .filter(|effort| CODEX_EFFORTS.contains(effort))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = item
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|effort| CODEX_EFFORTS.contains(effort))
+                .map(str::to_owned);
+            Some(CodexModel {
+                id,
+                label,
+                efforts,
+                default_effort,
+                is_default: item.get("isDefault").and_then(Value::as_bool) == Some(true),
+            })
+        })
+        .collect()
+}
+
 impl Client {
     pub async fn connect(executable: &Path, profile: Option<&Path>) -> Result<Self, String> {
         let mut command = app_server_command(executable, profile)?;
@@ -156,6 +240,7 @@ impl Client {
             output,
             sequence: 0,
             events: VecDeque::new(),
+            turn_options: serde_json::Map::new(),
         };
         client
             .request(
@@ -210,6 +295,37 @@ impl Client {
             }
         }).await.map_err(|_| format!("Codex {method} timed out."))?
     }
+    /// Uses this model and reasoning effort for the turns this client starts.
+    pub fn set_turn_options(&mut self, model: Option<&str>, effort: Option<&str>) {
+        self.turn_options.clear();
+        if let Some(model) = model.filter(|model| valid_model(model)) {
+            self.turn_options.insert("model".into(), model.into());
+        }
+        if let Some(effort) = effort.filter(|effort| CODEX_EFFORTS.contains(effort)) {
+            self.turn_options.insert("effort".into(), effort.into());
+        }
+    }
+
+    /// The models this Codex profile offers, at most five pages.
+    pub async fn list_models(&mut self) -> Result<Vec<CodexModel>, String> {
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let value = self
+                .request("model/list", json!({"limit":100,"cursor":cursor}))
+                .await?;
+            models.extend(parse_models(&value));
+            cursor = value
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(models)
+    }
+
     pub async fn list_threads(&mut self, cursor: Option<String>) -> Result<ThreadPage, String> {
         let value = self.request("thread/list", json!({"limit":50,"cursor":cursor,"sortKey":"updated_at","sourceKinds":["cli","vscode","appServer","unknown"]})).await?;
         parse_page(&value)
@@ -244,7 +360,10 @@ impl Client {
         }
         let mut items = vec![json!({"type":"text","text":text,"text_elements":[]})];
         items.extend(attachments.iter().cloned());
-        let input = json!({"threadId":thread,"input":items});
+        let mut input = json!({"threadId":thread,"input":items});
+        if let Some(object) = input.as_object_mut() {
+            object.extend(self.turn_options.clone());
+        }
         let value = self.request("turn/start", input).await?;
         value
             .pointer("/turn/id")
@@ -505,6 +624,41 @@ fn parse_page(value: &Value) -> Result<ThreadPage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_list_keeps_visible_models_with_their_efforts() {
+        let models = parse_models(&json!({"data":[
+            {"id":"m1","model":"gpt-a","displayName":"GPT A","isDefault":true,
+             "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"bogus"}],
+             "defaultReasoningEffort":"high"},
+            {"model":"gpt-hidden","hidden":true},
+            {"model":"bad name"},
+            {"id":"gpt-b"}
+        ],"nextCursor":null}));
+        assert_eq!(
+            models,
+            vec![
+                CodexModel {
+                    id: "gpt-a".into(),
+                    label: "GPT A".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("high".into()),
+                    is_default: true,
+                },
+                CodexModel {
+                    id: "gpt-b".into(),
+                    label: "gpt-b".into(),
+                    efforts: vec![],
+                    default_effort: None,
+                    is_default: false,
+                },
+            ]
+        );
+        assert!(parse_models(&json!({})).is_empty());
+        assert!(valid_model("gpt-5.1-codex"));
+        assert!(!valid_model("x\"; rm"));
+        assert!(!valid_model(""));
+    }
+
     #[test]
     fn skips_invalid_chat_without_hiding_valid_chats() {
         let id = uuid::Uuid::new_v4().to_string();

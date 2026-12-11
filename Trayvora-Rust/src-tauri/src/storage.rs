@@ -110,6 +110,12 @@ pub struct Session {
     pub claude_model: Option<String>,
     #[serde(default)]
     pub claude_effort: Option<String>,
+    /// Codex model for this discussion; missing means the Codex profile's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
+    /// Codex reasoning effort for this discussion; missing means the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_effort: Option<String>,
     /// Claude Code permission mode for this discussion; missing means ask ("default").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_permission_mode: Option<String>,
@@ -263,6 +269,8 @@ impl Store {
             claude_run_profile: None,
             claude_model: None,
             claude_effort: None,
+            codex_model: None,
+            codex_effort: None,
             claude_permission_mode: None,
             shared_brief: None,
             queue: vec![],
@@ -604,6 +612,8 @@ impl Store {
             claude_run_profile: None,
             claude_model: legacy_claude_option(&value, "ClaudeModel", "model"),
             claude_effort: legacy_claude_option(&value, "ClaudeEffort", "effort"),
+            codex_model: None,
+            codex_effort: None,
             // Imported discussions start by asking; broader Claude permissions are chosen again here.
             claude_permission_mode: None,
             shared_brief: object

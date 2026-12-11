@@ -110,6 +110,8 @@ pub fn open_aside(engine: AppState<'_>, id: String, message_id: String) -> Resul
             branch.shared_brief = parent.shared_brief;
             branch.claude_effort = parent.claude_effort;
             branch.claude_model = parent.claude_model;
+            branch.codex_model = parent.codex_model;
+            branch.codex_effort = parent.codex_effort;
             branch.desktop_draft = agent == "codex"
                 && (parent.desktop_draft || parent.provider_sessions.contains_key("codex-desktop"));
             branch.draft = Some(text_draft(body, agent));

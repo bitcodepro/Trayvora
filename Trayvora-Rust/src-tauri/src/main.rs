@@ -637,6 +637,17 @@ async fn list_desktop_threads(
     result
 }
 
+/// The models the default Codex profile offers, for the composer's Codex model picker.
+#[tauri::command]
+async fn codex_models(engine: AppState<'_>) -> Result<Vec<codex_desktop::CodexModel>, String> {
+    let settings = current_settings(&engine)?;
+    let executable = providers::native_codex(settings.codex_path.as_deref())?;
+    let mut connection = codex_desktop::Client::connect(&executable, None).await?;
+    let result = connection.list_models().await;
+    connection.close().await;
+    result
+}
+
 #[derive(Serialize)]
 struct ClaudeCatalog {
     profile: PathBuf,
@@ -2689,6 +2700,8 @@ fn main() {
             account_runtime::account_sign_out,
             claude_binding::set_claude_permissions,
             claude_binding::set_claude_options,
+            claude_binding::set_codex_options,
+            codex_models,
             get_shortcuts,
             get_voice_capture_settings,
             save_voice_capture_settings,
