@@ -543,40 +543,8 @@ fn attachment_prompt(
     text: &str,
     ids: &[String],
 ) -> Result<String, String> {
-    if ids.is_empty() {
-        return Ok(text.to_owned());
-    }
-    if ids.len() > 20 {
-        return Err("Choose up to 20 attachments per message.".into());
-    }
-    let files = engine.attachments.list(id)?;
-    let mut prompt = format!("{text}\n\nUser-selected attachments:\n");
-    for attachment_id in ids {
-        let entry = files
-            .iter()
-            .find(|file| &file.id == attachment_id)
-            .ok_or("An attachment no longer exists.")?;
-        let path = engine.attachments.path(id, attachment_id)?;
-        prompt.push_str(&format!(
-            "- {} ({}): {}\n",
-            serde_json::json!(entry.name),
-            entry.mime,
-            serde_json::json!(path)
-        ));
-        if entry.size <= 16 * 1024 {
-            if let Some(content) = engine
-                .attachments
-                .preview(id, attachment_id)
-                .ok()
-                .and_then(|preview| preview.text)
-            {
-                if prompt.len() + content.len() <= text.len() + 128 * 1024 {
-                    prompt.push_str(&format!("  Text data: {}\n", serde_json::json!(content)));
-                }
-            }
-        }
-    }
-    Ok(prompt)
+    // Paths of all attachments, with readable text files included whole (see attachments.rs).
+    engine.attachments.prompt(id, text, ids, true)
 }
 
 #[tauri::command]
@@ -1207,8 +1175,8 @@ fn set_draft(
     draft: Option<queue::Draft>,
 ) -> Result<Session, String> {
     if let Some(value) = &draft {
-        if value.text.len() > 256 * 1024 || value.attachment_ids.len() > 20 {
-            return Err("Keep drafts within 256 KB and 20 attachments.".into());
+        if !queue::within_typed_limit(&value.text) || value.attachment_ids.len() > 20 {
+            return Err("Keep drafts within 2,000,000 characters and 20 attachments.".into());
         }
         collaboration::plan(&value.recipient, Some(value.delivery.clone()))?;
     }

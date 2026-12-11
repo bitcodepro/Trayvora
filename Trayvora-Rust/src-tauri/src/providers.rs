@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -15,6 +15,49 @@ pub struct ProviderRequest {
     pub prompt: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Image files passed to `codex exec --image`. Not sent over IPC.
+    #[serde(skip)]
+    pub images: Vec<std::path::PathBuf>,
+}
+
+/// Config overrides for Trayvora's own `codex exec` runs (C# CodexSession and AppServerConnection).
+/// Login options are left to the CLI profile, which Trayvora uses for authentication.
+const EXEC_CONFIG: [&str; 3] = [
+    "web_search=\"disabled\"",
+    "approval_policy=\"never\"",
+    "model_provider=\"openai\"",
+];
+
+/// Arguments after the executable. The run is read-only: Codex may inspect the workspace and
+/// attached files, but it cannot change them and never waits for an approval.
+fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["exec".into(), "--sandbox".into(), "read-only".into()];
+    for value in EXEC_CONFIG {
+        args.push("-c".into());
+        args.push(value.into());
+    }
+    for image in &request.images {
+        // `--image` accepts several comma-separated values; the `=` form binds exactly one path.
+        let mut arg = std::ffi::OsString::from("--image=");
+        arg.push(image);
+        args.push(arg);
+    }
+    if let Some(id) = &request.session_id {
+        args.push("resume".into());
+        args.push(id.into());
+    }
+    args.push("--json".into());
+    if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    args.push("-".into());
+    args
+}
+
+/// Image paths that `codex exec --image` can take unambiguously.
+pub fn exec_image(path: &std::path::Path) -> bool {
+    path.is_absolute() && !path.to_string_lossy().contains(',')
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,15 +120,7 @@ pub async fn run(
         }
         command.current_dir(workspace);
     }
-    command.arg("exec");
-    if let Some(id) = &request.session_id {
-        command.args(["resume", id]);
-    }
-    command.arg("--json");
-    if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
-        command.args(["--model", model]);
-    }
-    command.arg("-");
+    command.args(exec_args(&request));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -123,7 +158,10 @@ pub async fn run(
         stdin.write_all(request.prompt.as_bytes()).await?;
         stdin.shutdown().await
     });
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::codex_desktop::JsonLineReader::new(
+        BufReader::new(stdout),
+        crate::codex_desktop::MAX_PROTOCOL_LINE,
+    );
     let mut session_id = request.session_id;
     let mut text = String::new();
     let mut cancelled = *stop.borrow();
@@ -137,7 +175,18 @@ pub async fn run(
                 if changed.is_err() || *stop.borrow() { cancelled = true; }
             }
             line = lines.next_line() => {
-                let Some(line) = line.map_err(|e| e.to_string())? else { break };
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    // An unfinished last line carries no complete event; the exit status decides.
+                    Err(crate::codex_desktop::LineError::Truncated) => break,
+                    Err(error) => {
+                        terminate(&mut child).await;
+                        errors.abort();
+                        writer.abort();
+                        return Err(error.to_string());
+                    }
+                };
                 let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(id) = value.get("session_id").or_else(|| value.get("thread_id")).and_then(Value::as_str) {
                     session_id = Some(id.to_owned());
@@ -296,12 +345,15 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
             }
             let mut command = Command::new("node");
             command.arg(script);
+            crate::codex_desktop::harden_child_env(&mut command);
             return Ok(command);
         }
         if extension.eq_ignore_ascii_case("bat") {
             continue;
         }
-        return Ok(Command::new(candidate));
+        let mut command = Command::new(candidate);
+        crate::codex_desktop::harden_child_env(&mut command);
+        return Ok(command);
     }
     Err(format!(
         "Could not find {}. Set its executable path in Settings.",
@@ -361,6 +413,7 @@ mod tests {
                 prompt: "hello".into(),
                 model: None,
                 effort: None,
+                images: vec![],
             },
             receiver,
             |_| panic!("No event expected before dispatch"),
@@ -369,6 +422,76 @@ mod tests {
         .unwrap();
         assert!(result.cancelled);
         assert_eq!(result.session_id.as_deref(), Some("existing"));
+    }
+
+    fn request(session: Option<&str>, images: Vec<std::path::PathBuf>) -> ProviderRequest {
+        ProviderRequest {
+            provider: "codex".into(),
+            executable: None,
+            workspace: None,
+            session_id: session.map(str::to_owned),
+            prompt: "hello".into(),
+            model: Some("gpt-test".into()),
+            effort: None,
+            images,
+        }
+    }
+
+    fn strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
+        args.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn exec_runs_read_only_with_trayvora_config_and_images() {
+        let image = std::env::temp_dir().join("shot.png");
+        let args = strings(exec_args(&request(None, vec![image.clone()])));
+        assert_eq!(
+            args,
+            [
+                "exec".to_owned(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "-c".into(),
+                "web_search=\"disabled\"".into(),
+                "-c".into(),
+                "approval_policy=\"never\"".into(),
+                "-c".into(),
+                "model_provider=\"openai\"".into(),
+                format!("--image={}", image.display()),
+                "--json".into(),
+                "--model".into(),
+                "gpt-test".into(),
+                "-".into(),
+            ]
+        );
+        let resumed = strings(exec_args(&request(Some("thread-1"), vec![])));
+        let resume = resumed.iter().position(|arg| arg == "resume").unwrap();
+        assert_eq!(resumed[resume + 1], "thread-1");
+        // Options of `exec` precede the `resume` subcommand; the prompt is read from stdin.
+        assert!(resumed.iter().position(|arg| arg == "--sandbox").unwrap() < resume);
+        assert_eq!(resumed.last().map(String::as_str), Some("-"));
+        assert!(exec_image(&image));
+        assert!(!exec_image(std::path::Path::new("relative.png")));
+        assert!(!exec_image(&std::env::temp_dir().join("a,b.png")));
+    }
+
+    #[test]
+    fn cli_children_do_not_inherit_api_credentials() {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("codex.exe");
+        std::fs::write(&executable, b"fixture").unwrap();
+        let command = cli_command(executable.to_str().unwrap(), false).unwrap();
+        let removed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in crate::codex_desktop::REMOVED_CHILD_ENV {
+            assert!(removed.iter().any(|entry| entry == name), "{name}");
+        }
     }
 }
 

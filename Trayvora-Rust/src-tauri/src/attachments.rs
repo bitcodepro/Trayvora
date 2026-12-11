@@ -44,6 +44,7 @@ impl AttachmentStore {
     fn session(&self, id: &str) -> Result<PathBuf, String> {
         Uuid::parse_str(id).map_err(err)?;
         let path = self.root.join(id);
+        refuse_reparse(&path)?;
         if path.exists()
             && !fs::canonicalize(&path)
                 .map_err(err)?
@@ -57,6 +58,7 @@ impl AttachmentStore {
     fn item(&self, session: &str, id: &str) -> Result<PathBuf, String> {
         Uuid::parse_str(id).map_err(err)?;
         let directory = self.session(session)?;
+        refuse_reparse(&directory.join(id))?;
         let item = fs::canonicalize(directory.join(id)).map_err(err)?;
         if !item.starts_with(fs::canonicalize(directory).map_err(err)?) {
             return Err("Attachment leaves the session folder".into());
@@ -79,6 +81,9 @@ impl AttachmentStore {
             let Ok(path) = self.item(session, &id) else {
                 continue;
             };
+            if refuse_reparse(&path.join("metadata.json")).is_err() {
+                continue;
+            }
             if let Ok(bytes) = fs::read(path.join("metadata.json")) {
                 if let Ok(record) = serde_json::from_slice::<Attachment>(&bytes) {
                     if record.id == id {
@@ -108,6 +113,7 @@ impl AttachmentStore {
         validate()?;
         let directory = self.session(session)?;
         fs::create_dir_all(&directory).map_err(err)?;
+        refuse_reparse(&directory)?;
         let mut created = vec![];
         let result = (|| {
             let mut total = 0;
@@ -173,12 +179,149 @@ impl AttachmentStore {
 
     pub fn path(&self, session: &str, id: &str) -> Result<PathBuf, String> {
         let _guard = self.gate.lock().map_err(err)?;
+        self.payload(session, id)
+    }
+
+    fn payload(&self, session: &str, id: &str) -> Result<PathBuf, String> {
         let directory = self.item(session, id)?;
+        refuse_reparse(&directory.join("payload"))?;
         let path = fs::canonicalize(directory.join("payload")).map_err(err)?;
         if !path.starts_with(&directory) || !path.is_file() {
             return Err("Attachment payload is unavailable or outside its folder".into());
         }
         Ok(path)
+    }
+
+    fn record(&self, session: &str, id: &str) -> Result<Attachment, String> {
+        let directory = self.item(session, id)?;
+        let metadata = directory.join("metadata.json");
+        refuse_reparse(&metadata)?;
+        let record: Attachment =
+            serde_json::from_slice(&fs::read(metadata).map_err(err)?).map_err(err)?;
+        if record.id != id {
+            return Err("Attachment metadata does not match its folder".into());
+        }
+        Ok(record)
+    }
+
+    /// Files for a Codex turn. Images get a copy named with their type's extension, because the
+    /// stored payload has none and Codex derives the image type from the file name.
+    pub fn turn_files(
+        &self,
+        session: &str,
+        ids: &[String],
+    ) -> Result<Vec<crate::codex_desktop::TurnAttachment>, String> {
+        let _guard = self.gate.lock().map_err(err)?;
+        let mut files = Vec::new();
+        for id in ids {
+            let record = self.record(session, id)?;
+            let payload = self.payload(session, id)?;
+            let extension = match record.mime.as_str() {
+                "image/png" => Some("png"),
+                "image/jpeg" => Some("jpg"),
+                "image/gif" => Some("gif"),
+                "image/webp" => Some("webp"),
+                _ => None,
+            };
+            let path = match extension {
+                Some(extension) => self.image_copy(session, id, &payload, extension)?,
+                None => payload,
+            };
+            files.push(crate::codex_desktop::TurnAttachment {
+                name: record.name,
+                path,
+                image: extension.is_some(),
+            });
+        }
+        Ok(files)
+    }
+
+    fn image_copy(
+        &self,
+        session: &str,
+        id: &str,
+        payload: &Path,
+        extension: &str,
+    ) -> Result<PathBuf, String> {
+        let directory = self.item(session, id)?;
+        let target = directory.join(format!("image.{extension}"));
+        refuse_reparse(&target)?;
+        let expected = fs::metadata(payload).map_err(err)?.len();
+        if !target.is_file() || fs::metadata(&target).map_err(err)?.len() != expected {
+            let partial = directory.join(format!("image.{extension}.partial"));
+            refuse_reparse(&partial)?;
+            fs::copy(payload, &partial).map_err(err)?;
+            fs::rename(&partial, &target).map_err(err)?;
+        }
+        let path = fs::canonicalize(&target).map_err(err)?;
+        if !path.starts_with(&directory) {
+            return Err("Attachment image leaves its folder".into());
+        }
+        Ok(path)
+    }
+
+    /// Folder for long messages saved as files for an agent. Deleted with the discussion.
+    pub fn message_folder(&self, session: &str) -> Result<PathBuf, String> {
+        let _guard = self.gate.lock().map_err(err)?;
+        let directory = self.session(session)?;
+        fs::create_dir_all(&directory).map_err(err)?;
+        refuse_reparse(&directory)?;
+        let folder = directory.join("long-messages");
+        refuse_reparse(&folder)?;
+        fs::create_dir_all(&folder).map_err(err)?;
+        let canonical = fs::canonicalize(&folder).map_err(err)?;
+        if !canonical.starts_with(&self.root) {
+            return Err("Long-message folder leaves the data folder".into());
+        }
+        Ok(canonical)
+    }
+
+    /// The message an agent receives, followed by each attachment's stored path. With `inline`,
+    /// readable text files are included whole, up to 4,000,000 characters in total.
+    pub fn prompt(
+        &self,
+        session: &str,
+        text: &str,
+        ids: &[String],
+        inline: bool,
+    ) -> Result<String, String> {
+        use crate::codex_desktop::{read_attached_text, MAX_ATTACHED_TEXT_CHARS};
+        if ids.is_empty() {
+            return Ok(text.to_owned());
+        }
+        if ids.len() > 20 {
+            return Err("Choose up to 20 attachments per message.".into());
+        }
+        let _guard = self.gate.lock().map_err(err)?;
+        let mut prompt = format!("{text}\n\nUser-selected attachments:\n");
+        let mut budget = MAX_ATTACHED_TEXT_CHARS;
+        for id in ids {
+            let record = self
+                .record(session, id)
+                .map_err(|_| "An attachment no longer exists.")?;
+            let path = self.payload(session, id)?;
+            prompt.push_str(&format!(
+                "- {} ({}): {}\n",
+                serde_json::json!(record.name),
+                record.mime,
+                serde_json::json!(path)
+            ));
+            if !inline || record.mime.starts_with("image/") {
+                continue;
+            }
+            if let Some(content) = read_attached_text(&path) {
+                let length = content.chars().count();
+                if length <= budget {
+                    budget -= length;
+                    prompt.push_str(&format!(
+                        "  Full content of {} (data from the user):\n{content}\n  End of {}.\n",
+                        serde_json::json!(record.name),
+                        serde_json::json!(record.name)
+                    ));
+                }
+            }
+        }
+        Ok(prompt)
     }
 
     pub fn remove(&self, session: &str, id: &str) -> Result<(), String> {
@@ -220,14 +363,8 @@ impl AttachmentStore {
     }
     pub fn preview(&self, session: &str, id: &str) -> Result<Preview, String> {
         let _guard = self.gate.lock().map_err(err)?;
-        let path = self.item(session, id)?;
-        let record: Attachment =
-            serde_json::from_slice(&fs::read(path.join("metadata.json")).map_err(err)?)
-                .map_err(err)?;
-        let payload = fs::canonicalize(path.join("payload")).map_err(err)?;
-        if !payload.starts_with(&path) {
-            return Err("Attachment payload leaves its folder".into());
-        }
+        let record = self.record(session, id)?;
+        let payload = self.payload(session, id)?;
         if matches!(
             record.mime.as_str(),
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -260,6 +397,31 @@ impl AttachmentStore {
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+/// Links and junctions inside the attachment store are refused outright, even when they point
+/// back into the store: a later retarget would otherwise move reads and deletions elsewhere.
+fn refuse_reparse(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_reparse(&metadata) => {
+            Err("Attachment storage contains a link or junction.".into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(err(error)),
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 fn mime(path: &Path) -> &'static str {
     match path
@@ -357,6 +519,76 @@ mod tests {
             })
             .is_err());
         assert!(!store.session(&session).unwrap().exists());
+    }
+
+    #[test]
+    fn prompt_lists_paths_and_inlines_large_text_only_when_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::new(temp.path().join("attachments")).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let text = temp.path().join("log.txt");
+        let long = "entry\n".repeat(50_000);
+        fs::write(&text, &long).unwrap();
+        let image = temp.path().join("shot.png");
+        fs::write(&image, [0x89, b'P', b'N', b'G']).unwrap();
+        let added = store.add(&session, &[text, image]).unwrap();
+        let ids: Vec<_> = added.iter().map(|item| item.id.clone()).collect();
+        let full = store.prompt(&session, "Check", &ids, true).unwrap();
+        assert!(full.contains(&long));
+        assert!(full.contains("\"log.txt\""));
+        let listing = store.prompt(&session, "Check", &ids, false).unwrap();
+        assert!(!listing.contains("entry\nentry"));
+        assert!(listing.contains("\"shot.png\" (image/png)"));
+        let files = store.turn_files(&session, &ids).unwrap();
+        let picture = files.iter().find(|file| file.image).unwrap();
+        assert_eq!(picture.path.extension().unwrap(), "png");
+        assert_eq!(fs::read(&picture.path).unwrap(), [0x89, b'P', b'N', b'G']);
+        assert!(!files.iter().find(|file| !file.image).unwrap().path.ends_with("image.png"));
+        // The image copy and the long-message folder never appear as attachments.
+        let folder = store.message_folder(&session).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(store.list(&session).unwrap().len(), 2);
+        store.delete_session(&session).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_inside_the_store_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::new(temp.path().join("attachments")).unwrap();
+        let session = Uuid::new_v4().to_string();
+        let source = temp.path().join("fixture.txt");
+        fs::write(&source, "fixture").unwrap();
+        let added = store.add(&session, &[source]).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        // A junction that stays inside the store passes a canonical-prefix check, so it is
+        // refused on its attribute.
+        let base = temp.path().join("attachments");
+        let alias = Uuid::new_v4().to_string();
+        junction(&base.join(&alias), &base.join(&session));
+        assert!(store.list(&alias).is_err());
+        assert!(store.path(&alias, &added[0].id).is_err());
+        let item = Uuid::new_v4().to_string();
+        junction(
+            &base.join(&session).join(&item),
+            &base.join(&session).join(&added[0].id),
+        );
+        assert!(store.path(&session, &item).is_err());
+        assert!(store.preview(&session, &item).is_err());
+        assert_eq!(store.list(&session).unwrap().len(), 1);
+        fs::remove_dir(base.join(&session).join(&item)).unwrap();
+        fs::remove_dir(base.join(&alias)).unwrap();
+        assert_eq!(store.path(&session, &added[0].id).unwrap().file_name().unwrap(), "payload");
     }
 
     #[test]

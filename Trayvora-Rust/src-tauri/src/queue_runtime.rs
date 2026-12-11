@@ -25,6 +25,8 @@ pub type Jobs = HashMap<String, HashMap<String, Job>>;
 struct Ready {
     entry_id: String,
     prompt: String,
+    /// Attachment listing without inlined text, and the files for Codex turn inputs.
+    codex_files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
     initial: Vec<delivery_runtime::Scheduled>,
     follow: Vec<collaboration::Step>,
     lanes: Vec<String>,
@@ -86,6 +88,29 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                         continue;
                     }
                 };
+                // Codex receives attachments as turn inputs: images as images, text whole.
+                let codex_files = if entry.attachment_ids.is_empty()
+                    || !entry.touches.iter().any(|agent| agent == "codex")
+                {
+                    Ok(None)
+                } else {
+                    engine
+                        .attachments
+                        .prompt(id, &entry.text, &entry.attachment_ids, false)
+                        .and_then(|listing| {
+                            Ok(Some((
+                                listing,
+                                engine.attachments.turn_files(id, &entry.attachment_ids)?,
+                            )))
+                        })
+                };
+                let codex_files = match codex_files {
+                    Ok(files) => files,
+                    Err(error) => {
+                        mark_not_sent(session, index, error);
+                        continue;
+                    }
+                };
                 let plan = collaboration::plan(&entry.recipient, Some(entry.delivery))?;
                 session.queue[index].status = Status::Running;
                 if let Some(post) = session
@@ -112,6 +137,7 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                 prepared.push(Ready {
                     entry_id: entry.id,
                     prompt,
+                    codex_files,
                     initial,
                     follow: plan.follow,
                     lanes: entry.touches,
@@ -148,7 +174,8 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
             next.entry_id,
             snapshot.shared_brief.clone(),
             receivers,
-        );
+        )
+        .with_codex_files(next.codex_files);
         tauri::async_runtime::spawn(run.finish(next.initial, next.follow));
     }
     publish_session(app, &snapshot);
@@ -189,7 +216,10 @@ pub(crate) fn enqueue_checked(
 ) -> Result<Session, String> {
     {
         let _jobs = lock(&engine.jobs)?;
-        attachment_prompt(engine, id, &entry.text, &entry.attachment_ids)?;
+        // Validates the attachments; their content is read when the message is sent.
+        engine
+            .attachments
+            .prompt(id, &entry.text, &entry.attachment_ids, false)?;
         engine.store.update_session(id, |session| {
             validate(session)?;
             if session
@@ -267,8 +297,8 @@ pub fn edit_queued(
     text: &str,
 ) -> Result<Session, String> {
     let text = text.trim();
-    if text.is_empty() || text.len() > 256 * 1024 {
-        return Err("Enter a message up to 256 KB.".into());
+    if text.is_empty() || !queue::within_typed_limit(text) {
+        return Err(queue::TYPED_LIMIT_ERROR.into());
     }
     let _jobs = lock(&engine.jobs)?;
     let snapshot = engine

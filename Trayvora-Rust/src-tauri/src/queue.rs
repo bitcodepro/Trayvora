@@ -2,6 +2,15 @@ use crate::collaboration::{self, Delivery};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Longest typed or forwarded message (C# DiscussionWindow.MaxTypedLength). Longer text would make
+/// the discussion file too large to keep. Agents receive long messages as files.
+pub const MAX_TYPED_CHARS: usize = 2_000_000;
+pub const TYPED_LIMIT_ERROR: &str = "Enter a message of up to 2,000,000 characters.";
+
+pub fn within_typed_limit(text: &str) -> bool {
+    text.len() <= MAX_TYPED_CHARS * 4 && text.chars().count() <= MAX_TYPED_CHARS
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
@@ -74,8 +83,8 @@ impl Entry {
         attachment_ids: Vec<String>,
         delivery: Delivery,
     ) -> Result<Self, String> {
-        if text.trim().is_empty() || text.len() > 256 * 1024 {
-            return Err("Enter a message up to 256 KB.".into());
+        if text.trim().is_empty() || !within_typed_limit(&text) {
+            return Err(TYPED_LIMIT_ERROR.into());
         }
         let plan = collaboration::plan(&recipient, Some(delivery.clone()))?;
         let mut touches = Vec::new();
@@ -118,7 +127,7 @@ impl Entry {
         if self.touches != expected {
             return Err("Queued recipient bindings do not match the delivery plan.".into());
         }
-        if self.text.trim().is_empty() || self.text.len() > 256 * 1024 {
+        if self.text.trim().is_empty() || !within_typed_limit(&self.text) {
             return Err("Queued text is empty or too large.".into());
         }
         Ok(())
@@ -196,6 +205,17 @@ mod tests {
         assert_eq!(entries[0].status, Status::Unconfirmed);
         assert_eq!(select_ready(&entries, &[]), vec![1]);
         assert!(!recover_interrupted(&mut entries));
+    }
+    #[test]
+    fn long_typed_messages_are_accepted_up_to_the_character_limit() {
+        let long = "я".repeat(MAX_TYPED_CHARS);
+        let entry = Entry::new("codex".into(), long, vec![], Delivery::default()).unwrap();
+        assert!(entry.validate().is_ok());
+        let over = "x".repeat(MAX_TYPED_CHARS + 1);
+        assert_eq!(
+            Entry::new("codex".into(), over, vec![], Delivery::default()).unwrap_err(),
+            TYPED_LIMIT_ERROR
+        );
     }
     #[test]
     fn invalid_persisted_lane_cannot_dispatch_to_a_different_agent() {
