@@ -719,6 +719,7 @@ impl Run {
                     .filter(|file| file.image && providers::exec_image(&file.path))
                     .map(|file| file.path.clone())
                     .collect(),
+                revqora: None,
             };
             lock(progress)?.reply.source_workspace = request.workspace.clone();
             if agent == collaboration::Agent::Claude {
