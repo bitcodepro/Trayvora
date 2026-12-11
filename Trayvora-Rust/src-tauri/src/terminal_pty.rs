@@ -493,29 +493,38 @@ mod native_tests {
         .unwrap();
         answer_initial_cursor(&terminal);
         terminal.resize(100, 30).unwrap();
-        thread::sleep(Duration::from_millis(150));
+        let mut cursor = 0;
+        let mut collected = Vec::new();
+        // PowerShell can take several seconds to start on a busy machine. Type only once it shows
+        // its prompt, as a user would, so a slow start is not reported as lost input.
+        let mut wait_for = |stage: &str, ready: &dyn Fn(&str) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let snapshot = terminal.snapshot(cursor);
+                cursor = snapshot.next_seq;
+                collected.extend(snapshot.bytes);
+                if ready(&String::from_utf8_lossy(&collected)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline && snapshot.exited.is_none(),
+                    "Native console {stage}. Output {:?}, exit {:?}, error {:?}",
+                    String::from_utf8_lossy(&collected),
+                    snapshot.exited,
+                    snapshot.error
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for("did not show the PowerShell prompt", &|text| {
+            text.find("PS ").is_some_and(|start| text[start..].contains('>'))
+        });
         terminal
             .input(b"Write-Output ('TRAYVORA_'+'PTY_FIXTURE')\r")
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut cursor = 0;
-        let mut collected = Vec::new();
-        loop {
-            let snapshot = terminal.snapshot(cursor);
-            cursor = snapshot.next_seq;
-            collected.extend(snapshot.bytes);
-            if String::from_utf8_lossy(&collected).contains("TRAYVORA_PTY_FIXTURE") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Native console did not echo fixture input. Output {:?}, exit {:?}, error {:?}",
-                String::from_utf8_lossy(&collected),
-                snapshot.exited,
-                snapshot.error
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_for("showed its prompt but did not run the typed command", &|text| {
+            text.contains("TRAYVORA_PTY_FIXTURE")
+        });
         terminal.stop().unwrap();
         assert!(terminal.input(b"ignored").is_err());
         terminal.stop().unwrap();
