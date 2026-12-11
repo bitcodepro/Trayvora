@@ -195,14 +195,22 @@ impl Run {
         self
     }
 
-    /// A message over 12,000 characters goes to the agent as a file in the discussion's folder.
-    fn for_agent(&self, prompt: String, name: &str) -> Result<String, String> {
-        collaboration::for_agent_with_file(
+    /// A message over 12,000 characters is saved as a file in the discussion's folder. Claude gets
+    /// its path; Codex gets the file's whole content with the attachments as turn files.
+    fn for_agent(
+        &self,
+        agent: collaboration::Agent,
+        prompt: String,
+        name: &str,
+        attachments: &[codex_desktop::TurnAttachment],
+    ) -> Result<(String, Vec<codex_desktop::TurnAttachment>), String> {
+        collaboration::for_agent_run(
+            agent,
             &prompt,
             || self.engine.attachments.message_folder(&self.id),
             name,
+            attachments,
         )
-        .map(|(text, _)| text)
     }
 
     pub fn new(
@@ -565,9 +573,10 @@ impl Run {
             .as_ref()
             .filter(|_| agent == collaboration::Agent::Codex && previous.is_none());
         let desktop = agent == collaboration::Agent::Codex && (thread.is_some() || session.desktop_draft);
+        // Codex gets the attachment listing here and the files' content as turn files.
         let original = match codex_files {
-            Some((listing, _)) if desktop => listing,
-            _ => &self.original,
+            Some((listing, _)) => listing,
+            None => &self.original,
         };
         let prompt = decisions::with_instructions(&turn.step.prompt(
             original,
@@ -575,7 +584,12 @@ impl Run {
             previous,
         ));
         let sender = previous.map_or("user", |(author, _)| author.id());
-        let prompt = self.for_agent(prompt, &format!("{sender}-to-{}", agent.id()))?;
+        let (prompt, turn_files) = self.for_agent(
+            agent,
+            prompt,
+            &format!("{sender}-to-{}", agent.id()),
+            codex_files.map_or(&[][..], |(_, files)| files.as_slice()),
+        )?;
         let stopped = self
             .stops
             .get(agent.id())
@@ -645,9 +659,7 @@ impl Run {
             }
             let marker = uuid::Uuid::new_v4().to_string();
             let prompt = format!("{prompt}\n\n{}", codex_desktop::dispatch_marker(&marker)?);
-            let attachments = codex_files
-                .map(|(_, files)| codex_desktop::attachment_input(files))
-                .unwrap_or_default();
+            let attachments = codex_desktop::attachment_input(&turn_files);
             let corrections = self.steering(agent)?;
             lock(progress)?.reply.source_workspace = workspace;
             self.persist_desktop_dispatch(progress, session, &actual, marker)?;
@@ -690,22 +702,23 @@ impl Run {
                 } else {
                     session.provider_sessions.get(agent.id()).cloned()
                 },
-                prompt,
+                // Trayvora's own Codex has no shell tool: text files go into the prompt whole.
+                prompt: if agent == collaboration::Agent::Codex {
+                    providers::exec_prompt(&prompt, &turn_files)
+                } else {
+                    prompt
+                },
                 model: (agent == collaboration::Agent::Claude)
                     .then(|| session.claude_model.clone())
                     .flatten(),
                 effort: (agent == collaboration::Agent::Claude)
                     .then(|| session.claude_effort.clone())
                     .flatten(),
-                images: codex_files
-                    .map(|(_, files)| {
-                        files
-                            .iter()
-                            .filter(|file| file.image && providers::exec_image(&file.path))
-                            .map(|file| file.path.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                images: turn_files
+                    .iter()
+                    .filter(|file| file.image && providers::exec_image(&file.path))
+                    .map(|file| file.path.clone())
+                    .collect(),
             };
             lock(progress)?.reply.source_workspace = request.workspace.clone();
             if agent == collaboration::Agent::Claude {

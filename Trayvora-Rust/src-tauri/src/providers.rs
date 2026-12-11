@@ -28,6 +28,26 @@ const EXEC_CONFIG: [&str; 3] = [
     "model_provider=\"openai\"",
 ];
 
+/// Codex features turned off for Trayvora's own Codex runs (C# CodexSession.DisabledFeatures).
+/// Without `shell_tool` Codex cannot open files by path, so everything it must read is put into
+/// the prompt ([`exec_prompt`]). Linked Codex Desktop chats keep their own features.
+pub const DISABLED_FEATURES: [&str; 14] = [
+    "shell_tool",
+    "unified_exec",
+    "hooks",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "computer_use",
+    "browser_use",
+    "in_app_browser",
+    "multi_agent",
+    "multi_agent_v2",
+    "goals",
+    "code_mode",
+    "memories",
+];
+
 /// Arguments after the executable. The run is read-only: Codex may inspect the workspace and
 /// attached files, but it cannot change them and never waits for an approval.
 fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
@@ -35,6 +55,10 @@ fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
     for value in EXEC_CONFIG {
         args.push("-c".into());
         args.push(value.into());
+    }
+    for feature in DISABLED_FEATURES {
+        args.push("--disable".into());
+        args.push(feature.into());
     }
     for image in &request.images {
         // `--image` accepts several comma-separated values; the `=` form binds exactly one path.
@@ -53,6 +77,21 @@ fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
     }
     args.push("-".into());
     args
+}
+
+/// The one prompt `codex exec` reads: the message, then each attached text file in full within
+/// the 4,000,000-character budget (C# CodexSession.AttachmentInput). Trayvora's own Codex has no
+/// shell to open a file by its path. Images go through `--image` instead.
+pub fn exec_prompt(message: &str, files: &[crate::codex_desktop::TurnAttachment]) -> String {
+    let texts: Vec<_> = files.iter().filter(|file| !file.image).cloned().collect();
+    let mut prompt = message.to_owned();
+    for item in crate::codex_desktop::attachment_input(&texts) {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            prompt.push_str("\n\n");
+            prompt.push_str(text);
+        }
+    }
+    prompt
 }
 
 /// Image paths that `codex exec --image` can take unambiguously.
@@ -529,25 +568,28 @@ mod tests {
     fn exec_runs_read_only_with_trayvora_config_and_images() {
         let image = std::env::temp_dir().join("shot.png");
         let args = strings(exec_args(&request(None, vec![image.clone()])));
-        assert_eq!(
-            args,
-            [
-                "exec".to_owned(),
-                "--sandbox".into(),
-                "read-only".into(),
-                "-c".into(),
-                "web_search=\"disabled\"".into(),
-                "-c".into(),
-                "approval_policy=\"never\"".into(),
-                "-c".into(),
-                "model_provider=\"openai\"".into(),
-                format!("--image={}", image.display()),
-                "--json".into(),
-                "--model".into(),
-                "gpt-test".into(),
-                "-".into(),
-            ]
-        );
+        let mut expected = vec![
+            "exec".to_owned(),
+            "--sandbox".into(),
+            "read-only".into(),
+            "-c".into(),
+            "web_search=\"disabled\"".into(),
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+            "-c".into(),
+            "model_provider=\"openai\"".into(),
+        ];
+        for feature in DISABLED_FEATURES {
+            expected.extend(["--disable".to_owned(), feature.to_owned()]);
+        }
+        expected.extend([
+            format!("--image={}", image.display()),
+            "--json".into(),
+            "--model".into(),
+            "gpt-test".into(),
+            "-".into(),
+        ]);
+        assert_eq!(args, expected);
         let resumed = strings(exec_args(&request(Some("thread-1"), vec![])));
         let resume = resumed.iter().position(|arg| arg == "resume").unwrap();
         assert_eq!(resumed[resume + 1], "thread-1");
@@ -557,6 +599,67 @@ mod tests {
         assert!(exec_image(&image));
         assert!(!exec_image(std::path::Path::new("relative.png")));
         assert!(!exec_image(&std::env::temp_dir().join("a,b.png")));
+    }
+
+    #[test]
+    fn exec_disables_every_codex_feature_trayvora_turns_off() {
+        // The same list as C# CodexSession.DisabledFeatures.
+        let expected = [
+            "shell_tool",
+            "unified_exec",
+            "hooks",
+            "apps",
+            "plugins",
+            "remote_plugin",
+            "computer_use",
+            "browser_use",
+            "in_app_browser",
+            "multi_agent",
+            "multi_agent_v2",
+            "goals",
+            "code_mode",
+            "memories",
+        ];
+        assert_eq!(DISABLED_FEATURES, expected);
+        for session in [None, Some("thread-1")] {
+            let args = strings(exec_args(&request(session, vec![])));
+            for feature in expected {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == "--disable" && pair[1] == feature),
+                    "{feature}"
+                );
+            }
+            let resume = args.iter().position(|arg| arg == "resume");
+            let last_disable = args.iter().rposition(|arg| arg == "--disable").unwrap();
+            assert!(resume.is_none_or(|resume| last_disable < resume));
+        }
+    }
+
+    #[test]
+    fn exec_prompt_includes_text_files_whole_and_leaves_images_to_image_arguments() {
+        let folder = tempfile::tempdir().unwrap();
+        let notes = folder.path().join("notes.txt");
+        std::fs::write(&notes, "First line\nLAST LINE").unwrap();
+        let image = folder.path().join("shot.png");
+        std::fs::write(&image, b"\x89PNG").unwrap();
+        let files = [
+            crate::codex_desktop::TurnAttachment {
+                name: "notes.txt".into(),
+                path: notes,
+                image: false,
+            },
+            crate::codex_desktop::TurnAttachment {
+                name: "shot.png".into(),
+                path: image,
+                image: true,
+            },
+        ];
+        let prompt = exec_prompt("Check this", &files);
+        assert!(prompt.starts_with("Check this\n\nAttached file notes.txt (full content"));
+        assert!(prompt.ends_with("First line\nLAST LINE"));
+        assert!(!prompt.contains("shot.png"));
+        assert_eq!(exec_prompt("Plain", &[]), "Plain");
     }
 
     #[test]
