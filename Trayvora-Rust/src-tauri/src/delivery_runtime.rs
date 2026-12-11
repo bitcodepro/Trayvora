@@ -159,9 +159,30 @@ pub struct Run {
     original: String,
     brief: Option<String>,
     stops: std::collections::HashMap<String, watch::Receiver<bool>>,
+    /// The message with an attachment listing but no inlined text, and the attached files.
+    /// Codex receives them as turn inputs instead of text in the prompt.
+    codex_files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
 }
 
 impl Run {
+    pub fn with_codex_files(
+        mut self,
+        files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
+    ) -> Self {
+        self.codex_files = files;
+        self
+    }
+
+    /// A message over 12,000 characters goes to the agent as a file in the discussion's folder.
+    fn for_agent(&self, prompt: String, name: &str) -> Result<String, String> {
+        collaboration::for_agent_with_file(
+            &prompt,
+            || self.engine.attachments.message_folder(&self.id),
+            name,
+        )
+        .map(|(text, _)| text)
+    }
+
     pub fn new(
         app: AppHandle,
         engine: Arc<Engine>,
@@ -181,6 +202,7 @@ impl Run {
             original,
             brief,
             stops,
+            codex_files: None,
         }
     }
 
@@ -494,19 +516,51 @@ impl Run {
             collaboration::Agent::Codex => self.settings.codex_path.clone(),
             collaboration::Agent::Claude => self.settings.claude_path.clone(),
         };
+        // Attachments go to Codex as turn inputs only with the user's own message.
+        let codex_files = self
+            .codex_files
+            .as_ref()
+            .filter(|_| agent == collaboration::Agent::Codex && previous.is_none());
+        let desktop = agent == collaboration::Agent::Codex && (thread.is_some() || session.desktop_draft);
+        let original = match codex_files {
+            Some((listing, _)) if desktop => listing,
+            _ => &self.original,
+        };
         let prompt = decisions::with_instructions(&turn.step.prompt(
-            &self.original,
+            original,
             self.brief.as_deref(),
             previous,
         ));
+        let sender = previous.map_or("user", |(author, _)| author.id());
+        let prompt = self.for_agent(prompt, &format!("{sender}-to-{}", agent.id()))?;
         let stopped = self
             .stops
             .get(agent.id())
             .ok_or("Missing stop channel.")?
             .clone();
-        if agent == collaboration::Agent::Codex && (thread.is_some() || session.desktop_draft) {
+        if desktop {
             let executable = providers::native_codex(executable.as_deref())?;
-            let mut client = codex_desktop::Client::connect(&executable, None).await?;
+            // Use the profile captured with this delivery, as reply recovery does.
+            let profile = lock(progress)?
+                .reply
+                .decision_audience
+                .as_ref()
+                .and_then(|audience| audience.routes.iter().find(|route| route.agent == "codex"))
+                .and_then(|route| route.profile.clone())
+                .map(std::path::PathBuf::from);
+            let mut _writer = match thread {
+                Some(thread) => {
+                    match claude_binding::reserve_codex(&self.engine, profile.as_deref(), thread) {
+                        Ok(lease) => Some(lease),
+                        Err(error) => {
+                            lock(progress)?.not_sent = true;
+                            return Err(error);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let mut client = codex_desktop::Client::connect(&executable, profile.as_deref()).await?;
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
@@ -520,6 +574,11 @@ impl Run {
                 (thread.to_owned(), workspace)
             } else {
                 let created = client.create_thread(selected_workspace).await?;
+                _writer = Some(claude_binding::reserve_codex(
+                    &self.engine,
+                    profile.as_deref(),
+                    &created.id,
+                )?);
                 (created.id, created.workspace)
             };
             if *stopped.borrow() {
@@ -527,6 +586,9 @@ impl Run {
             }
             let marker = uuid::Uuid::new_v4().to_string();
             let prompt = format!("{prompt}\n\n{}", codex_desktop::dispatch_marker(&marker)?);
+            let attachments = codex_files
+                .map(|(_, files)| codex_desktop::attachment_input(files))
+                .unwrap_or_default();
             let corrections = self.steering(agent)?;
             lock(progress)?.reply.source_workspace = workspace;
             self.persist_desktop_dispatch(progress, session, &actual, marker)?;
@@ -534,6 +596,7 @@ impl Run {
                 client,
                 &actual,
                 &prompt,
+                &attachments,
                 stopped,
                 corrections,
                 |event| self.receive(turn, Some(&actual), progress, event),
@@ -575,6 +638,15 @@ impl Run {
                 effort: (agent == collaboration::Agent::Claude)
                     .then(|| session.claude_effort.clone())
                     .flatten(),
+                images: codex_files
+                    .map(|(_, files)| {
+                        files
+                            .iter()
+                            .filter(|file| file.image && providers::exec_image(&file.path))
+                            .map(|file| file.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             lock(progress)?.reply.source_workspace = request.workspace.clone();
             if agent == collaboration::Agent::Claude {

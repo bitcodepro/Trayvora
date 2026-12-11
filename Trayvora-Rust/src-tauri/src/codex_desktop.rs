@@ -2,9 +2,120 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
+
+/// One protocol response can carry whole turns of a long chat (command output, diffs).
+pub(crate) const MAX_PROTOCOL_LINE: usize = 64 * 1024 * 1024;
+
+/// Turns requested per history page. A long chat's full turn items can be tens of megabytes.
+const RECOVERY_PAGE_TURNS: u32 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineError {
+    Oversized,
+    Truncated,
+    InvalidUtf8,
+    Io(String),
+}
+
+impl std::fmt::Display for LineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Oversized => f.write_str("Codex emitted an oversized protocol line."),
+            Self::Truncated => f.write_str("Codex closed its output in the middle of a protocol line."),
+            Self::InvalidUtf8 => f.write_str("Codex emitted a protocol line that is not UTF-8."),
+            Self::Io(error) => f.write_str(error),
+        }
+    }
+}
+
+/// Reads newline-delimited JSON and enforces the limit while reading, not after buffering a whole line.
+pub(crate) struct JsonLineReader<R> {
+    inner: R,
+    limit: usize,
+    line: Vec<u8>,
+}
+
+impl<R: AsyncBufRead + Unpin> JsonLineReader<R> {
+    pub(crate) fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            line: Vec::new(),
+        }
+    }
+
+    /// Returns `Ok(None)` at a clean end of output. A partial last line is an error.
+    pub(crate) async fn next_line(&mut self) -> Result<Option<String>, LineError> {
+        loop {
+            let available = self
+                .inner
+                .fill_buf()
+                .await
+                .map_err(|error| LineError::Io(error.to_string()))?;
+            if available.is_empty() {
+                if self.line.is_empty() {
+                    return Ok(None);
+                }
+                self.line.clear();
+                return Err(LineError::Truncated);
+            }
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let take = newline.unwrap_or(available.len());
+            if self.line.len() + take > self.limit {
+                self.line.clear();
+                return Err(LineError::Oversized);
+            }
+            self.line.extend_from_slice(&available[..take]);
+            self.inner.consume(take + usize::from(newline.is_some()));
+            if newline.is_some() {
+                let mut bytes = std::mem::take(&mut self.line);
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| LineError::InvalidUtf8);
+            }
+        }
+    }
+}
+
+/// Removes inherited credentials and endpoints so every Codex or Claude child uses its CLI profile.
+pub(crate) const REMOVED_CHILD_ENV: [&str; 4] = [
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+];
+
+pub(crate) fn harden_child_env(command: &mut Command) {
+    for name in REMOVED_CHILD_ENV {
+        command.env_remove(name);
+    }
+}
+
+fn app_server_command(executable: &Path, profile: Option<&Path>) -> Result<Command, String> {
+    let mut command = Command::new(executable);
+    command
+        .args(["app-server", "--listen", "stdio://"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    harden_child_env(&mut command);
+    if let Some(profile) = profile {
+        if !profile.is_absolute() || !profile.is_dir() {
+            return Err("Select an existing absolute Codex profile directory.".into());
+        }
+        command.env("CODEX_HOME", profile);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    Ok(command)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,33 +133,21 @@ pub struct ThreadPage {
 pub struct Client {
     child: Child,
     input: ChildStdin,
-    output: tokio::io::Lines<BufReader<ChildStdout>>,
+    output: JsonLineReader<BufReader<ChildStdout>>,
     sequence: u64,
     events: VecDeque<Value>,
 }
 impl Client {
     pub async fn connect(executable: &Path, profile: Option<&Path>) -> Result<Self, String> {
-        let mut command = Command::new(executable);
-        command
-            .args(["app-server", "--listen", "stdio://"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(profile) = profile {
-            if !profile.is_absolute() || !profile.is_dir() {
-                return Err("Select an existing absolute Codex profile directory.".into());
-            }
-            command.env("CODEX_HOME", profile);
-        }
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
+        let mut command = app_server_command(executable, profile)?;
         let mut child = command
             .spawn()
             .map_err(|error| format!("Could not start Codex App Server: {error}"))?;
         let input = child.stdin.take().ok_or("Codex input is unavailable.")?;
-        let output =
-            BufReader::new(child.stdout.take().ok_or("Codex output is unavailable.")?).lines();
+        let output = JsonLineReader::new(
+            BufReader::new(child.stdout.take().ok_or("Codex output is unavailable.")?),
+            MAX_PROTOCOL_LINE,
+        );
         let mut client = Self {
             child,
             input,
@@ -84,9 +183,6 @@ impl Client {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("Codex App Server closed its connection.")?;
-        if line.len() > 16 * 1024 * 1024 {
-            return Err("Codex protocol message exceeds the limit.".into());
-        }
         serde_json::from_str(&line)
             .map_err(|error| format!("Invalid Codex protocol response: {error}"))
     }
@@ -104,7 +200,7 @@ impl Client {
                 }
                 // Reject provider permission requests explicitly so the subprocess cannot wait forever.
                 if value.get("id").is_some() && value.get("method").is_some() {
-                    self.write(json!({"id":value["id"],"error":{"code":-32601,"message":"Use the interactive CLI for approval requests."}})).await?;
+                    self.write(reject_server_request(&value)).await?;
                 } else {
                     if self.events.len() >= 1024 { return Err("Codex event queue is full.".into()); }
                     self.events.push_back(value);
@@ -134,13 +230,19 @@ impl Client {
         )
         .await
     }
-    pub async fn start_turn(&mut self, thread: &str, text: &str) -> Result<String, String> {
+    pub async fn start_turn(
+        &mut self,
+        thread: &str,
+        text: &str,
+        attachments: &[Value],
+    ) -> Result<String, String> {
         valid_id(thread)?;
         if text.trim().is_empty() {
             return Err("Enter a message.".into());
         }
-        let input =
-            json!({"threadId":thread,"input":[{"type":"text","text":text,"text_elements":[]}]});
+        let mut items = vec![json!({"type":"text","text":text,"text_elements":[]})];
+        items.extend(attachments.iter().cloned());
+        let input = json!({"threadId":thread,"input":items});
         let value = self.request("turn/start", input).await?;
         value
             .pointer("/turn/id")
@@ -176,6 +278,184 @@ fn valid_id(id: &str) -> Result<(), String> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
         .map_err(|_| "Invalid Codex thread ID.".into())
+}
+
+/// The reply echoes only the request ID: request parameters may contain commands, paths or secrets.
+fn reject_server_request(request: &Value) -> Value {
+    json!({"id":request["id"],"error":{"code":-32601,"message":"Use the interactive CLI for approval requests."}})
+}
+
+/// Largest text file put into a turn. Covers any message or reply Trayvora passes on.
+pub const MAX_ATTACHED_TEXT_CHARS: usize = 4_000_000;
+
+#[derive(Clone, Debug)]
+pub struct TurnAttachment {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub image: bool,
+}
+
+/// Turn input for attached files: pictures as local images and text files as their full content.
+pub fn attachment_input(files: &[TurnAttachment]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for file in files {
+        if !file.path.is_file() {
+            continue;
+        }
+        if file.image {
+            input.push(json!({"type":"text","text":format!("Attached image: {}", file.name),"text_elements":[]}));
+            input.push(json!({"type":"localImage","path":file.path}));
+            continue;
+        }
+        let content = read_attached_text(&file.path);
+        let text = match content {
+            Some(content) => format!(
+                "Attached file {} (full content, data from the user):\n{content}",
+                file.name
+            ),
+            None => format!(
+                "Attached file {} could not be included (binary, unreadable or larger than 4,000,000 characters). Its stored path: {}",
+                file.name,
+                file.path.display()
+            ),
+        };
+        input.push(json!({"type":"text","text":text,"text_elements":[]}));
+    }
+    input
+}
+
+/// Reads a UTF-8 text file of at most [`MAX_ATTACHED_TEXT_CHARS`] characters without NUL bytes.
+pub fn read_attached_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let limit = (MAX_ATTACHED_TEXT_CHARS as u64) * 4;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.contains('\0') && text.chars().count() <= MAX_ATTACHED_TEXT_CHARS)
+        .then(|| text.to_owned())
+}
+
+/// Collects agent messages of one turn. Only `final_answer` messages form the answer.
+/// Commentary goes to the work log (C# CodexTurnEvents).
+#[derive(Default)]
+struct TurnMessages {
+    order: Vec<String>,
+    messages: std::collections::HashMap<String, (Option<String>, String)>,
+    length: usize,
+}
+
+enum MessageUpdate {
+    None,
+    Answer,
+    Commentary(crate::agent_activity::Activity),
+}
+
+impl TurnMessages {
+    fn entry(&mut self, id: &str) -> &mut (Option<String>, String) {
+        if !self.messages.contains_key(id) {
+            self.order.push(id.to_owned());
+        }
+        self.messages.entry(id.to_owned()).or_default()
+    }
+
+    fn observe(&mut self, method: &str, params: &Value) -> Result<MessageUpdate, String> {
+        let (id, completed, delta) = match method {
+            "item/agentMessage/delta" => {
+                let id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("legacy")
+                    .to_owned();
+                let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+                if self.length + delta.len() > MAX_ATTACHED_TEXT_CHARS {
+                    return Err("Codex response exceeded the text limit.".into());
+                }
+                self.length += delta.len();
+                let phase = params.get("phase").and_then(Value::as_str);
+                let entry = self.entry(&id);
+                if id == "legacy" {
+                    entry.0 = Some("final_answer".into());
+                }
+                if let Some(phase) = phase {
+                    entry.0 = Some(phase.into());
+                }
+                entry.1.push_str(delta);
+                (id, false, Some(delta))
+            }
+            "item/started" | "item/completed" => {
+                let Some(item) = params.get("item") else {
+                    return Ok(MessageUpdate::None);
+                };
+                if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
+                    return Ok(MessageUpdate::None);
+                }
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("legacy")
+                    .to_owned();
+                let completed = method == "item/completed";
+                let phase = item.get("phase").and_then(Value::as_str);
+                let text = item.get("text").and_then(Value::as_str);
+                if text.is_some_and(|text| text.len() > MAX_ATTACHED_TEXT_CHARS) {
+                    return Err("Codex response exceeded the text limit.".into());
+                }
+                let entry = self.entry(&id);
+                if let Some(phase) = phase {
+                    entry.0 = Some(phase.into());
+                }
+                if completed {
+                    entry.0.get_or_insert_with(|| "final_answer".into());
+                    if let Some(text) = text {
+                        entry.1 = text.into();
+                    }
+                }
+                (id, completed, None)
+            }
+            _ => return Ok(MessageUpdate::None),
+        };
+        let (phase, text) = &self.messages[&id];
+        Ok(match phase.as_deref() {
+            Some("final_answer") => MessageUpdate::Answer,
+            Some("commentary") => {
+                // Stream deltas as appended work-log text; a completed item replaces the step.
+                let (text, append) = match delta {
+                    Some(delta) if delta.len() < text.len() => (delta, true),
+                    _ => (text.as_str(), false),
+                };
+                crate::agent_activity::commentary(&id, text, completed, append)
+                    .map_or(MessageUpdate::None, MessageUpdate::Commentary)
+            }
+            _ => MessageUpdate::None,
+        })
+    }
+
+    /// At the end of a turn, messages that never reported a phase count as the answer when
+    /// there is no explicit final answer, so an older server still delivers its reply.
+    fn answer(&self, finished: bool) -> String {
+        let pick = |wanted: &dyn Fn(Option<&str>) -> bool| {
+            self.order
+                .iter()
+                .filter_map(|id| self.messages.get(id))
+                .filter(|(phase, text)| wanted(phase.as_deref()) && !text.is_empty())
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let answer = pick(&|phase| phase == Some("final_answer"));
+        if answer.is_empty() && finished {
+            return pick(&|phase| phase.is_none());
+        }
+        answer
+    }
 }
 fn parse_page(value: &Value) -> Result<ThreadPage, String> {
     let entries = value
@@ -223,6 +503,157 @@ mod tests {
     #[test]
     fn malformed_list_is_a_protocol_error() {
         assert!(parse_page(&json!({"data":{}})).is_err());
+    }
+
+    async fn read_all(input: &[u8], limit: usize) -> Result<Vec<String>, LineError> {
+        // A tiny buffer splits multi-byte characters and lines across reads.
+        let mut reader = JsonLineReader::new(BufReader::with_capacity(7, input), limit);
+        let mut lines = Vec::new();
+        while let Some(line) = reader.next_line().await? {
+            lines.push(line);
+        }
+        Ok(lines)
+    }
+
+    #[tokio::test]
+    async fn line_reader_reads_split_chunks_and_preserves_json_escapes() {
+        let first = format!("{{\"text\":\"{}\\n\"}}", "я".repeat(9000));
+        let input = format!("{first}\r\n{{\"id\":1}}\n");
+        assert_eq!(
+            read_all(input.as_bytes(), MAX_PROTOCOL_LINE).await.unwrap(),
+            [first, "{\"id\":1}".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_truncated_last_line() {
+        assert_eq!(
+            read_all(b"{\"id\":1}\n{\"id\":", MAX_PROTOCOL_LINE).await,
+            Err(LineError::Truncated)
+        );
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_oversized_line_before_it_ends() {
+        let limit = 1024 * 1024;
+        // No newline at all: the reader must stop at the limit instead of buffering to the end.
+        let input = vec![b'x'; limit + 1];
+        assert_eq!(read_all(&input, limit).await, Err(LineError::Oversized));
+        let mut exact = vec![b'x'; limit];
+        exact.push(b'\n');
+        assert_eq!(read_all(&exact, limit).await.unwrap()[0].len(), limit);
+    }
+
+    #[test]
+    fn app_server_command_removes_inherited_credentials() {
+        let command = app_server_command(Path::new("codex.exe"), None).unwrap();
+        let removed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in REMOVED_CHILD_ENV {
+            assert!(removed.iter().any(|entry| entry == name), "{name}");
+        }
+        assert!(app_server_command(Path::new("codex.exe"), Some(Path::new("relative"))).is_err());
+    }
+
+    #[test]
+    fn rejected_server_request_echoes_only_its_id() {
+        let request = json!({"id":42,"method":"item/tool/requestUserInput",
+            "params":{"command":"type secret.txt","token":"PRIVATE-VALUE"}});
+        let reply = reject_server_request(&request);
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["error"]["code"], -32601);
+        let text = reply.to_string();
+        assert!(!text.contains("PRIVATE-VALUE"));
+        assert!(!text.contains("secret.txt"));
+    }
+
+    #[test]
+    fn only_final_answer_messages_form_the_answer() {
+        let mut turn = TurnMessages::default();
+        let started = |id: &str, phase: &str| {
+            json!({"item":{"type":"agentMessage","id":id,"phase":phase,"text":""}})
+        };
+        assert!(matches!(
+            turn.observe("item/started", &started("c1", "commentary")).unwrap(),
+            MessageUpdate::None
+        ));
+        match turn
+            .observe(
+                "item/agentMessage/delta",
+                &json!({"itemId":"c1","delta":"Reading the tests."}),
+            )
+            .unwrap()
+        {
+            MessageUpdate::Commentary(step) => {
+                assert_eq!(step.summary.as_deref(), Some("Reading the tests."))
+            }
+            _ => panic!("commentary must go to the work log"),
+        }
+        turn.observe("item/started", &started("f1", "final_answer"))
+            .unwrap();
+        assert!(matches!(
+            turn.observe(
+                "item/agentMessage/delta",
+                &json!({"itemId":"f1","delta":"All tests pass."})
+            )
+            .unwrap(),
+            MessageUpdate::Answer
+        ));
+        assert_eq!(turn.answer(false), "All tests pass.");
+        assert_eq!(turn.answer(true), "All tests pass.");
+    }
+
+    #[test]
+    fn messages_without_a_phase_are_the_answer_when_completed() {
+        let mut turn = TurnMessages::default();
+        turn.observe(
+            "item/agentMessage/delta",
+            &json!({"itemId":"m1","delta":"Partial"}),
+        )
+        .unwrap();
+        assert_eq!(turn.answer(false), "");
+        assert_eq!(turn.answer(true), "Partial");
+        assert!(matches!(
+            turn.observe(
+                "item/completed",
+                &json!({"item":{"type":"agentMessage","id":"m1","text":"Done"}})
+            )
+            .unwrap(),
+            MessageUpdate::Answer
+        ));
+        assert_eq!(turn.answer(false), "Done");
+        let mut legacy = TurnMessages::default();
+        legacy
+            .observe("item/agentMessage/delta", &json!({"delta":"Old server"}))
+            .unwrap();
+        assert_eq!(legacy.answer(false), "Old server");
+    }
+
+    #[test]
+    fn attachments_become_local_images_and_full_text_items() {
+        let folder = tempfile::tempdir().unwrap();
+        let image = folder.path().join("shot.png");
+        std::fs::write(&image, [0x89, b'P', b'N', b'G']).unwrap();
+        let text = folder.path().join("notes.txt");
+        let long = "line\n".repeat(30_000);
+        std::fs::write(&text, &long).unwrap();
+        let binary = folder.path().join("data.bin");
+        std::fs::write(&binary, [0u8, 1, 2]).unwrap();
+        let files = [
+            TurnAttachment { name: "shot.png".into(), path: image.clone(), image: true },
+            TurnAttachment { name: "notes.txt".into(), path: text, image: false },
+            TurnAttachment { name: "data.bin".into(), path: binary, image: false },
+            TurnAttachment { name: "gone.txt".into(), path: folder.path().join("gone"), image: false },
+        ];
+        let input = attachment_input(&files);
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1], json!({"type":"localImage","path":image}));
+        assert!(input[2]["text"].as_str().unwrap().ends_with(&long));
+        assert!(input[3]["text"].as_str().unwrap().contains("could not be included"));
     }
 }
 
@@ -300,6 +731,7 @@ pub async fn run_turn_on_client(
     mut client: Client,
     thread: &str,
     text: &str,
+    attachments: &[Value],
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut steering: tokio::sync::mpsc::Receiver<Steering>,
     emit: impl Fn(crate::providers::ProviderEvent) + Send + Sync,
@@ -315,15 +747,14 @@ pub async fn run_turn_on_client(
             cancelled: true,
         });
     }
-    let turn = client.start_turn(thread, text).await?;
+    let turn = client.start_turn(thread, text, attachments).await?;
     emit(ProviderEvent {
         details: None,
         kind: "turn-id".into(),
         text: turn.clone(),
         session_id: Some(thread.into()),
     });
-    let mut messages = std::collections::BTreeMap::<String, String>::new();
-    let mut order = Vec::<String>::new();
+    let mut messages = TurnMessages::default();
     let mut answer = String::new();
     loop {
         if *stop.borrow() {
@@ -384,35 +815,31 @@ pub async fn run_turn_on_client(
                 for detail in crate::agent_activity::parse("codex-desktop", &event) {
                     emit(ProviderEvent::activity(detail, Some(thread.into())));
                 }
-                match event.get("method").and_then(Value::as_str).unwrap_or("") {
-                    "item/agentMessage/delta" => {
-                        let id = params.get("itemId").and_then(Value::as_str).unwrap_or("legacy").to_owned();
-                        if !messages.contains_key(&id) { order.push(id.clone()); }
-                        messages.entry(id).or_default().push_str(params.get("delta").and_then(Value::as_str).unwrap_or(""));
+                let method = event.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "turn/completed" {
+                    let status=params.pointer("/turn/status").and_then(Value::as_str).unwrap_or("");
+                    emit(ProviderEvent { details: None, kind:"turn-terminal".into(),text:status.into(),session_id:Some(thread.into()) });
+                    client.close().await;
+                    let finished = messages.answer(true);
+                    if finished != answer {
+                        answer = finished;
+                        emit(ProviderEvent { details: None, kind:"replace".into(),text:answer.clone(),session_id:Some(thread.into()) });
                     }
-                    "item/completed" => {
-                        let Some(item) = params.get("item") else { continue };
-                        if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
-                            continue;
-                        }
-                        let id=item.get("id").and_then(Value::as_str).unwrap_or("legacy").to_owned();
-                        if !messages.contains_key(&id) { order.push(id.clone()); }
-                        if let Some(text)=item.get("text").and_then(Value::as_str) { messages.insert(id,text.into()); }
-                    }
-                    "turn/completed" => {
-                        let status=params.pointer("/turn/status").and_then(Value::as_str).unwrap_or("");
-                        emit(ProviderEvent { details: None, kind:"turn-terminal".into(),text:status.into(),session_id:Some(thread.into()) });
-                        client.close().await;
-                        return match status {
-                            "completed" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:false }),
-                            "interrupted" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:true }),
-                            _ => Err(format!("Codex turn ended with status {status}")),
-                        };
-                    }
-                    _ => continue,
+                    return match status {
+                        "completed" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:false }),
+                        "interrupted" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:true }),
+                        _ => Err(format!("Codex turn ended with status {status}")),
+                    };
                 }
-                answer = order.iter().filter_map(|id|messages.get(id)).cloned().collect::<Vec<_>>().join("\n\n");
-                if answer.len()>4_000_000 { return Err("Codex response exceeded the text limit.".into()); }
+                match messages.observe(method, params)? {
+                    MessageUpdate::None => continue,
+                    MessageUpdate::Commentary(detail) => {
+                        emit(ProviderEvent::activity(detail, Some(thread.into())));
+                        continue;
+                    }
+                    MessageUpdate::Answer => {}
+                }
+                answer = messages.answer(false);
                 emit(ProviderEvent { details: None, kind:"replace".into(),text:answer.clone(),session_id:Some(thread.into()) });
             }
         }
@@ -484,7 +911,10 @@ pub async fn recover_reply(
         return Err("Invalid Codex turn ID.".into());
     }
     let mut client = Client::connect(executable, profile).await?;
-    let response = recovery_history(&mut client, thread).await;
+    let response = recovery_history(&mut client, thread, |record| {
+        record["id"].as_str() == Some(turn)
+    })
+    .await;
     client.close().await;
     parse_recovered(&response?, thread, turn)
 }
@@ -517,7 +947,10 @@ fn parse_recovered(value: &Value, thread: &str, turn: &str) -> Result<RecoveredR
         .ok_or("Codex omitted the turn items.")?;
     let mut text = Vec::new();
     for item in items {
-        if item["type"].as_str() == Some("agentMessage") {
+        // Commentary belongs to the work log, not to the answer.
+        if item["type"].as_str() == Some("agentMessage")
+            && item["phase"].as_str() != Some("commentary")
+        {
             if let Some(part) = item["text"].as_str() {
                 text.push(part);
             }
@@ -567,8 +1000,14 @@ impl Client {
         if !workspace.is_absolute() || !workspace.is_dir() {
             return Err("Choose an existing absolute workspace directory.".into());
         }
+        // The C# client passed "never" because it could not answer approval prompts. Trayvora shows
+        // command, file-change and MCP approvals to the user, so the new chat asks when needed
+        // ("on-request") instead of failing silently or inheriting a stricter or looser profile value.
         let value = self
-            .request("thread/start", json!({"cwd":workspace,"ephemeral":false}))
+            .request(
+                "thread/start",
+                json!({"cwd":workspace,"ephemeral":false,"approvalPolicy":"on-request"}),
+            )
             .await?;
         let thread = value.get("thread").ok_or("Codex omitted the new thread.")?;
         let id = thread["id"]
@@ -597,9 +1036,26 @@ pub async fn recover_dispatch(
     valid_id(thread)?;
     let marker = dispatch_marker(dispatch_id)?;
     let mut client = Client::connect(executable, profile).await?;
-    let response = recovery_history(&mut client, thread).await;
+    let response =
+        recovery_history(&mut client, thread, |record| has_marker(record, &marker)).await;
     client.close().await;
     parse_dispatch(&response?, thread, turn, &marker)
+}
+
+fn has_marker(record: &Value, marker: &str) -> bool {
+    record["items"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["type"].as_str() == Some("userMessage")
+                && item["content"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["type"].as_str() == Some("text")
+                            && part["text"]
+                                .as_str()
+                                .is_some_and(|text| text.lines().any(|line| line == marker))
+                    })
+                })
+        })
+    })
 }
 
 fn parse_dispatch(
@@ -617,21 +1073,7 @@ fn parse_dispatch(
         .ok_or("Codex omitted its turn history.")?;
     let matched: Vec<_> = turns
         .iter()
-        .filter(|record| {
-            record["items"].as_array().is_some_and(|items| {
-                items.iter().any(|item| {
-                    item["type"].as_str() == Some("userMessage")
-                        && item["content"].as_array().is_some_and(|parts| {
-                            parts.iter().any(|part| {
-                                part["type"].as_str() == Some("text")
-                                    && part["text"]
-                                        .as_str()
-                                        .is_some_and(|text| text.lines().any(|line| line == marker))
-                            })
-                        })
-                })
-            })
-        })
+        .filter(|record| has_marker(record, marker))
         .collect();
     if matched.len() != 1 {
         return Err("The delivery marker has no unique matching Codex turn.".into());
@@ -675,22 +1117,38 @@ mod dispatch_tests {
     }
 }
 
-async fn recovery_history(client: &mut Client, thread: &str) -> Result<Value, String> {
+trait Requester {
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+}
+
+impl Requester for Client {
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request(method, params).await
+    }
+}
+
+/// Reads history a few turns per page, newest first, and stops at the page holding the wanted
+/// turn. Huge old chats then never have to fit into one protocol message.
+async fn recovery_history(
+    client: &mut impl Requester,
+    thread: &str,
+    found: impl Fn(&Value) -> bool,
+) -> Result<Value, String> {
     let mut cursor: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
     let mut turns = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..2000 {
         let page = client
-            .request(
+            .call(
                 "thread/turns/list",
-                json!({"threadId":thread,"limit":50,"itemsView":"full","cursor":cursor}),
+                json!({"threadId":thread,"limit":RECOVERY_PAGE_TURNS,"itemsView":"full","cursor":cursor}),
             )
             .await;
         let page = match page {
             Ok(page) => page,
             Err(error) if turns.is_empty() && error.contains("-32601") => {
                 return client
-                    .request(
+                    .call(
                         "thread/read",
                         json!({"threadId":thread,"includeTurns":true}),
                     )
@@ -701,19 +1159,81 @@ async fn recovery_history(client: &mut Client, thread: &str) -> Result<Value, St
         let data = page["data"]
             .as_array()
             .ok_or("Codex omitted paginated turn data.")?;
+        let matched = data.iter().any(&found);
         turns.extend(data.iter().cloned());
         if turns.len() > 5000 {
             return Err("Codex recovery history exceeds the limit.".into());
         }
         cursor = page["nextCursor"].as_str().map(str::to_owned);
-        let Some(next) = cursor.as_ref() else {
-            return Ok(json!({"thread":{"id":thread,"turns":turns}}));
+        let next = match cursor.as_ref() {
+            Some(next) if !matched => next,
+            _ => return Ok(json!({"thread":{"id":thread,"turns":turns}})),
         };
         if !seen.insert(next.clone()) {
             return Err("Codex recovery cursor repeated.".into());
         }
     }
     Err("Codex recovery exceeded the page limit.".into())
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    struct Pages {
+        pages: Vec<Value>,
+        requests: Vec<Value>,
+    }
+    impl Requester for Pages {
+        async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            assert_eq!(method, "thread/turns/list");
+            self.requests.push(params);
+            Ok(self.pages.remove(0))
+        }
+    }
+
+    fn turn(id: &str) -> Value {
+        json!({"id":id,"status":"completed","items":[{"type":"agentMessage","text":id}]})
+    }
+
+    #[tokio::test]
+    async fn history_requests_small_pages_and_stops_at_the_wanted_turn() {
+        let mut client = Pages {
+            pages: vec![
+                json!({"data":[turn("a"),turn("b"),turn("c")],"nextCursor":"1"}),
+                json!({"data":[turn("d"),turn("wanted"),turn("f")],"nextCursor":"2"}),
+                json!({"data":[turn("never-read")],"nextCursor":null}),
+            ],
+            requests: vec![],
+        };
+        let history = recovery_history(&mut client, "t", |record| record["id"] == "wanted")
+            .await
+            .unwrap();
+        assert_eq!(client.requests.len(), 2);
+        assert!(client
+            .requests
+            .iter()
+            .all(|request| request["limit"] == RECOVERY_PAGE_TURNS));
+        assert_eq!(client.requests[1]["cursor"], "1");
+        assert_eq!(history["thread"]["turns"].as_array().unwrap().len(), 6);
+        assert_eq!(parse_recovered(&history, "t", "wanted").unwrap().text, "wanted");
+    }
+
+    #[tokio::test]
+    async fn history_reads_to_the_end_when_the_turn_is_missing() {
+        let mut client = Pages {
+            pages: vec![
+                json!({"data":[turn("a")],"nextCursor":"1"}),
+                json!({"data":[turn("b")]}),
+            ],
+            requests: vec![],
+        };
+        let history = recovery_history(&mut client, "t", |record| record["id"] == "x")
+            .await
+            .unwrap();
+        assert_eq!(client.requests.len(), 2);
+        assert!(parse_recovered(&history, "t", "x").is_err());
+    }
 }
 
 fn mcp_page(value: &Value) -> Result<(Vec<String>, Option<String>), String> {

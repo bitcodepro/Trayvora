@@ -41,28 +41,106 @@ pub fn thread(session: &Session) -> Option<&str> {
         .or_else(|| session.provider_sessions.get("claude").map(String::as_str))
 }
 
+type ActiveChats = std::sync::Mutex<std::collections::HashSet<(String, String)>>;
+
+/// One writer per provider chat across all Trayvora discussions. Released on drop.
 pub struct Lease<'a> {
-    engine: &'a Engine,
+    active: &'a ActiveChats,
     key: (String, String),
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.engine.claude_active.lock() {
+        if let Ok(mut active) = self.active.lock() {
             active.remove(&self.key);
         }
     }
 }
 
-pub fn reserve<'a>(engine: &'a Engine, profile: &Path, thread: &str) -> Result<Lease<'a>, String> {
+fn profile_key(namespace: &str, profile: &Path) -> String {
     let normalized = profile
         .canonicalize()
         .unwrap_or_else(|_| profile.to_owned());
     let name = normalized.to_string_lossy().into_owned();
     #[cfg(windows)]
     let name = name.to_lowercase();
-    let key = (name, thread.to_owned());
-    if !lock(&engine.claude_active)?.insert(key.clone()) {
-        return Err("Claude is already using this chat in another Trayvora discussion.".into());
+    format!("{namespace}{name}")
+}
+
+fn reserve_in<'a>(
+    active: &'a ActiveChats,
+    key: (String, String),
+    busy: &str,
+) -> Result<Lease<'a>, String> {
+    if !lock(active)?.insert(key.clone()) {
+        return Err(busy.into());
     }
-    Ok(Lease { engine, key })
+    Ok(Lease { active, key })
+}
+
+pub fn reserve<'a>(engine: &'a Engine, profile: &Path, thread: &str) -> Result<Lease<'a>, String> {
+    reserve_in(
+        &engine.claude_active,
+        (profile_key("", profile), thread.to_owned()),
+        "Claude is already using this chat in another Trayvora discussion.",
+    )
+}
+
+/// The Codex profile a Desktop connection uses when none is selected explicitly.
+fn codex_profile(profile: Option<&Path>) -> std::path::PathBuf {
+    profile
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|path| !path.is_empty())
+                .map(Into::into)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| Path::new(&home).join(".codex")))
+        .unwrap_or_else(|| ".codex".into())
+}
+
+fn codex_key(profile: Option<&Path>, thread: &str) -> (String, String) {
+    (
+        profile_key("codex-desktop:", &codex_profile(profile)),
+        thread.to_owned(),
+    )
+}
+
+/// Two discussions linked to one Codex Desktop chat must not start turns in it concurrently.
+pub fn reserve_codex<'a>(
+    engine: &'a Engine,
+    profile: Option<&Path>,
+    thread: &str,
+) -> Result<Lease<'a>, String> {
+    reserve_in(
+        &engine.claude_active,
+        codex_key(profile, thread),
+        "Codex is already answering in this Desktop chat for another Trayvora discussion.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_writer_per_chat_and_profile() {
+        let active = ActiveChats::default();
+        let folder = tempfile::tempdir().unwrap();
+        let profile = folder.path().join("codex");
+        std::fs::create_dir(&profile).unwrap();
+        let first = reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").unwrap();
+        assert_eq!(
+            reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").err(),
+            Some("busy".to_owned())
+        );
+        // Another chat, or the same chat ID in another profile, is independent.
+        let other = reserve_in(&active, codex_key(Some(&profile), "other"), "busy").unwrap();
+        let elsewhere = reserve_in(&active, codex_key(Some(folder.path()), "thread"), "busy");
+        assert!(elsewhere.is_ok());
+        // Claude and Codex keys never collide.
+        assert!(reserve_in(&active, (profile_key("", &profile), "thread".into()), "busy").is_ok());
+        drop(first);
+        assert!(reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").is_ok());
+        drop(other);
+    }
 }

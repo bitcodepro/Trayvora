@@ -72,6 +72,7 @@ import {
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import ReadableReply from "./ReadableReply";
 import "./theme.css";
 import "./app.css";
@@ -2863,6 +2864,7 @@ export default function App() {
                       ) : m.role === "assistant" ? (
                         <ReactMarkdown
                           skipHtml
+                          remarkPlugins={[remarkGfm]}
                           urlTransform={(value) => value}
                           components={{
                             pre: ({ children }) => {
@@ -3876,6 +3878,7 @@ export default function App() {
                   <strong>{exchange.question}</strong>
                   <ReactMarkdown
                     skipHtml
+                    remarkPlugins={[remarkGfm]}
                     disallowedElements={["a", "img"]}
                     unwrapDisallowed
                   >
@@ -3888,6 +3891,7 @@ export default function App() {
               <div className="question-stream">
                 <ReactMarkdown
                   skipHtml
+                  remarkPlugins={[remarkGfm]}
                   disallowedElements={["a", "img"]}
                   unwrapDisallowed
                 >

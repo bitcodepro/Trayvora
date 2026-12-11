@@ -177,9 +177,67 @@ pub fn parse(provider: &str, event: &Value) -> Vec<Activity> {
         _ => vec![],
     }
 }
+/// Commentary is an agent message outside the final answer. It is shown as a work-log step.
+/// With `append`, `text` is a streamed delta that extends the step instead of replacing it.
+pub fn commentary(item_id: &str, text: &str, completed: bool, append: bool) -> Option<Activity> {
+    let item = id(Some(item_id))?;
+    if text.is_empty() || (!append && text.trim().is_empty()) {
+        return None;
+    }
+    let status = if completed { "completed" } else { "running" };
+    let mut entry = basic(
+        format!("commentary:{item}"),
+        "summary",
+        "Commentary",
+        status.into(),
+    );
+    entry.summary = Some(sanitize(text, SUMMARY));
+    entry.append = append;
+    Some(entry)
+}
+fn plan(method: &str, params: &Value) -> Vec<Activity> {
+    if method == "item/plan/delta" {
+        let (Some(item), Some(delta)) = (id(string(params, "itemId")), string(params, "delta"))
+        else {
+            return vec![];
+        };
+        let mut entry = basic(format!("plan:{item}"), "plan", "Plan", "unknown".into());
+        entry.summary = Some(sanitize(delta, SUMMARY));
+        entry.append = true;
+        return vec![entry];
+    }
+    let mut result = Vec::new();
+    if let Some(explanation) = string(params, "explanation").filter(|text| !text.trim().is_empty())
+    {
+        let mut entry = basic(
+            "plan:explanation".into(),
+            "plan",
+            "Plan update",
+            "unknown".into(),
+        );
+        entry.summary = Some(sanitize(explanation, SUMMARY));
+        result.push(entry);
+    }
+    if let Some(steps) = params.get("plan").and_then(Value::as_array) {
+        for (position, step) in steps.iter().take(30).enumerate() {
+            if let Some(task) = string(step, "step") {
+                result.push(basic(
+                    format!("plan:{position}"),
+                    "plan",
+                    &format!("Plan · {task}"),
+                    state(string(step, "status")),
+                ));
+            }
+        }
+    }
+    result
+}
 fn codex(event: &Value) -> Vec<Activity> {
     let method = string(event, "method").unwrap_or("");
     let params = event.get("params").unwrap_or(event);
+    if matches!(method, "turn/plan/updated" | "item/plan/delta") {
+        return plan(method, params);
+    }
     if method == "item/reasoning/summaryTextDelta" {
         let Some(item) = id(string(params, "itemId")) else {
             return vec![];
@@ -257,6 +315,19 @@ fn codex(event: &Value) -> Vec<Activity> {
                 Some(entry)
             })
             .collect();
+    }
+    if kind == "plan" {
+        let Some(text) = string(item, "text").filter(|text| !text.trim().is_empty()) else {
+            return vec![];
+        };
+        let mut entry = basic(
+            format!("plan:{item_id}"),
+            "plan",
+            "Plan",
+            state(string(item, "status")),
+        );
+        entry.summary = Some(sanitize(text, SUMMARY));
+        return vec![entry];
     }
     let (category, label) = match kind {
         "command_execution" | "commandExecution" => ("command", "Command execution"),
@@ -489,6 +560,36 @@ mod tests {
         )
         .is_empty());
         assert!(parse("claude",&json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private","signature":"private"}]}})).is_empty());
+    }
+    #[test]
+    fn plan_updates_and_deltas_become_work_log_steps() {
+        let steps = parse(
+            "codex-desktop",
+            &json!({"method":"turn/plan/updated","params":{"threadId":"t","turnId":"r",
+                "explanation":"Order of work","plan":[
+                    {"step":"Read the code","status":"completed"},
+                    {"step":"Write tests","status":"inProgress"}]}}),
+        );
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].summary.as_deref(), Some("Order of work"));
+        assert_eq!(steps[1].label, "Plan · Read the code");
+        assert_eq!(steps[1].status, "completed");
+        assert_eq!(steps[2].status, "running");
+        let mut entries = vec![];
+        for delta in ["1. Check ", "inputs"] {
+            for entry in parse(
+                "codex-desktop",
+                &json!({"method":"item/plan/delta","params":{"itemId":"p1","delta":delta}}),
+            ) {
+                merge(&mut entries, entry);
+            }
+        }
+        assert_eq!(entries[0].summary.as_deref(), Some("1. Check inputs"));
+        let note = commentary("msg_1", "Looking at the tests first.", false, false).unwrap();
+        assert_eq!(note.id, "commentary:msg_1");
+        assert_eq!(note.status, "running");
+        assert!(commentary("msg_1", "  ", true, false).is_none());
+        assert!(commentary("msg_1", " ", false, true).unwrap().append);
     }
     #[test]
     fn secrets_urls_escapes_and_unicode_are_bounded() {
