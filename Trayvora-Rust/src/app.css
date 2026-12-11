@@ -522,6 +522,23 @@ textarea {
   padding: 2px 5px;
   border-radius: 4px;
 }
+.message-text table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 12px;
+}
+.message-text th,
+.message-text td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.message-text th {
+  background: var(--bg-elev3);
+}
 .markdown-link {
   display: inline;
   border: 0;
