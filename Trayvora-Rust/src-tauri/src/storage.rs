@@ -8,6 +8,40 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Attempts for a read, rename or delete while another program briefly holds the file.
+pub(crate) const ATTEMPTS: u32 = 8;
+
+/// Sharing violation, lock violation or access denied while a file is replaced.
+#[cfg(windows)]
+pub(crate) fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+#[cfg(not(windows))]
+pub(crate) fn transient(_error: &std::io::Error) -> bool {
+    false
+}
+
+/// Runs `action` again with a growing pause while the file is briefly locked by someone else.
+pub(crate) fn retry<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match action() {
+            Err(error) if attempt < ATTEMPTS && transient(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn remove_quietly(path: &Path) {
+    let _ = retry(|| match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    });
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -672,7 +706,7 @@ impl Store {
         if !path.exists() {
             return Ok(serde_json::json!({"theme":"dark"}));
         }
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        serde_json::from_slice(&retry(|| fs::read(&path)).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())
     }
     pub fn save_settings(&self, settings: &Value) -> Result<(), String> {
@@ -694,7 +728,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Stri
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        retry(|| fs::rename(&temp, path)).map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -1066,8 +1100,8 @@ mod tests {
 }
 
 fn remove_session_files(path: &Path) {
-    let _ = fs::remove_file(path);
-    let _ = fs::remove_file(path.with_extension("recovery"));
+    remove_quietly(path);
+    remove_quietly(&path.with_extension("recovery"));
 }
 
 // Classic used this UUID as a route selector. It never identified a local thread.
@@ -1080,7 +1114,8 @@ fn is_retired_route_id(id: &str) -> bool {
     }
 }
 fn read_record(path: &Path) -> Result<Session, String> {
-    let mut session: Session = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+    let mut session: Session =
+        serde_json::from_slice(&retry(|| fs::read(path)).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if session
         .provider_sessions
@@ -1135,7 +1170,7 @@ fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), S
         // Recovery stays authoritative until the same snapshot is durable in the primary.
         write_json(&recovery, session)?;
         if write_json(path, session).is_ok() {
-            let _ = fs::remove_file(&recovery);
+            remove_quietly(&recovery);
         }
         return Ok(());
     }
@@ -1145,6 +1180,79 @@ fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), S
             format!("Could not save reply. Primary: {primary}; recovery: {fallback}")
         }),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn reading_while_saving_never_loses_a_session() {
+        let folder = tempfile::tempdir().unwrap();
+        let writer = Store::new(folder.path().to_owned()).unwrap();
+        // A second store over the same folder reads like another Trayvora process (MCP) would.
+        let reader = Store::new(folder.path().to_owned()).unwrap();
+        let mut session = writer.create_session("Title".into(), None).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread = {
+            let stop = stop.clone();
+            let failures = failures.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let ok = reader
+                        .list_sessions()
+                        .is_ok_and(|sessions| sessions.len() == 1);
+                    if !ok {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        for index in 0..300 {
+            session.title = format!("Title {index}");
+            session.revision += 1;
+            writer.save_session(&session).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        thread.join().unwrap();
+        assert_eq!(failures.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let sessions = writer.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Title 299");
+    }
+
+    #[test]
+    fn retry_gives_up_after_the_last_attempt_and_passes_other_errors_through() {
+        let mut calls = 0;
+        let result: std::io::Result<()> = retry(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        #[cfg(windows)]
+        {
+            let mut calls = 0;
+            let result: std::io::Result<()> = retry(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+            assert_eq!(calls, ATTEMPTS);
+            let mut calls = 0;
+            let value = retry(|| {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(7)
+                }
+            })
+            .unwrap();
+            assert_eq!((value, calls), (7, 3));
+        }
     }
 }
 
