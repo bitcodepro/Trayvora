@@ -1012,15 +1012,11 @@ fn send_message(
     attachment_ids: Option<Vec<String>>,
     delivery: Option<collaboration::Delivery>,
 ) -> Result<Session, String> {
-    let delivery = delivery
-        .unwrap_or_default()
-        .with_phrase(|| key_phrases::detect(&engine.data_root, &agent, &text));
-    let entry = queue::Entry::new(
-        agent,
-        text.trim().to_owned(),
-        attachment_ids.unwrap_or_default(),
-        delivery,
-    )?;
+    let (delivery, text, typed) =
+        key_phrases::apply(&engine.data_root, &agent, delivery.unwrap_or_default(), &text);
+    let mut entry =
+        queue::Entry::new(agent, text, attachment_ids.unwrap_or_default(), delivery)?;
+    entry.typed = typed;
     queue_runtime::enqueue(&app, engine.inner(), &id, entry)
 }
 
@@ -1063,20 +1059,21 @@ async fn submit_message(
     intent: SubmitIntent,
     expected_delivery: Option<String>,
 ) -> Result<SubmitOutcome, String> {
-    let text = text.trim();
-    let delivery = if agent == "both" {
-        collaboration::Delivery::default()
+    let (delivery, routed, typed) = if agent == "both" {
+        (collaboration::Delivery::default(), text.trim().to_owned(), None)
     } else if matches!(intent, SubmitIntent::Update) {
-        delivery
+        (delivery, text.trim().to_owned(), None)
     } else {
-        delivery.with_phrase(|| key_phrases::detect(&engine.data_root, &agent, text))
+        key_phrases::apply(&engine.data_root, &agent, delivery, &text)
     };
-    let entry = queue::Entry::new(
+    let text = routed.as_str();
+    let mut entry = queue::Entry::new(
         agent.clone(),
         text.to_owned(),
         attachment_ids,
         delivery.clone(),
     )?;
+    entry.typed = typed;
     if !matches!(intent, SubmitIntent::Queue) {
         if let Some(id) = id
             .as_deref()
