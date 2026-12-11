@@ -67,10 +67,16 @@ fn request_approval(
     (id, receive)
 }
 
-/// A refusal when Codex reports a different folder for the chat than the discussion shows.
-/// Without a selected folder, or when Codex reports none, there is nothing to compare.
+/// A refusal when the chat's folder is not the one the discussion shows: Codex reports another
+/// folder, or reports none, so it is unknown where Codex would work. Without a selected folder the
+/// discussion shows the chat's own folder, and there is nothing to compare.
 fn workspace_mismatch(selected: Option<&str>, reported: Option<&str>) -> Option<String> {
-    let (selected, reported) = (selected?, reported?);
+    let selected = selected?;
+    let Some(reported) = reported.filter(|path| !path.trim().is_empty()) else {
+        return Some(format!(
+            "Not sent: Codex Desktop did not report the working folder of this chat, so it may not work in the discussion's folder “{selected}”. Start a new Codex Desktop chat for this discussion."
+        ));
+    };
     let key = |path: &str| {
         let path = std::path::Path::new(path);
         let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -1182,8 +1188,13 @@ mod tests {
             workspace_mismatch(Some(&shown_text.to_uppercase()), Some(&shown_text)),
             None
         );
-        // Nothing selected, or nothing reported: nothing to compare.
+        // Nothing selected: the discussion shows the chat's own folder.
         assert_eq!(workspace_mismatch(None, Some(&other_text)), None);
-        assert_eq!(workspace_mismatch(Some(&shown_text), None), None);
+        assert_eq!(workspace_mismatch(None, None), None);
+        // A selected folder and no reported one: unknown where Codex works, so not sent.
+        for reported in [None, Some(""), Some("  ")] {
+            let problem = workspace_mismatch(Some(&shown_text), reported).unwrap();
+            assert!(problem.starts_with("Not sent") && problem.contains(&shown_text));
+        }
     }
 }
