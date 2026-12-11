@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ExternalLink,
   File,
+  FileSearch,
   Folder,
   FolderOpen,
   GitBranch,
@@ -30,6 +31,7 @@ export type WorkspaceExplorerProps = {
   refreshRoots?: () => void;
   roots: WorkspaceRoot[];
   chooseFolder: () => void;
+  chooseFile?: () => void;
   removeFolder?: (rootId: string) => void;
   onOpen: (rootId: string, path: string, showDiff?: boolean) => void;
 };
@@ -53,6 +55,7 @@ export function WorkspaceExplorer({
   pending,
   refreshRoots,
   chooseFolder,
+  chooseFile,
   removeFolder,
   onOpen,
 }: WorkspaceExplorerProps) {
@@ -397,6 +400,15 @@ export function WorkspaceExplorer({
           >
             <Plus size={16} />
           </button>
+          {chooseFile && (
+            <button
+              title="Choose file… (open any local text file read-only)"
+              aria-label="Choose a local file to preview"
+              onClick={chooseFile}
+            >
+              <FileSearch size={15} />
+            </button>
+          )}
           <button
             disabled={!sessionId || !roots.length}
             title="Refresh workspace"

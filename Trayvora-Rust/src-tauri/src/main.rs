@@ -2651,6 +2651,7 @@ fn main() {
             explorer_watch::unwatch_explorer,
             preview_runtime::open_code_preview,
             preview_runtime::ask_about_preview,
+            preview_runtime::open_local_preview,
             activity_runtime::draft_activity_question,
             start_recording,
             stop_recording,

@@ -108,6 +108,14 @@ pub fn list_files(root: &str, relative: &str) -> Result<Vec<FileEntry>, String> 
     });
     Ok(entries)
 }
+/// The existing file at `relative` inside `root`, after resolving links.
+pub fn resolve_file(root: &str, relative: &str) -> Result<PathBuf, String> {
+    let (_, target) = resolve(root, relative)?;
+    if !fs::metadata(&target).map_err(|e| e.to_string())?.is_file() {
+        return Err("Choose a file to preview.".into());
+    }
+    Ok(target)
+}
 pub fn read_file(root: &str, relative: &str) -> Result<String, String> {
     let (_, target) = resolve(root, relative)?;
     if fs::metadata(&target).map_err(|e| e.to_string())?.len() > 2 * 1024 * 1024 {

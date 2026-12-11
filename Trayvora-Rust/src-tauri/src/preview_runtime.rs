@@ -13,6 +13,11 @@ use uuid::Uuid;
 const DISPLAY_LIMIT: usize = 400 * 1024;
 const MAX_ROWS: usize = 8_000;
 const MAX_QUOTE_BYTES: usize = 120_000;
+/// Larger text files are shown one page at a time.
+const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LINE_CHARS: usize = 12_000;
+/// Lines shown above the requested line when a page starts there.
+const PAGE_CONTEXT: usize = 35;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +45,15 @@ pub(crate) struct Snapshot {
     rows: Vec<Row>,
     split: Vec<SplitRow>,
     folds: Vec<preview_syntax::Fold>,
+    /// Absolute number of the first displayed source line.
+    #[serde(rename = "firstLine")]
+    first_line: usize,
+    /// True when the file is larger than the displayed page.
+    paged: bool,
+    #[serde(rename = "hasMore")]
+    has_more: bool,
+    #[serde(rename = "focusLine", skip_serializing_if = "Option::is_none")]
+    focus_line: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -72,14 +86,19 @@ struct CachedPreview {
 #[derive(Default)]
 pub(crate) struct PreviewCache(Mutex<VecDeque<Arc<CachedPreview>>>);
 
+#[cfg(test)]
 fn make_source(path: &str, source: &str) -> Snapshot {
     let cap = floor_boundary(source, DISPLAY_LIMIT);
-    let mut lines = source[..cap]
+    let lines = source[..cap]
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .take(MAX_ROWS + 1)
         .collect::<Vec<_>>();
     let truncated = cap < source.len() || lines.len() > MAX_ROWS;
+    source_rows(path, lines, 1, truncated)
+}
+
+fn source_rows(path: &str, mut lines: Vec<&str>, first_line: usize, truncated: bool) -> Snapshot {
     lines.truncate(MAX_ROWS);
     let syntax = preview_syntax::analyze(path, &lines);
     let rows = lines
@@ -91,7 +110,7 @@ fn make_source(path: &str, source: &str) -> Snapshot {
             text: text.to_owned(),
             tokens,
             old_line: None,
-            new_line: Some(row + 1),
+            new_line: Some(first_line + row),
         })
         .collect();
     Snapshot {
@@ -103,7 +122,125 @@ fn make_source(path: &str, source: &str) -> Snapshot {
         split: vec![],
         line_endings_changed: false,
         folds: syntax.folds,
+        first_line,
+        paged: false,
+        has_more: false,
+        focus_line: None,
     }
+}
+
+/// One page of a text file: the requested line with some context, within the display limits.
+pub(crate) struct SourcePage {
+    lines: Vec<String>,
+    first_line: usize,
+    has_more: bool,
+    clipped: bool,
+}
+
+pub(crate) fn read_source_page(
+    path: &std::path::Path,
+    line: usize,
+    limit: usize,
+    max_rows: usize,
+) -> Result<SourcePage, String> {
+    let line = line.max(1);
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Cannot open this file: {error}"))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("Cannot open this file: {error}"))?
+        .len();
+    if size > MAX_TEXT_BYTES {
+        return Err("Preview supports text files up to 32 MiB.".into());
+    }
+    drop(file);
+    // Show the file from the top when the line is on the first page, otherwise start just above it.
+    let page = read_page(path, 1, 0, line, limit, max_rows)?;
+    if page.first_line + page.lines.len() > line {
+        return Ok(page);
+    }
+    let first = line.saturating_sub(PAGE_CONTEXT).max(1);
+    read_page(path, first, line, line, limit, max_rows)
+}
+
+/// Reads from line `first` until `max_rows` lines, or `limit` bytes once `include` is shown.
+fn read_page(
+    path: &std::path::Path,
+    first: usize,
+    include: usize,
+    line: usize,
+    limit: usize,
+    max_rows: usize,
+) -> Result<SourcePage, String> {
+    use std::io::BufRead;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Cannot open this file: {error}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut bytes = 0;
+    let mut clipped = false;
+    let mut buffer = Vec::new();
+    let mut number = 0;
+    let mut has_more = false;
+    loop {
+        buffer.clear();
+        if reader
+            .read_until(b'\n', &mut buffer)
+            .map_err(|error| format!("Cannot read this file: {error}"))?
+            == 0
+        {
+            break;
+        }
+        number += 1;
+        if buffer.contains(&0) {
+            return Err("This is a binary file.".into());
+        }
+        if number < first {
+            continue;
+        }
+        if lines.len() >= max_rows || (bytes >= limit && number > include) {
+            has_more = true;
+            break;
+        }
+        let text =
+            std::str::from_utf8(&buffer).map_err(|_| "Cannot preview this file as UTF-8 text.")?;
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let shown = match text.char_indices().nth(MAX_LINE_CHARS) {
+            Some((end, _)) => {
+                clipped = true;
+                &text[..end]
+            }
+            None => text,
+        };
+        bytes += shown.len() + 1;
+        lines.push(shown.to_owned());
+    }
+    if !has_more && line > number.max(1) {
+        return Err(format!(
+            "The file has {number} lines; line {line} does not exist."
+        ));
+    }
+    Ok(SourcePage {
+        lines,
+        first_line: first,
+        has_more,
+        clipped,
+    })
+}
+
+fn page_snapshot(path: &str, page: SourcePage, focus: Option<usize>) -> Snapshot {
+    let paged = page.first_line > 1 || page.has_more;
+    let mut view = source_rows(
+        path,
+        page.lines.iter().map(String::as_str).collect(),
+        page.first_line,
+        page.clipped,
+    );
+    view.paged = paged;
+    view.has_more = page.has_more;
+    view.focus_line = focus;
+    view
 }
 
 fn diff_cell(path: &str, line: preview_diff::DiffLine) -> Row {
@@ -163,6 +300,10 @@ fn make_diff(path: &str, text: &str) -> Result<Snapshot, String> {
         split,
         line_endings_changed: document.line_endings_changed,
         folds: vec![],
+        first_line: 1,
+        paged: false,
+        has_more: false,
+        focus_line: None,
     })
 }
 
@@ -190,6 +331,7 @@ pub(crate) async fn open_code_preview(
     root_id: String,
     relative: String,
     diff: bool,
+    line: Option<usize>,
 ) -> Result<Snapshot, String> {
     let relative = workspace::relative_key(&relative)?;
     if relative.is_empty() {
@@ -205,8 +347,9 @@ pub(crate) async fn open_code_preview(
     let view = tauri::async_runtime::spawn_blocking(move || match diff_text {
         Some(text) => make_diff(&relative, &text),
         None => {
-            let text = workspace::read_file(&root.to_string_lossy(), &relative)?;
-            Ok(make_source(&relative, &text))
+            let file = workspace::resolve_file(&root.to_string_lossy(), &relative)?;
+            let page = read_source_page(&file, line.unwrap_or(1), DISPLAY_LIMIT, MAX_ROWS)?;
+            Ok(page_snapshot(&relative, page, line))
         }
     })
     .await
@@ -226,6 +369,35 @@ pub(crate) async fn open_code_preview(
         cache.pop_front();
     }
     Ok(view)
+}
+
+/// Opens a file the user chose anywhere on a local drive, read-only. It is not cached for questions.
+#[tauri::command]
+pub(crate) async fn open_local_preview(
+    path: std::path::PathBuf,
+    line: Option<usize>,
+) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = path.parent().ok_or("Choose a file to preview.")?;
+        workspace::local_folder(parent)?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| "Choose an existing file.")?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = metadata.file_type().is_symlink();
+        if reparse || !metadata.is_file() {
+            return Err("Choose a regular file without links.".into());
+        }
+        let label =
+            explorer_runtime::display(&std::path::absolute(&path).map_err(|e| e.to_string())?);
+        let page = read_source_page(&path, line.unwrap_or(1), DISPLAY_LIMIT, MAX_ROWS)?;
+        Ok(page_snapshot(&label, page, line))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -525,6 +697,83 @@ mod tests {
         assert_eq!(quote.text, "abc\nDE");
         assert_eq!(quote.label, "lines 1–2");
     }
+    fn numbered(count: usize) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for number in 1..=count {
+            writeln!(file, "line {number}").unwrap();
+        }
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn small_files_are_shown_whole_from_line_one() {
+        let file = numbered(20);
+        let view = page_snapshot(
+            "small.txt",
+            read_source_page(file.path(), 15, 4096, 100).unwrap(),
+            Some(15),
+        );
+        assert!(!view.paged && !view.has_more && !view.truncated);
+        assert_eq!(view.first_line, 1);
+        assert_eq!(view.rows.len(), 20);
+        assert_eq!(view.rows[14].new_line, Some(15));
+        assert_eq!(view.rows[14].text, "line 15");
+        assert_eq!(view.focus_line, Some(15));
+    }
+
+    #[test]
+    fn large_file_pages_keep_absolute_line_numbers() {
+        let file = numbered(1_000);
+        // A page of at most 100 lines that starts above the requested line.
+        let page = read_source_page(file.path(), 500, 1 << 20, 100).unwrap();
+        let view = page_snapshot("large.txt", page, Some(500));
+        assert!(view.paged && view.has_more);
+        assert_eq!(view.first_line, 500 - PAGE_CONTEXT);
+        assert_eq!(view.rows.len(), 100);
+        let target = &view.rows[500 - view.first_line];
+        assert_eq!(target.new_line, Some(500));
+        assert_eq!(target.text, "line 500");
+        // A quote from the page names the file's own line number.
+        let row = 500 - view.first_line;
+        let quote = capture(&view, false, at(Side::Source, row, 0, row, 0), 100).unwrap();
+        assert_eq!(quote.label, "line 500");
+        assert_eq!(quote.text, "line 500");
+        // The last page ends at the end of the file.
+        let last = read_source_page(file.path(), 1_000, 1 << 20, 100).unwrap();
+        assert!(!last.has_more);
+        assert_eq!(last.lines.last().map(String::as_str), Some("line 1000"));
+        // The byte limit ends a page after the requested line.
+        let small = read_source_page(file.path(), 1, 64, 100).unwrap();
+        assert!(small.has_more && small.lines.len() < 100);
+        // "Next lines" asks for the line after the page plus the context and continues there.
+        let shown = small.lines.len();
+        let next = read_source_page(file.path(), shown + 1 + PAGE_CONTEXT, 64, 100).unwrap();
+        assert_eq!(next.first_line, shown + 1);
+        assert_eq!(next.lines[0], format!("line {}", shown + 1));
+        assert!(read_source_page(file.path(), 1_001, 1 << 20, 100).is_err());
+    }
+
+    #[test]
+    fn binary_and_long_lines_are_handled() {
+        use std::io::Write;
+        let mut binary = tempfile::NamedTempFile::new().unwrap();
+        binary.write_all(b"text\n\0binary\n").unwrap();
+        assert_eq!(
+            read_source_page(binary.path(), 1, 4096, 100)
+                .err()
+                .as_deref(),
+            Some("This is a binary file.")
+        );
+        let mut long = tempfile::NamedTempFile::new().unwrap();
+        long.write_all("é".repeat(MAX_LINE_CHARS + 10).as_bytes())
+            .unwrap();
+        let page = read_source_page(long.path(), 1, 1 << 20, 100).unwrap();
+        assert!(page.clipped);
+        assert_eq!(page.lines[0].chars().count(), MAX_LINE_CHARS);
+    }
+
     #[test]
     fn split_quotes_from_the_selected_side() {
         let view = make_diff("example.rs", "@@ -7 +9 @@\n-let old = 1;\n+let new = 2;\n").unwrap();

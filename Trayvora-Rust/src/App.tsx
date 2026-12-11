@@ -172,6 +172,8 @@ type FilePreview = {
   line?: number;
   snapshot?: PreviewSnapshot;
   error?: string;
+  /** A file chosen anywhere on a local drive: read-only, without agent questions. */
+  local?: boolean;
 };
 
 export default function App() {
@@ -1381,7 +1383,7 @@ export default function App() {
   useEffect(() => {
     if (!preview?.line || !preview.snapshot || preview.mode !== "source")
       return;
-    const number = preview.line - 1;
+    const number = preview.line - (preview.snapshot.firstLine ?? 1);
     if (!Number.isSafeInteger(number) || number < 0) return;
     const frame = requestAnimationFrame(() => {
       document
@@ -2014,10 +2016,38 @@ export default function App() {
         rootId,
         relative: path,
         diff: type !== "source",
+        line: type === "source" && line ? line : null,
       });
       if (current()) setPreview({ ...view, snapshot });
     } catch (error) {
       if (current()) setPreview({ ...draft, error: String(error) });
+    }
+  }
+
+  async function openLocalFile(chosen?: string, line?: number) {
+    const path =
+      chosen ??
+      (await open({ multiple: false, directory: false, title: "Choose file" }));
+    if (typeof path !== "string") return;
+    const version = ++previewVersion.current;
+    const draft: FilePreview = {
+      rootId: null,
+      path,
+      mode: "source",
+      line,
+      local: true,
+    };
+    if (!chosen) setPreview(draft);
+    try {
+      const snapshot = await invoke<PreviewSnapshot>("open_local_preview", {
+        path,
+        line: line ?? null,
+      });
+      if (version === previewVersion.current)
+        setPreview({ ...draft, path: snapshot.path, snapshot });
+    } catch (error) {
+      if (version === previewVersion.current)
+        setPreview({ ...draft, error: String(error) });
     }
   }
 
@@ -3691,6 +3721,7 @@ export default function App() {
             chooseFolder={() => void chooseExplorerFolder()}
             removeFolder={(rootId) => void removeExplorerFolder(rootId)}
             refreshRoots={() => void loadExplorerRoots(true)}
+            chooseFile={() => void openLocalFile()}
             onOpen={(rootId, path, showDiff) =>
               void openFile(rootId, path, showDiff ? "unified" : undefined)
             }
@@ -3833,8 +3864,14 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                title="Open any local text file read-only"
+                onClick={() => void openLocalFile()}
+              >
+                Choose file…
+              </button>
               <div className="spacer" />
-              {preview.snapshot && (
+              {preview.snapshot && !preview.local && (
                 <select
                   aria-label="Ask agent"
                   value={previewAgent}
@@ -3879,7 +3916,12 @@ export default function App() {
               <CodePreview
                 snapshot={preview.snapshot}
                 mode={preview.mode}
-                askDisabled={askingPreview}
+                askDisabled={askingPreview || Boolean(preview.local)}
+                onLoadLine={(line) =>
+                  void (preview.local
+                    ? openLocalFile(preview.path, line)
+                    : openFile(preview.rootId, preview.path, "source", line))
+                }
                 onAsk={(selection, action) =>
                   void askFromPreview(selection, action)
                 }
