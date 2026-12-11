@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter};
 const DEBOUNCE: Duration = Duration::from_millis(400);
 
 struct Active {
+    /// Set by the explorer that asked for this watch; a late request from an older view cannot stop it.
+    owner: String,
     session: String,
     roots: Vec<PathBuf>,
     _watcher: notify::RecommendedWatcher,
@@ -93,6 +95,7 @@ pub(crate) async fn watch_explorer(
     app: AppHandle,
     engine: AppState<'_>,
     id: String,
+    owner: String,
 ) -> Result<(), String> {
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -103,10 +106,11 @@ pub(crate) async fn watch_explorer(
             .take(16)
             .collect::<Vec<_>>();
         let mut active = ACTIVE.lock().map_err(|_| "Explorer watcher unavailable.")?;
-        if active
-            .as_ref()
-            .is_some_and(|watch| watch.session == id && watch.roots == roots)
+        if let Some(watch) = active
+            .as_mut()
+            .filter(|watch| watch.session == id && watch.roots == roots)
         {
+            watch.owner = owner;
             return Ok(());
         }
         *active = None;
@@ -121,6 +125,7 @@ pub(crate) async fn watch_explorer(
             );
         })?;
         *active = Some(Active {
+            owner,
             session: id,
             roots,
             _watcher: watcher,

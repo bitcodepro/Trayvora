@@ -184,14 +184,15 @@ export function WorkspaceExplorer({
       if (disposed || event.payload.sessionId !== sessionId || timer) return;
       timer = setTimeout(bump, Math.max(0, last + 1500 - Date.now()));
     });
-    void invoke("watch_explorer", { id: sessionId }).catch(() => {
+    const owner = crypto.randomUUID();
+    void invoke("watch_explorer", { id: sessionId, owner }).catch(() => {
       /* The Refresh button still works without a watcher. */
     });
     return () => {
       disposed = true;
       if (timer) clearTimeout(timer);
       void stop.then((unlisten) => unlisten());
-      void invoke("unwatch_explorer", { id: sessionId }).catch(() => {});
+      void invoke("unwatch_explorer", { owner }).catch(() => {});
     };
   }, [sessionId, visible, pending, rootSignature]);
 
