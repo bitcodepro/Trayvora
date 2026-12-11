@@ -148,6 +148,7 @@ type Preferences = {
   plainReplies?: boolean;
   openaiTranscriptionModel?: string;
   openaiVoice?: string;
+  openaiSpeed?: number;
   speechRate?: number;
   openaiQuestionModel?: string;
   allowAudioMcp?: boolean;
@@ -4835,7 +4836,7 @@ export default function App() {
               <label>
                 OpenAI voice
                 <select
-                  value={settings.openaiVoice ?? "alloy"}
+                  value={settings.openaiVoice ?? "marin"}
                   onChange={(event) =>
                     void save({ ...settings, openaiVoice: event.target.value })
                   }
@@ -4860,7 +4861,26 @@ export default function App() {
                 </select>
               </label>
               <label>
-                Speech rate
+                OpenAI speed
+                <input
+                  key={"openai-speed-" + legacyPreferencesRevision}
+                  type="number"
+                  min={0.25}
+                  max={4}
+                  step={0.05}
+                  defaultValue={settings.openaiSpeed ?? 1.15}
+                  onBlur={(event) => {
+                    const speed = event.currentTarget.valueAsNumber;
+                    if (speed >= 0.25 && speed <= 4)
+                      void save({
+                        ...settings,
+                        openaiSpeed: Math.round(speed * 100) / 100,
+                      });
+                  }}
+                />
+              </label>
+              <label>
+                Windows speech rate
                 <input
                   key={legacyPreferencesRevision}
                   type="number"

@@ -447,14 +447,18 @@ async fn audio_call(
             }
             let request: SpeechArgs = serde_json::from_value(args)
                 .map_err(|_| "Provide text and an optional WAV or MP3 format.")?;
-            let voice = settings["openaiVoice"].as_str().unwrap_or("alloy");
+            let voice = settings["openaiVoice"].as_str().unwrap_or("marin");
+            let speed = settings["openaiSpeed"]
+                .as_f64()
+                .filter(|speed| (0.25..=4.0).contains(speed))
+                .unwrap_or(1.15) as f32;
             let format = request.format()?;
             let audio = crate::openai_audio::synthesize_formatted(
                 &key,
                 &request.text,
                 "gpt-4o-mini-tts",
                 voice,
-                1.0,
+                speed,
                 format,
                 stop,
             )

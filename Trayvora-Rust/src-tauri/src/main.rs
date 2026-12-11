@@ -104,6 +104,8 @@ struct Settings {
     speech_backend: SpeechBackend,
     openai_transcription_model: String,
     openai_voice: String,
+    /// OpenAI speed multiplier, separate from the Windows voice rate (C# PlaybackOptions).
+    openai_speed: f32,
     speech_rate: i32,
     openai_question_model: String,
     allow_audio_mcp: bool,
@@ -127,7 +129,8 @@ impl Default for Settings {
             transcription_backend: TranscriptionBackend::Whisper,
             speech_backend: SpeechBackend::Windows,
             openai_transcription_model: "gpt-4o-mini-transcribe".into(),
-            openai_voice: "alloy".into(),
+            openai_voice: "marin".into(),
+            openai_speed: 1.15,
             speech_rate: 0,
             openai_question_model: openai_questions::DEFAULT_MODEL.into(),
             allow_audio_mcp: false,
@@ -426,6 +429,9 @@ fn save_settings(engine: AppState<'_>, settings: Settings) -> Result<Settings, S
     }
     if !(-10..=10).contains(&settings.speech_rate) {
         return Err("Set a playback rate between -10 and 10.".into());
+    }
+    if !settings.openai_speed.is_finite() || !(0.25..=4.0).contains(&settings.openai_speed) {
+        return Err("Set an OpenAI speed between 0.25 and 4.".into());
     }
     if settings.openai_question_model.is_empty()
         || settings.openai_question_model.len() > 100
@@ -1981,7 +1987,7 @@ async fn synthesize_speech(
                 text,
                 "gpt-4o-mini-tts",
                 &settings.openai_voice,
-                1.0 + (rate as f32) * 0.075,
+                settings.openai_speed,
                 stop,
             )
             .await
@@ -2009,19 +2015,40 @@ async fn export_speech_file(
     let rate = settings.speech_rate;
     let mut stop = start_audio(&engine)?;
     let result = async {
+        // OpenAI reads at most 4096 characters per request: longer text is generated in pieces
+        // split at sentence ends and joined into one file (C# TextToAudioView).
+        let pieces = audio_files::split_speech(&text, OPENAI_SPEECH_PIECE);
         let bytes = match (settings.speech_backend, format) {
-            (SpeechBackend::OpenAi, SpeechFormat::Mp3) => {
+            (SpeechBackend::OpenAi, SpeechFormat::Mp3) if pieces.len() <= 1 => {
                 let key = secret::get(&engine.data_root)?;
                 openai_audio::synthesize_formatted(
                     &key,
                     &text,
                     "gpt-4o-mini-tts",
                     &settings.openai_voice,
-                    1.0 + (rate as f32) * 0.075,
+                    settings.openai_speed,
                     format,
                     &mut stop,
                 )
                 .await?
+            }
+            (SpeechBackend::OpenAi, format) => {
+                let mut clips = Vec::with_capacity(pieces.len());
+                for piece in &pieces {
+                    if *stop.borrow() {
+                        return Err("Speech cancelled.".into());
+                    }
+                    clips.push(synthesize_speech(&engine, &settings, piece, rate, &mut stop).await?);
+                }
+                let wav = tauri::async_runtime::spawn_blocking(move || audio_files::join_wav(&clips))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                match format {
+                    SpeechFormat::Wav => wav,
+                    SpeechFormat::Mp3 => {
+                        windows_speech::encode_mp3(&engine.data_root, wav, stop.clone()).await?
+                    }
+                }
             }
             (_, format) => {
                 let wav = synthesize_speech(&engine, &settings, &text, rate, &mut stop).await?;
@@ -2061,6 +2088,8 @@ async fn export_speech_file(
     result
 }
 
+const OPENAI_SPEECH_PIECE: usize = 4000;
+
 async fn play_speech(engine: &Engine, text: &str, rate: Option<i32>) -> Result<(), String> {
     speech_with_scope(engine, text, rate, None).await
 }
@@ -2086,28 +2115,16 @@ async fn speech_with_scope(
     let result = async {
         let playback = audio_playback::load_settings(&engine.data_root)?;
         let limit = if matches!(settings.speech_backend, SpeechBackend::OpenAi) {
-            3900
+            OPENAI_SPEECH_PIECE
         } else {
             30_000
         };
-        let mut remaining = text.trim();
-        while !remaining.is_empty() && !*stop.borrow() {
-            let end = remaining
-                .char_indices()
-                .nth(limit)
-                .map_or(remaining.len(), |(index, _)| index);
-            let split = if end < remaining.len() {
-                remaining[..end]
-                    .rfind(char::is_whitespace)
-                    .filter(|&i| i > end / 2)
-                    .unwrap_or(end)
-            } else {
-                end
-            };
-            let (part, rest) = remaining.split_at(split);
-            let wav = synthesize_speech(engine, &settings, part, rate, &mut stop).await?;
+        for part in audio_files::split_speech(text, limit) {
+            if *stop.borrow() {
+                break;
+            }
+            let wav = synthesize_speech(engine, &settings, &part, rate, &mut stop).await?;
             audio_playback::play_wav_with_settings(wav, &stop, &playback).await?;
-            remaining = rest.trim_start();
         }
         Ok(())
     }
