@@ -38,6 +38,7 @@ import ShellPreferences, { LegacyStartupNotice } from "./ShellPreferences";
 import WorkLog, { type AgentActivity } from "./WorkLog";
 import VoiceCaptureSettings from "./VoiceCaptureSettings";
 import RoutingPhraseSettings from "./RoutingPhraseSettings";
+import CodexRouteSelect, { type CodexRoute } from "./CodexRouteSelect";
 import PlaybackSettings from "./PlaybackSettings";
 import PortableUpdateDialog from "./PortableUpdateDialog";
 import AppearanceSettings, {
@@ -272,6 +273,7 @@ export default function App() {
     "reply" | "relay" | "discuss"
   >("reply");
   const [discussionRounds, setDiscussionRounds] = useState(5);
+  const [codexRoute, setCodexRoute] = useState<CodexRoute>("auto");
   const [briefOpen, setBriefOpen] = useState(false);
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
@@ -1754,7 +1756,11 @@ export default function App() {
     const room = active;
     const attachmentIds = attachmentSelection.current;
     const selectedVersion = selectVersion.current;
-    const delivery = { next: nextRecipient, rounds: discussionRounds };
+    const delivery = {
+      next: nextRecipient,
+      rounds: discussionRounds,
+      ...(agent === "codex" ? { route: codexRoute } : {}),
+    };
     const expectedDelivery = activeLane?.deliveryId;
     const eventVersion = room ? (eventVersions.current.get(room.id) ?? 0) : 0;
     if (intent === "update") setSteering(true);
@@ -3589,6 +3595,11 @@ export default function App() {
                   )}
                 </>
               )}
+              {agent === "codex" &&
+                !active?.desktopDraft &&
+                !active?.providerSessions?.["codex-desktop"] && (
+                  <CodexRouteSelect value={codexRoute} onChange={setCodexRoute} />
+                )}
               <span className="subtle">Send to</span>
               {["codex", "claude", "both"].map((a) => (
                 <button

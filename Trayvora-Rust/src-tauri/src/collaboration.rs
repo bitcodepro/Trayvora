@@ -40,9 +40,16 @@ pub enum Next {
 pub struct Delivery {
     next: Next,
     rounds: Option<u8>,
+    /// Chosen routing for a message to Trayvora's own Codex (C# VoiceOverlay "Routing").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<crate::request_routing::RequestRoute>,
 }
 
 impl Delivery {
+    pub(crate) fn route(&self) -> crate::request_routing::RequestRoute {
+        self.route.unwrap_or_default()
+    }
+
     pub(crate) fn reply_only(&self) -> bool {
         matches!(self.next, Next::Reply)
     }
@@ -225,7 +232,7 @@ pub struct Plan {
 }
 
 pub fn plan(recipient: &str, delivery: Option<Delivery>) -> Result<Plan, String> {
-    let Delivery { next, rounds } = delivery.unwrap_or_default();
+    let Delivery { next, rounds, .. } = delivery.unwrap_or_default();
     let lead = match recipient {
         "codex" => Agent::Codex,
         "claude" => Agent::Claude,
@@ -294,6 +301,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Discuss,
             rounds: Some(3),
+            route: None,
         };
         assert_eq!(plan_for(explicit.with_default_rounds(7)), 6);
         assert!(Delivery::default().with_default_rounds(7).rounds.is_none());
@@ -306,6 +314,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Relay,
             rounds: None,
+            route: None,
         };
         let resolved = explicit.with_phrase(|| panic!("the explicit route must skip inference"));
         assert!(matches!(resolved.next, Next::Relay));
@@ -317,6 +326,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Relay,
                 rounds: None,
+                route: None,
             }),
         )
         .unwrap();
@@ -332,6 +342,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Discuss,
                 rounds: Some(2),
+                route: None,
             }),
         )
         .unwrap();
@@ -427,12 +438,26 @@ mod tests {
     }
 
     #[test]
+    fn composer_route_reaches_the_delivery_and_defaults_to_automatic() {
+        use crate::request_routing::RequestRoute;
+        let chosen: Delivery =
+            serde_json::from_value(serde_json::json!({"next":"reply","rounds":5,"route":"local-git"}))
+                .unwrap();
+        assert_eq!(chosen.route(), RequestRoute::LocalGit);
+        let saved: Delivery =
+            serde_json::from_value(serde_json::json!({"next":"relay"})).unwrap();
+        assert_eq!(saved.route(), RequestRoute::Auto);
+        assert!(serde_json::to_value(&saved).unwrap().get("route").is_none());
+    }
+
+    #[test]
     fn rejects_an_ambiguous_lead_and_unbounded_rounds() {
         assert!(plan(
             "both",
             Some(Delivery {
                 next: Next::Relay,
-                rounds: None
+                rounds: None,
+                route: None,
             })
         )
         .is_err());
@@ -440,7 +465,8 @@ mod tests {
             "claude",
             Some(Delivery {
                 next: Next::Discuss,
-                rounds: Some(255)
+                rounds: Some(255),
+                route: None,
             })
         )
         .is_err());

@@ -62,6 +62,7 @@ mod providers;
 mod queue;
 mod queue_runtime;
 mod reconciliation;
+mod request_routing;
 mod revqora;
 mod secret;
 mod shell_settings;

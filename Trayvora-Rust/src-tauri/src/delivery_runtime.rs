@@ -2,6 +2,7 @@ use super::{
     claude_binding, claude_cli, codex_desktop, collaboration, current_settings, decision_runtime,
     decisions, lock, message, providers, publish_session, Engine, Settings,
 };
+use crate::request_routing;
 use crate::storage::{self, Session};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -573,6 +574,34 @@ impl Run {
             .as_ref()
             .filter(|_| agent == collaboration::Agent::Codex && previous.is_none());
         let desktop = agent == collaboration::Agent::Codex && (thread.is_some() || session.desktop_draft);
+        // A message to Trayvora's own Codex follows its routing (C# VoiceOverlay.SendAsync).
+        let routed = session
+            .queue
+            .iter()
+            .find(|entry| entry.id == self.entry)
+            .filter(|entry| {
+                entry.recipient == "codex"
+                    && agent == collaboration::Agent::Codex
+                    && !desktop
+                    && previous.is_none()
+            });
+        let route = match routed.map(|entry| {
+            request_routing::resolve(
+                &entry.text,
+                entry.delivery.route(),
+                crate::revqora::executable,
+            )
+        }) {
+            None => request_routing::Resolved::Codex,
+            Some(Ok(route)) => route,
+            Some(Err(error)) => {
+                lock(progress)?.not_sent = true;
+                return Err(error);
+            }
+        };
+        if route == request_routing::Resolved::LocalGit {
+            return self.local_git(turn, session, progress).await;
+        }
         // Codex gets the attachment listing here and the files' content as turn files.
         let original = match codex_files {
             Some((listing, _)) => listing,
@@ -583,6 +612,19 @@ impl Run {
             self.brief.as_deref(),
             previous,
         ));
+        let prompt = match &route {
+            request_routing::Resolved::Revqora(_) => {
+                format!("{}{prompt}", crate::revqora::REQUEST_PREFIX)
+            }
+            _ => prompt,
+        };
+        let prompt = match routed {
+            Some(_) => request_routing::with_local_results(
+                prompt,
+                request_routing::recent_local_results(&session.messages),
+            ),
+            None => prompt,
+        };
         let sender = previous.map_or("user", |(author, _)| author.id());
         let (prompt, turn_files) = self.for_agent(
             agent,
@@ -719,7 +761,10 @@ impl Run {
                     .filter(|file| file.image && providers::exec_image(&file.path))
                     .map(|file| file.path.clone())
                     .collect(),
-                revqora: None,
+                revqora: match route {
+                    request_routing::Resolved::Revqora(path) => Some(path),
+                    _ => None,
+                },
             };
             lock(progress)?.reply.source_workspace = request.workspace.clone();
             if agent == collaboration::Agent::Claude {
@@ -801,6 +846,53 @@ impl Run {
                 providers::run(request, stopped, receive).await
             }
         }
+    }
+
+    /// The direct Git route: the branch and HEAD of the discussion's workspace, read without Codex
+    /// (C# VoiceOverlay.SendAsync with LocalActions.ReadGitHeadAsync).
+    async fn local_git(
+        &self,
+        turn: &Scheduled,
+        session: &Session,
+        progress: &Mutex<Progress>,
+    ) -> Result<providers::ProviderResult, String> {
+        if self.stopped(turn.step.agent) {
+            return Ok(providers::ProviderResult {
+                text: String::new(),
+                session_id: None,
+                cancelled: true,
+            });
+        }
+        let answer = match session.workspace.as_deref() {
+            None => Err("Choose a workspace folder for this discussion first.".to_owned()),
+            Some(folder) => {
+                crate::workspace_actions::read_git_head(std::path::Path::new(folder)).await
+            }
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                lock(progress)?.not_sent = true;
+                return Err(error);
+            }
+        };
+        lock(progress)?.reply.source_workspace = session.workspace.clone();
+        self.receive(
+            turn,
+            None,
+            progress,
+            providers::ProviderEvent {
+                details: None,
+                kind: "activity".into(),
+                text: request_routing::LOCAL_GIT_ACTIVITY.into(),
+                session_id: None,
+            },
+        );
+        Ok(providers::ProviderResult {
+            text: answer,
+            session_id: None,
+            cancelled: false,
+        })
     }
 
     fn persist_desktop_dispatch(
