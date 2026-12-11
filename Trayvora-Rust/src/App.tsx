@@ -1041,7 +1041,10 @@ export default function App() {
     setCommandDismissed(true);
   }
 
-  async function startConsole(provider: AccountAgent, receipt?: string) {
+  async function startConsole(
+    provider: AccountAgent | "powershell",
+    receipt?: string,
+  ) {
     if (consoleLock.current) return;
     consoleLock.current = true;
     setConsoleStarting(true);
@@ -3132,6 +3135,16 @@ export default function App() {
                 >
                   <Terminal size={16} />{" "}
                   {consoleStarting ? "Opening…" : "Open interactive console"}
+                </button>
+              )}
+              {composerMode !== "chat" && (
+                <button
+                  type="button"
+                  title="Plain PowerShell in this discussion's workspace"
+                  onClick={() => void startConsole("powershell")}
+                  disabled={consoleStarting}
+                >
+                  <Terminal size={16} /> PowerShell
                 </button>
               )}
               {displayedConsole && !consoleVisible && (
