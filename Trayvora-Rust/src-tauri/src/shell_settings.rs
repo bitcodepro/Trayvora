@@ -89,7 +89,10 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = crate::storage::Store::new(folder.path().to_owned()).unwrap();
         store.save_settings(&json!({"theme":"light"})).unwrap();
-        assert_eq!(discussion_rounds(&store.load_settings().unwrap()), DEFAULT_ROUNDS);
+        assert_eq!(
+            discussion_rounds(&store.load_settings().unwrap()),
+            DEFAULT_ROUNDS
+        );
         assert!(save_rounds(folder.path(), 0).is_err());
         assert!(save_rounds(folder.path(), 11).is_err());
         save_rounds(folder.path(), 3).unwrap();
@@ -104,7 +107,10 @@ mod tests {
                 discussion_rounds: 3
             }
         );
-        assert_eq!(discussion_rounds(&json!({"discussionRounds": 40})), MAX_ROUNDS);
+        assert_eq!(
+            discussion_rounds(&json!({"discussionRounds": 40})),
+            MAX_ROUNDS
+        );
         assert_eq!(ui_language(&json!({"uiLanguage": "xx"})), "en");
     }
 }

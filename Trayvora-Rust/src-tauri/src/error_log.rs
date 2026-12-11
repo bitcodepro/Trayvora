@@ -157,7 +157,11 @@ pub(crate) fn write_kind(
             .map(|context| clip(&redact(context), MAX_FIELD)),
         kind: clip(kind, 100),
         details: clip(
-            &redact(if details.is_empty() { &message } else { details }),
+            &redact(if details.is_empty() {
+                &message
+            } else {
+                details
+            }),
             MAX_DETAILS,
         ),
         message,
@@ -180,7 +184,10 @@ fn append(root: &Path, entry: &ErrorEntry) -> std::io::Result<()> {
     let now = now_ms();
     let due = {
         let mut pruned = PRUNED.lock().unwrap_or_else(|poison| poison.into_inner());
-        let last = pruned.get_or_insert_with(HashMap::new).entry(root.to_owned()).or_insert(0);
+        let last = pruned
+            .get_or_insert_with(HashMap::new)
+            .entry(root.to_owned())
+            .or_insert(0);
         now.saturating_sub(*last) > PRUNE_EVERY
     };
     if due {
@@ -326,7 +333,10 @@ pub(crate) fn install_panic_hook(root: PathBuf) {
             .location()
             .map(|place| format!("{}:{}", place.file(), place.line()))
             .unwrap_or_default();
-        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
         let details = format!(
             "{message}\nat {location} (thread {thread})\n\n{}",
             std::backtrace::Backtrace::force_capture()
@@ -393,7 +403,10 @@ mod tests {
         };
         fs::write(
             &path,
-            format!("{}\n{{ damaged line\n", serde_json::to_string(&old).unwrap()),
+            format!(
+                "{}\n{{ damaged line\n",
+                serde_json::to_string(&old).unwrap()
+            ),
         )
         .unwrap();
 

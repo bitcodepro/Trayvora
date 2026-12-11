@@ -29,7 +29,12 @@ pub(crate) fn workspaces_root() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("USERPROFILE")
                 .filter(|home| !home.is_empty())
-                .map(|home| PathBuf::from(home).join("Documents").join("Codex").join("workspaces"))
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join("Documents")
+                        .join("Codex")
+                        .join("workspaces")
+                })
         })
 }
 
@@ -47,7 +52,9 @@ fn collect(folder: &Path, files: &mut Vec<(SystemTime, PathBuf)>, depth: usize) 
         return;
     };
     for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         if kind.is_dir() && depth < 6 {
             collect(&path, files, depth + 1);
@@ -75,9 +82,14 @@ pub(crate) fn from_sessions(sessions: &Path) -> Option<PathBuf> {
     collect(sessions, &mut files, 0);
     files.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, file) in files.into_iter().take(RECENT_SESSIONS) {
-        let Ok(handle) = fs::File::open(&file) else { continue };
+        let Ok(handle) = fs::File::open(&file) else {
+            continue;
+        };
         let mut first = String::new();
-        if BufReader::new(std::io::Read::take(handle, 1024 * 1024)).read_line(&mut first).is_err() {
+        if BufReader::new(std::io::Read::take(handle, 1024 * 1024))
+            .read_line(&mut first)
+            .is_err()
+        {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&first) else {
@@ -117,7 +129,9 @@ pub(crate) fn create_new(root: &Path, day: &str) -> std::io::Result<PathBuf> {
             Err(error) => return Err(error),
         }
     }
-    Err(std::io::Error::other("No free new-chat folder is left for today."))
+    Err(std::io::Error::other(
+        "No free new-chat folder is left for today.",
+    ))
 }
 
 /// Today's local date as yyyy-MM-dd.
@@ -140,7 +154,10 @@ pub(crate) fn today() -> String {
         let mp = (5 * doy + 2) / 153;
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        format!("{:04}-{month:02}-{day:02}", yoe + era * 400 + i64::from(month <= 2))
+        format!(
+            "{:04}-{month:02}-{day:02}",
+            yoe + era * 400 + i64::from(month <= 2)
+        )
     }
 }
 

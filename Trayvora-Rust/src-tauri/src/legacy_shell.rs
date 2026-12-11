@@ -162,7 +162,9 @@ pub(crate) fn load(directory: &Path) -> Result<ShellPlan, String> {
         plan.follow_ide = field(&value, "Enabled").and_then(Value::as_bool);
     }
     for candidate in memory_candidates(&directory) {
-        let Some(folder) = candidate.parent() else { continue };
+        let Some(folder) = candidate.parent() else {
+            continue;
+        };
         if !candidate.exists() {
             continue;
         }
@@ -194,7 +196,8 @@ pub(crate) fn load(directory: &Path) -> Result<ShellPlan, String> {
     }
     for (name, reason) in UNSUPPORTED {
         if directory.join(name).exists() {
-            plan.warnings.push(format!("{name}: not imported, {reason}"));
+            plan.warnings
+                .push(format!("{name}: not imported, {reason}"));
         }
     }
     Ok(plan)
@@ -204,7 +207,11 @@ impl ShellPlan {
     /// Names of the groups this plan would import.
     pub(crate) fn labels(&self) -> Vec<&'static str> {
         let mut labels = Vec::new();
-        if self.templates.as_ref().is_some_and(|items| !items.is_empty()) {
+        if self
+            .templates
+            .as_ref()
+            .is_some_and(|items| !items.is_empty())
+        {
             labels.push("templates");
         }
         if self.key_phrases {
@@ -280,8 +287,8 @@ impl ShellPlan {
             self.warnings.extend(warnings);
         }
         if let Some(history) = self.questions.take() {
-            let current = openai_questions::load(root, openai_questions::Mode::Long)
-                .unwrap_or_default();
+            let current =
+                openai_questions::load(root, openai_questions::Mode::Long).unwrap_or_default();
             if current.exchanges.is_empty() {
                 openai_questions::save(root, openai_questions::Mode::Long, &history)?;
             } else {
@@ -307,7 +314,11 @@ mod tests {
         let settings = app.join("settings");
         fs::create_dir_all(&settings).unwrap();
         fs::create_dir_all(app.join("Memory")).unwrap();
-        fs::write(settings.join("templates.json"), r#"["Review the diff", "  ", "Summarize"]"#).unwrap();
+        fs::write(
+            settings.join("templates.json"),
+            r#"["Review the diff", "  ", "Summarize"]"#,
+        )
+        .unwrap();
         fs::write(
             settings.join("key-phrases.json"),
             r#"{"Forward":["перешли Клоду","send to Codex"],"Discuss":null,"BuiltIn":true}"#,
@@ -319,7 +330,11 @@ mod tests {
         )
         .unwrap();
         fs::write(settings.join("ui-language.json"), r#"{"Language":"uk"}"#).unwrap();
-        fs::write(settings.join("appearance-mcp.json"), r#"{"AllowChanges":true}"#).unwrap();
+        fs::write(
+            settings.join("appearance-mcp.json"),
+            r#"{"AllowChanges":true}"#,
+        )
+        .unwrap();
         fs::write(settings.join("follow-ide.json"), r#"{"Enabled":true}"#).unwrap();
         fs::write(settings.join("explorer-roots.json"), r#"["C:\\Work"]"#).unwrap();
         fs::write(
@@ -346,7 +361,8 @@ mod tests {
             .iter()
             .any(|warning| warning.starts_with("explorer-roots.json: not imported")));
 
-        let merged = plan.merge_settings(json!({"theme":"dark","promptTemplates":["Summarize","Mine"]}));
+        let merged =
+            plan.merge_settings(json!({"theme":"dark","promptTemplates":["Summarize","Mine"]}));
         assert_eq!(merged["theme"], "dark");
         assert_eq!(
             merged["promptTemplates"],
@@ -370,7 +386,10 @@ mod tests {
         // A second import keeps the history that is already here.
         let mut again = load(&settings).unwrap();
         again.apply_files(&data).unwrap();
-        assert!(again.warnings.iter().any(|warning| warning.contains("was kept")));
+        assert!(again
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("was kept")));
     }
 
     #[test]

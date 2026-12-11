@@ -11,6 +11,36 @@ use tauri::{
     AppHandle, Emitter, Manager,
 };
 
+static UKRAINIAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tray labels follow the interface language saved when Trayvora starts.
+fn tr(text: &str) -> String {
+    if !UKRAINIAN.load(std::sync::atomic::Ordering::Relaxed) {
+        return text.to_owned();
+    }
+    match text {
+        "Show Trayvora" => "Показати Trayvora",
+        "Quit Trayvora" => "Вийти з Trayvora",
+        "Hide to tray" => "Сховати в трей",
+        "Record / Stop" => "Записати / Зупинити",
+        "Show floating microphone" => "Показувати плаваючий мікрофон",
+        "Quick questions" => "Швидкі запитання",
+        "Deep questions" => "Глибокі запитання",
+        "Settings…" => "Параметри…",
+        "Accounts…" => "Облікові записи…",
+        "Start with Windows" => "Запускати разом із Windows",
+        "Start with Windows (used by another Trayvora folder)" => {
+            "Запускати разом із Windows (використовує інша папка Trayvora)"
+        }
+        "Updates…" => "Оновлення…",
+        "Stop audio" => "Зупинити аудіо",
+        "Stop everything" => "Зупинити все",
+        "Update available" => "Доступне оновлення",
+        other => other,
+    }
+    .to_owned()
+}
+
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(60);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -36,39 +66,45 @@ pub(crate) fn stop_everything(app: &AppHandle) {
     shortcut_event(app, "cancelled", None);
 }
 
-fn startup_label(status: &Result<crate::autostart::Status, String>) -> (&'static str, bool, bool) {
+fn startup_label(status: &Result<crate::autostart::Status, String>) -> (String, bool, bool) {
     match status {
-        Err(_) => ("Start with Windows", false, false),
+        Err(_) => (tr("Start with Windows"), false, false),
         Ok(status) if status.other_installation() => (
-            "Start with Windows (used by another Trayvora folder)",
+            tr("Start with Windows (used by another Trayvora folder)"),
             false,
             true,
         ),
-        Ok(status) => ("Start with Windows", status.enabled(), true),
+        Ok(status) => (tr("Start with Windows"), status.enabled(), true),
     }
 }
 
 pub(crate) fn configure(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show Trayvora", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Trayvora", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "Hide to tray", true, None::<&str>)?;
-    let record = MenuItem::with_id(app, "record", "Record / Stop", true, None::<&str>)?;
+    if let Ok(settings) = app.state::<Arc<Engine>>().store.load_settings() {
+        UKRAINIAN.store(
+            crate::shell_settings::ui_language(&settings) == "uk",
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let show = MenuItem::with_id(app, "show", tr("Show Trayvora"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr("Quit Trayvora"), true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", tr("Hide to tray"), true, None::<&str>)?;
+    let record = MenuItem::with_id(app, "record", tr("Record / Stop"), true, None::<&str>)?;
     let floating = MenuItem::with_id(
         app,
         "floating",
-        "Show floating microphone",
+        tr("Show floating microphone"),
         true,
         None::<&str>,
     )?;
-    let quick = MenuItem::with_id(app, "quick", "Quick questions", true, None::<&str>)?;
-    let deep = MenuItem::with_id(app, "deep", "Deep questions", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let accounts = MenuItem::with_id(app, "accounts", "Accounts…", true, None::<&str>)?;
+    let quick = MenuItem::with_id(app, "quick", tr("Quick questions"), true, None::<&str>)?;
+    let deep = MenuItem::with_id(app, "deep", tr("Deep questions"), true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", tr("Settings…"), true, None::<&str>)?;
+    let accounts = MenuItem::with_id(app, "accounts", tr("Accounts…"), true, None::<&str>)?;
     let (label, checked, enabled) = startup_label(&crate::autostart::current());
     let startup = CheckMenuItem::with_id(app, "startup", label, enabled, checked, None::<&str>)?;
-    let updates = MenuItem::with_id(app, "updates", "Updates…", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "stop-audio", "Stop audio", true, None::<&str>)?;
-    let stop_all = MenuItem::with_id(app, "stop-all", "Stop everything", false, None::<&str>)?;
+    let updates = MenuItem::with_id(app, "updates", tr("Updates…"), true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "stop-audio", tr("Stop audio"), true, None::<&str>)?;
+    let stop_all = MenuItem::with_id(app, "stop-all", tr("Stop everything"), false, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let separator_end = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
@@ -106,7 +142,10 @@ pub(crate) fn configure(app: &tauri::App) -> tauri::Result<()> {
             "record" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::activity_log::add(crate::activity_log::PRESS_KIND, "Record / Stop from the tray");
+                    crate::activity_log::add(
+                        crate::activity_log::PRESS_KIND,
+                        "Record / Stop from the tray",
+                    );
                     let engine = app.state::<Arc<Engine>>().inner().clone();
                     if let Err(error) =
                         voice_runtime::toggle(&app, &engine, crate::voice_routes::Mode::Dictate)
@@ -205,7 +244,7 @@ fn check_updates(app: AppHandle, item: MenuItem<tauri::Wry>) {
         tokio::time::sleep(UPDATE_FIRST_CHECK).await;
         loop {
             if let Some(version) = available_update(&app).await {
-                let _ = item.set_text(format!("Update available · {version}…"));
+                let _ = item.set_text(format!("{} · {version}…", tr("Update available")));
             }
             tokio::time::sleep(UPDATE_INTERVAL).await;
         }

@@ -33,6 +33,8 @@ import MediaThumbnail from "./MediaThumbnail";
 import SettingsDialog, { type SettingsSection } from "./SettingsDialog";
 import LegacyOrganizerImport from "./LegacyOrganizerImport";
 import LegacyPreferencesImport from "./LegacyPreferencesImport";
+import ShellLogButtons from "./ShellLogs";
+import ShellPreferences, { LegacyStartupNotice } from "./ShellPreferences";
 import WorkLog, { type AgentActivity } from "./WorkLog";
 import VoiceCaptureSettings from "./VoiceCaptureSettings";
 import RoutingPhraseSettings from "./RoutingPhraseSettings";
@@ -316,6 +318,7 @@ export default function App() {
   const [startup, setStartup] = useState<{
     enabled: boolean;
     otherInstallation: boolean;
+    legacyEntry?: boolean;
   } | null>(null);
   const [startupBusy, setStartupBusy] = useState(false);
   useEffect(() => {
@@ -1302,6 +1305,10 @@ export default function App() {
         void openQuestions(payload === "quick" ? "short" : "long");
       if (payload === "settings" || payload === "updates") {
         setSettingsSection(payload === "updates" ? "updates" : undefined);
+        setSettingsOpen(true);
+      }
+      if (payload === "accounts") {
+        setSettingsSection("agentAccounts");
         setSettingsOpen(true);
       }
     });
@@ -2396,6 +2403,7 @@ export default function App() {
         <button type="button" onClick={() => setShowDiagnostics(true)}>
           Diagnostics
         </button>
+        <ShellLogButtons />
         <div className="spacer" />
         <button
           title="Toggle theme"
@@ -4545,6 +4553,10 @@ export default function App() {
                   )}
                 </label>
               )}
+              {startup && (
+                <LegacyStartupNotice status={startup} onChange={setStartup} />
+              )}
+              <ShellPreferences />
               <LegacyPreferencesImport />
               <h3>OpenAI</h3>
               <p className="subtle">

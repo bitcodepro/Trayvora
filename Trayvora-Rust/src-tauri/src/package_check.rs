@@ -40,8 +40,7 @@ fn checks(executable: &Path, report: &mut Map<String, Value>) -> Result<(), Stri
     }
     let data = crate::data_directory()?;
     report.insert("dataDirectory".into(), json!(data));
-    if std::env::var_os("TRAYVORA_RUST_DATA_DIR").is_none()
-        && data != folder.join("trayvora-data")
+    if std::env::var_os("TRAYVORA_RUST_DATA_DIR").is_none() && data != folder.join("trayvora-data")
     {
         return Err("Portable data does not resolve beside the executable.".into());
     }
@@ -84,7 +83,9 @@ fn checks(executable: &Path, report: &mut Map<String, Value>) -> Result<(), Stri
 }
 
 fn report_path() -> Result<PathBuf, String> {
-    let mut args = std::env::args_os().skip_while(|arg| arg != ARGUMENT).skip(1);
+    let mut args = std::env::args_os()
+        .skip_while(|arg| arg != ARGUMENT)
+        .skip(1);
     let path = args
         .next()
         .map(PathBuf::from)

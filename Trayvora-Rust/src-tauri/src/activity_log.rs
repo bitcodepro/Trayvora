@@ -69,7 +69,9 @@ impl ActivityLog {
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, Vec<ActivityEntry>> {
-        self.entries.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Newest first.
@@ -237,7 +239,10 @@ mod tests {
         let entries = log.entries();
         assert_eq!(entries.len(), LIMIT * 4);
         assert_eq!(
-            entries.iter().filter(|entry| entry.kind == PRESS_KIND).count(),
+            entries
+                .iter()
+                .filter(|entry| entry.kind == PRESS_KIND)
+                .count(),
             LIMIT
         );
         assert_eq!(entries.last().unwrap().text, "press 6");
