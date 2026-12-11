@@ -2,10 +2,12 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, SystemTime},
 };
 use tokio::sync::{mpsc, watch};
 const REVISION: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
@@ -142,16 +144,129 @@ fn check_file(path: &Path, model: Model, stop: &watch::Receiver<bool>) -> Result
     }
     Ok(())
 }
+/// Models whose file was verified, by path and (size, modified time), so each file is hashed once.
+static VERIFIED: Mutex<Option<HashMap<PathBuf, (u64, SystemTime)>>> = Mutex::new(None);
+/// Model ids whose file failed verification and should be replaced.
+static FAILED: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+
+fn fingerprint(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// Whether a known model failed its SHA-256 check and should be replaced (C# _modelNeedsReplacement).
+pub fn needs_replacement(id: &str) -> bool {
+    FAILED
+        .lock()
+        .is_ok_and(|failed| failed.as_ref().is_some_and(|set| set.contains(id)))
+}
+
+fn flag(model: Model, failed: bool) {
+    if let Ok(mut set) = FAILED.lock() {
+        let set = set.get_or_insert_with(HashSet::new);
+        if failed {
+            set.insert(model.id);
+        } else {
+            set.remove(model.id);
+        }
+    }
+}
+
+/// Verifies a known Whisper model by size and SHA-256 before it is used (C# WhisperModel.OpenVerified).
+/// A file is hashed once until it changes. Models with other file names were chosen explicitly in
+/// Settings and are used as they are.
+pub async fn verify_before_use(path: &Path, stop: watch::Receiver<bool>) -> Result<(), String> {
+    let Some(model) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| MODELS.iter().find(|m| m.filename.eq_ignore_ascii_case(name)))
+        .copied()
+    else {
+        return Ok(());
+    };
+    let current = fingerprint(path);
+    let cached = VERIFIED
+        .lock()
+        .ok()
+        .and_then(|map| map.as_ref().and_then(|map| map.get(path).copied()));
+    if current.is_some() && cached == current {
+        return Ok(());
+    }
+    let file = path.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || check_file(&file, model, &stop))
+        .await
+        .map_err(|e| format!("Model verification worker failed: {e}"))?;
+    match result {
+        Ok(()) => {
+            flag(model, false);
+            if let (Some(value), Ok(mut map)) = (current, VERIFIED.lock()) {
+                map.get_or_insert_with(HashMap::new).insert(path.to_path_buf(), value);
+            }
+            Ok(())
+        }
+        Err(error) if error.contains("cancelled") => Err(error),
+        Err(_) => {
+            flag(model, true);
+            Err(format!(
+                "The Whisper model {} failed verification and needs to be replaced. Remove it and download it again in Settings → Audio & voice.",
+                model.filename
+            ))
+        }
+    }
+}
+
+/// Free bytes for the current user on the volume that holds `path`.
+#[cfg(windows)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<u16>>();
+    let mut available = 0u64;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            Some(&mut available),
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    Some(available)
+}
+
+#[cfg(not(windows))]
+fn free_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn require_space(available: Option<u64>, model: Model) -> Result<(), String> {
+    match available {
+        Some(free) if free < model.bytes => Err(format!(
+            "Free at least {} MB for this Whisper model.",
+            model.bytes.div_ceil(1_000_000)
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Full hashing is explicit and blocking-worker based, never repeated on each status/render call.
 pub async fn verify(root: &Path, id: &str, stop: watch::Receiver<bool>) -> Result<PathBuf, String> {
     let model = model(id)?;
     directory(root)?;
     let path = root.join(model.filename);
     let result = path.clone();
-    tokio::task::spawn_blocking(move || check_file(&path, model, &stop))
+    let checked = tokio::task::spawn_blocking(move || check_file(&path, model, &stop))
         .await
-        .map_err(|e| format!("Model verification worker failed: {e}"))??;
-    Ok(result)
+        .map_err(|e| format!("Model verification worker failed: {e}"))?;
+    match &checked {
+        Ok(()) => flag(model, false),
+        Err(error) if !error.contains("cancelled") => flag(model, true),
+        Err(_) => {}
+    }
+    checked.map(|()| result)
 }
 async fn cancelled(stop: &mut watch::Receiver<bool>) {
     loop {
@@ -237,6 +352,7 @@ pub async fn download(
     fs::create_dir_all(root)
         .map_err(|e| format!("Could not create local models directory: {e}"))?;
     directory(root)?;
+    require_space(free_space(root), model)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(3600))
@@ -317,6 +433,7 @@ pub async fn download(
     // Hard link is an atomic, same-volume, no-clobber publication. Drop removes the staging name.
     fs::hard_link(&staged.0, &target)
         .map_err(|e| format!("Could not publish model without replacing existing data: {e}"))?;
+    flag(model, false);
     emit(Progress {
         model: id.into(),
         phase: "complete",
@@ -376,6 +493,33 @@ mod tests {
         );
         assert!(!path.exists());
     }
+    #[test]
+    fn download_requires_free_space_for_the_model() {
+        let base = MODELS[0];
+        assert!(require_space(Some(base.bytes - 1), base)
+            .unwrap_err()
+            .contains("148 MB"));
+        assert!(require_space(Some(base.bytes), base).is_ok());
+        assert!(require_space(None, base).is_ok());
+        #[cfg(windows)]
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|free| free > 0));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_model_is_rejected_before_use_and_flagged() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ggml-medium.bin");
+        fs::write(&path, b"damaged").unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let error = verify_before_use(&path, stop.clone()).await.unwrap_err();
+        assert!(error.contains("needs to be replaced"));
+        assert!(needs_replacement("medium"));
+        // A model chosen under another name is used as it is.
+        let custom = root.path().join("custom-model.bin");
+        fs::write(&custom, b"custom").unwrap();
+        assert!(verify_before_use(&custom, stop).await.is_ok());
+    }
+
     #[test]
     fn checksum_rejects_same_size_fake() {
         let root = tempfile::tempdir().unwrap();

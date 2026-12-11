@@ -53,7 +53,15 @@ pub(crate) fn list_whisper_models(engine: AppState<'_>) -> Result<Vec<Row>, Stri
                 id: model.id,
                 filename: model.filename,
                 bytes: model.bytes,
-                state: if verified { "verified" } else { status.state },
+                state: if verified {
+                    "verified"
+                } else if status.state == "unverified"
+                    && whisper_models::needs_replacement(model.id)
+                {
+                    "invalid"
+                } else {
+                    status.state
+                },
             })
         })
         .collect()
