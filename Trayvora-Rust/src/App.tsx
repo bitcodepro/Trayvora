@@ -3355,9 +3355,11 @@ export default function App() {
                       <span>
                         {entry.recipient} · {entry.status}
                       </span>
-                      <span title={entry.text}>
+                      <span>
                         {entry.decisionRoute ? "Decision · " : ""}
-                        {entry.text}
+                        <span title={entry.text} data-i18n-skip>
+                          {entry.text}
+                        </span>
                       </span>
                       {entry.status === "queued" && (
                         <>

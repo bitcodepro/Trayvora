@@ -29,10 +29,12 @@ impl Default for Options {
         fn list(phrases: &[&str]) -> Vec<String> {
             phrases.iter().map(|phrase| (*phrase).to_owned()).collect()
         }
-        // Enabled by default with the examples the C# version shows (RelayPhrases.Examples).
+        // Enabled by default with the examples the C# version shows (RelayPhrases.Examples). The built-in
+        // variations stay off until chosen: their generic verbs ("work with Claude", "send … to Claude API")
+        // also match ordinary requests, which would silently reroute the message and cut text out of it.
         Self {
             enabled: true,
-            built_in: true,
+            built_in: false,
             forward_to_codex: list(&[
                 "передай ответ Кодексу",
                 "then send it to Codex",
@@ -667,7 +669,8 @@ pub(crate) fn import_legacy(
         }
         (codex, claude)
     }
-    let mut options = load(root).unwrap_or_default();
+    // A damaged current file stops the import instead of being replaced by defaults.
+    let mut options = load(root).map_err(|error| format!("Could not read the current routing phrases: {error}"))?;
     let mut warnings = Vec::new();
     if let Some(forward) = forward {
         (options.forward_to_codex, options.forward_to_claude) =
@@ -702,6 +705,32 @@ fn save(root: &Path, options: Options) -> Result<Options, String> {
 mod tests {
     use super::*;
 
+    fn with_built_in() -> Options {
+        Options {
+            built_in: true,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn defaults_leave_ordinary_requests_alone() {
+        // Only the listed phrases apply until the built-in variations are chosen.
+        let options = Options::default();
+        for text in [
+            "Make the plugin work with Claude Desktop",
+            "Write a helper that will send the answer to Claude API",
+            "Check with Codex whether the build passes",
+        ] {
+            assert_eq!(relay(&options, text), None, "{text}");
+            assert_eq!(discussion(&options, text), None, "{text}");
+        }
+        assert_eq!(
+            relay(&options, "Проверь сборку. Перешли Клоду"),
+            Some(("Claude", "Проверь сборку.".to_owned()))
+        );
+        assert_eq!(discussion(&options, "обсуди с Кодексом план"), Some("Codex"));
+    }
+
     /// The relay target and remaining text, as the C# tests express them.
     fn relay(options: &Options, text: &str) -> Option<(&'static str, String)> {
         for (recipient, target) in [("claude", "Codex"), ("codex", "Claude")] {
@@ -721,7 +750,7 @@ mod tests {
 
     #[test]
     fn phrases_anywhere_name_the_agent_to_pass_the_reply_to() {
-        let options = Options::default();
+        let options = with_built_in();
         for (text, target, rest) in [
             ("Проверь сборку. Перешли Клоду", "Claude", "Проверь сборку."),
             ("проверь пожалуйста сборку перешли клоду", "Claude", "проверь пожалуйста сборку"),
@@ -757,7 +786,7 @@ mod tests {
 
     #[test]
     fn ordinary_text_is_not_a_relay_request() {
-        let options = Options::default();
+        let options = with_built_in();
         for text in [
             "Перешли Клоду",
             "Claude уже знает про это",
@@ -774,7 +803,7 @@ mod tests {
 
     #[test]
     fn every_shown_example_is_recognized() {
-        let options = Options::default();
+        let options = with_built_in();
         for example in [
             "перешли Клоду",
             "передай ответ Кодексу",
@@ -825,7 +854,7 @@ mod tests {
 
     #[test]
     fn discuss_phrases_name_the_partner() {
-        let options = Options::default();
+        let options = with_built_in();
         for (text, partner) in [
             ("Найди класс Client, посмотри поля и обсуди с Кодексом, как лучше решить эту задачу", "Codex"),
             ("Найди класс Client и обсуди с Клодом решение", "Claude"),
@@ -903,12 +932,12 @@ mod tests {
         assert!(options.enabled);
         assert_eq!(options.forward_to_claude, ["перешли Клоду"]);
         assert_eq!(options.forward_to_codex, ["send to Codex"]);
-        assert_eq!(options.discuss_with_codex, Options::default().discuss_with_codex);
+        assert_eq!(options.discuss_with_codex, with_built_in().discuss_with_codex);
     }
 
     #[test]
     fn requires_enabled_rules_and_the_other_agent() {
-        let mut options = Options::default();
+        let mut options = with_built_in();
         assert!(options.enabled && options.built_in);
         assert!(matches!(
             options.detect("codex", "Проверь сборку и ОБСУДИ с  Клодом."),
@@ -932,7 +961,7 @@ mod tests {
         let mut options = Options {
             built_in: false,
             forward_to_claude: vec!["review  with Claude".into(), "REVIEW with Claude".into()],
-            ..Options::default()
+            ..with_built_in()
         }
         .normalized()
         .unwrap();
@@ -990,7 +1019,7 @@ mod tests {
         assert!(load(root).unwrap().enabled);
         let options = Options {
             built_in: false,
-            ..Options::default()
+            ..with_built_in()
         };
         assert_eq!(save(root, options.clone()).unwrap(), options);
         assert_eq!(load(root).unwrap(), options);
@@ -1004,8 +1033,8 @@ mod tests {
         };
         assert!(save(root, invalid).is_err());
         assert_eq!(load(root).unwrap(), options);
-        // Settings saved before the built-in switch existed keep the built-in variations on.
+        // Settings saved before the built-in switch existed matched only the listed phrases, and still do.
         std::fs::write(root.join(FILE), r#"{"enabled":true}"#).unwrap();
-        assert!(load(root).unwrap().built_in);
+        assert!(!load(root).unwrap().built_in);
     }
 }

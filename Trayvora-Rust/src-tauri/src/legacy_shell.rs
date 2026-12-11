@@ -288,7 +288,9 @@ impl ShellPlan {
         }
         if let Some(history) = self.questions.take() {
             let current =
-                openai_questions::load(root, openai_questions::Mode::Long).unwrap_or_default();
+                openai_questions::load(root, openai_questions::Mode::Long).map_err(|error| {
+                    format!("Could not read the current Deep question history: {error}")
+                })?;
             if current.exchanges.is_empty() {
                 openai_questions::save(root, openai_questions::Mode::Long, &history)?;
             } else {

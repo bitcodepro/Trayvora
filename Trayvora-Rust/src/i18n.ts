@@ -25,6 +25,10 @@ const skip = [
   "code",
   "textarea",
   "[contenteditable]",
+  // Names the user or an agent chose: discussion titles, file names, agent step labels.
+  ".discussion-tree-name",
+  ".workspace-entry-label",
+  ".work-log-step-label",
   "[data-i18n-skip]",
 ].join(",");
 
@@ -62,6 +66,8 @@ function translateText(node: Text) {
 function translateAttributes(element: Element) {
   // The element's own placeholder or tooltip is translated; anything inside user or agent content is not.
   if (element.parentElement?.closest(skip)) return;
+  // An element marked as user content keeps its tooltip too (for example a queued message's full text).
+  if (element.hasAttribute("data-i18n-skip")) return;
   for (const name of attributes) {
     const value = element.getAttribute(name);
     if (value === null) continue;

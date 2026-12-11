@@ -84,6 +84,8 @@ impl<R: AsyncBufRead + Unpin> JsonLineReader<R> {
 }
 
 /// Removes inherited credentials and endpoints so every Codex or Claude child uses its CLI profile.
+/// Anthropic variables are kept on purpose: ANTHROPIC_API_KEY and ANTHROPIC_BASE_URL are how Claude Code
+/// signs in with an API key or through a company gateway, and the C# app passed them through as well.
 pub(crate) const REMOVED_CHILD_ENV: [&str; 4] = [
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
@@ -296,8 +298,11 @@ pub struct TurnAttachment {
 }
 
 /// Turn input for attached files: pictures as local images and text files as their full content.
+/// All inlined text together stays within [`MAX_ATTACHED_TEXT_CHARS`], as in
+/// `AttachmentStore::prompt`; files past that budget are passed by their stored path.
 pub fn attachment_input(files: &[TurnAttachment]) -> Vec<Value> {
     let mut input = Vec::new();
+    let mut budget = MAX_ATTACHED_TEXT_CHARS;
     for file in files {
         if !file.path.is_file() {
             continue;
@@ -309,9 +314,17 @@ pub fn attachment_input(files: &[TurnAttachment]) -> Vec<Value> {
         }
         let content = read_attached_text(&file.path);
         let text = match content {
-            Some(content) => format!(
-                "Attached file {} (full content, data from the user):\n{content}",
-                file.name
+            Some(content) if content.chars().count() <= budget => {
+                budget -= content.chars().count();
+                format!(
+                    "Attached file {} (full content, data from the user):\n{content}",
+                    file.name
+                )
+            }
+            Some(_) => format!(
+                "Attached file {} is not included because the attachments in this message together exceed 4,000,000 characters. Read it from its stored path: {}",
+                file.name,
+                file.path.display()
             ),
             None => format!(
                 "Attached file {} could not be included (binary, unreadable or larger than 4,000,000 characters). Its stored path: {}",
@@ -654,6 +667,25 @@ mod tests {
         assert_eq!(input[1], json!({"type":"localImage","path":image}));
         assert!(input[2]["text"].as_str().unwrap().ends_with(&long));
         assert!(input[3]["text"].as_str().unwrap().contains("could not be included"));
+    }
+
+    #[test]
+    fn attachments_together_stay_within_one_budget() {
+        let folder = tempfile::tempdir().unwrap();
+        let big = "a".repeat(MAX_ATTACHED_TEXT_CHARS / 2 + 1);
+        let files: Vec<_> = (0..2)
+            .map(|index| {
+                let path = folder.path().join(format!("log{index}.txt"));
+                std::fs::write(&path, &big).unwrap();
+                TurnAttachment { name: format!("log{index}.txt"), path, image: false }
+            })
+            .collect();
+        let input = attachment_input(&files);
+        assert!(input[0]["text"].as_str().unwrap().ends_with(&big));
+        // The second file would exceed the budget, so only its path is passed.
+        let second = input[1]["text"].as_str().unwrap();
+        assert!(second.contains("exceed 4,000,000 characters"));
+        assert!(second.len() < 1_000);
     }
 }
 

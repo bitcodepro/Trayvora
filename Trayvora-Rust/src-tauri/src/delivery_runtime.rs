@@ -487,7 +487,7 @@ impl Run {
                             "Codex"
                         }
                     ),
-                    Some(&format!("discussion \"{}\"", session.title)),
+                    Some(&format!("discussion {}", session.id)),
                     &error,
                 );
                 progress.reply.error = Some(error);
@@ -499,7 +499,7 @@ impl Run {
             crate::error_log::write(
                 &self.engine.data_root,
                 "Saving the agent reply",
-                Some(&format!("discussion \"{}\"", session.title)),
+                Some(&format!("discussion {}", session.id)),
                 &error,
             );
             record(&self.engine.data_root, Event::ReplyPersistenceFailed);

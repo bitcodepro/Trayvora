@@ -136,18 +136,31 @@ pub(crate) async fn watch_explorer(
     .map_err(|error| error.to_string())?
 }
 
+/// Stops the watch only for the view that owns it, so a late cleanup from an older view
+/// cannot stop the watch a newer view started. Without an owner, any watch stops.
 #[tauri::command]
-pub(crate) fn unwatch_explorer(id: Option<String>) -> Result<(), String> {
+pub(crate) fn unwatch_explorer(owner: Option<String>) -> Result<(), String> {
     let mut active = ACTIVE.lock().map_err(|_| "Explorer watcher unavailable.")?;
-    if id.is_none() || active.as_ref().map(|watch| &watch.session) == id.as_ref() {
+    if owns(active.as_ref().map(|watch| watch.owner.as_str()), owner.as_deref()) {
         *active = None;
     }
     Ok(())
 }
 
+fn owns(current: Option<&str>, requester: Option<&str>) -> bool {
+    requester.is_none() || current == requester
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_owning_view_stops_the_watch() {
+        assert!(owns(Some("new"), Some("new")));
+        assert!(!owns(Some("new"), Some("old")));
+        assert!(owns(Some("new"), None));
+    }
 
     #[test]
     fn git_internals_count_only_for_status_and_head() {
