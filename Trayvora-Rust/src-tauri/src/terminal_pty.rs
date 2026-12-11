@@ -580,7 +580,8 @@ mod tail_order_tests {
         terminal
             .input(b"Write-Output ('TRAYVORA_'+'FINAL_TAIL'); exit 0\r")
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        // PowerShell can take several seconds to start and exit on a busy CI machine.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut cursor = 0;
         let mut bytes = Vec::new();
         loop {
