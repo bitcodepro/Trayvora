@@ -239,10 +239,18 @@ impl Run {
 
     pub async fn finish(self, initial: Vec<Scheduled>, follow: Vec<collaboration::Step>) {
         use crate::queue::Status;
+        let history = crate::request_history::begin(&self.engine, &self.id, &self.entry);
         let Some(lead) = initial.first() else {
             crate::queue_runtime::finish(
                 &self.app,
                 &self.engine,
+                &self.id,
+                &self.entry,
+                Status::Failed,
+            );
+            crate::request_history::complete(
+                &self.engine,
+                history,
                 &self.id,
                 &self.entry,
                 Status::Failed,
@@ -294,6 +302,13 @@ impl Run {
             status
         };
         crate::queue_runtime::finish(&self.app, &self.engine, &self.id, &self.entry, final_status);
+        crate::request_history::complete(
+            &self.engine,
+            history,
+            &self.id,
+            &self.entry,
+            final_status,
+        );
         if final_status == Status::Complete
             && current_settings(&self.engine).is_ok_and(|settings| settings.notify_replies)
             && self

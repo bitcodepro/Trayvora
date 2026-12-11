@@ -8,6 +8,8 @@ const FILE_LIMIT: u64 = 64 * 1024;
 const SPEECH: &str = "speech.json";
 const SHORTCUTS: &str = "voice-hotkeys.json";
 const PLAYBACK: &str = "playback.json";
+/// Classic's single preview shortcut from before oice-hotkeys.json.
+const HOTKEY: &str = "hotkey.json";
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +52,8 @@ pub(crate) struct LegacyShortcuts {
     pub system_audio: Option<String>,
     pub stop_audio: Option<String>,
     pub anywhere: Option<String>,
+    /// From hotkey.json: the review shortcut only when nothing else sets one.
+    pub review_fallback: Option<String>,
 }
 
 impl LegacyShortcuts {
@@ -63,6 +67,17 @@ impl LegacyShortcuts {
         current.system_audio = self.system_audio.clone().or(current.system_audio);
         current.stop_audio = self.stop_audio.clone().or(current.stop_audio);
         current.anywhere = self.anywhere.clone().or(current.anywhere);
+        if let Some(fallback) = self
+            .review_fallback
+            .as_ref()
+            .filter(|_| current.review.is_none())
+        {
+            let mut candidate = current.clone();
+            candidate.review = Some(fallback.clone());
+            if hotkeys::Shortcuts::parse(&candidate).is_ok() {
+                current = candidate;
+            }
+        }
         current
     }
 }
@@ -114,6 +129,34 @@ pub(crate) fn load(directory: &Path) -> Result<LegacyPreferences, String> {
         };
         if let Err(reason) = result {
             plan.warnings.push(format!("{filename}: {reason}"));
+        }
+    }
+    let hotkey = directory.join(HOTKEY);
+    if !fs::symlink_metadata(&hotkey).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        match legacy_catalog::bounded_json(&hotkey, 4096)
+            .ok()
+            .as_ref()
+            .and_then(single_shortcut)
+        {
+            Some(review) => {
+                plan.shortcuts
+                    .get_or_insert_with(|| LegacyShortcuts {
+                        review: None,
+                        auto_send: None,
+                        send_review: None,
+                        desktop_dictation: None,
+                        quick: None,
+                        deep: None,
+                        system_audio: None,
+                        stop_audio: None,
+                        anywhere: None,
+                        review_fallback: None,
+                    })
+                    .review_fallback = Some(review);
+            }
+            None => plan
+                .warnings
+                .push(format!("{HOTKEY}: expected a supported Classic shortcut.")),
         }
     }
     Ok(plan)
@@ -229,7 +272,25 @@ fn shortcuts(
         system_audio: parsed.system,
         stop_audio: parsed.stop_audio,
         anywhere: parsed.anywhere,
+        review_fallback: None,
     }))
+}
+
+/// Classic's hotkey.json: `{"Version":1,"Shortcut":{"Modifiers":6,"Key":90}}`. Classic used it as the
+/// preview shortcut while oice-hotkeys.json did not exist yet.
+fn single_shortcut(value: &Value) -> Option<String> {
+    let shortcut = value
+        .get("Shortcut")
+        .filter(|_| value["Version"].as_i64() == Some(1))?;
+    let modifiers = shortcut.get("Modifiers")?.as_u64()?;
+    let key = shortcut.get("Key")?.as_u64()?;
+    // Ctrl, Alt or Win is required unless the key is F1–F24, as in Classic.
+    if modifiers & 11 == 0 && !(0x70..=0x87).contains(&key) {
+        return None;
+    }
+    voice_preferences::Shortcuts::from_legacy(&serde_json::json!({ "Preview": shortcut }))
+        .ok()?
+        .review
 }
 
 fn playback(value: &Value, warnings: &mut Vec<String>) -> Option<LegacyPlayback> {
@@ -423,5 +484,62 @@ mod tests {
             .warnings
             .iter()
             .all(|warning| !warning.contains("fixture-")));
+    }
+
+    #[test]
+    fn single_classic_shortcut_sets_review_only_when_nothing_else_does() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(HOTKEY),
+            json!({"Version": 1, "Shortcut": {"Modifiers": 6, "Key": 90}}).to_string(),
+        )
+        .unwrap();
+        let plan = load(temp.path()).unwrap();
+        assert!(plan.warnings.is_empty());
+        let shortcuts = plan.shortcuts.unwrap();
+        assert!(shortcuts.review.is_none());
+        let classic = shortcuts.review_fallback.clone();
+        assert!(classic.as_deref().is_some_and(|key| key.contains('Z')));
+        assert_eq!(
+            shortcuts.merge(hotkeys::Preferences::default()).review,
+            classic
+        );
+        let kept = shortcuts.merge(hotkeys::Preferences {
+            review: Some("Ctrl+F6".into()),
+            ..Default::default()
+        });
+        assert_eq!(kept.review.as_deref(), Some("Ctrl+F6"));
+        // A shortcut already used for another action is not taken.
+        let taken = shortcuts.merge(hotkeys::Preferences {
+            auto_send: classic.clone(),
+            ..Default::default()
+        });
+        assert!(taken.review.is_none());
+
+        // voice-hotkeys.json replaced hotkey.json in Classic: its preview shortcut wins.
+        fs::write(
+            temp.path().join(SHORTCUTS),
+            json!({"Preview": {"Modifiers": 2, "Key": 117}}).to_string(),
+        )
+        .unwrap();
+        let newer = load(temp.path()).unwrap().shortcuts.unwrap();
+        assert!(newer
+            .review
+            .as_deref()
+            .is_some_and(|key| key.contains("F6")));
+        assert_eq!(
+            newer.merge(hotkeys::Preferences::default()).review,
+            newer.review
+        );
+
+        fs::remove_file(temp.path().join(SHORTCUTS)).unwrap();
+        fs::write(
+            temp.path().join(HOTKEY),
+            json!({"Version": 1, "Shortcut": {"Modifiers": 4, "Key": 90}}).to_string(),
+        )
+        .unwrap();
+        let invalid = load(temp.path()).unwrap();
+        assert!(invalid.shortcuts.is_none());
+        assert!(invalid.warnings[0].starts_with("hotkey.json"));
     }
 }

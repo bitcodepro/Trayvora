@@ -1,6 +1,6 @@
 use crate::{
-    audio_playback, configured_shortcuts, hotkeys, legacy_appearance, legacy_preferences,
-    legacy_shell, lock,
+    audio_playback, configured_shortcuts, hotkeys, legacy_appearance, legacy_links,
+    legacy_preferences, legacy_shell, lock,
     mcp, secret, voice_preferences, AppState,
 };
 use serde::Serialize;
@@ -197,6 +197,9 @@ pub(crate) async fn import_legacy_preferences(
         let mut shell = legacy_shell::load(&directory)?;
         imported.extend(shell.labels());
         plan.warnings.append(&mut shell.warnings);
+        let mut links = legacy_links::load(&directory);
+        imported.extend(links.labels());
+        plan.warnings.append(&mut links.warnings);
         if imported.is_empty() {
             return Err(plan
                 .warnings
@@ -237,6 +240,7 @@ pub(crate) async fn import_legacy_preferences(
                     stored = merge_appearance(stored, appearance)?;
                 }
                 stored = shell.merge_settings(stored);
+                stored = links.merge_settings(stored);
                 if let Some(shortcuts) = &shortcuts {
                     stored["shortcuts"] =
                         serde_json::to_value(shortcuts).map_err(|e| e.to_string())?;
@@ -260,6 +264,15 @@ pub(crate) async fn import_legacy_preferences(
             shell.warnings.push(error);
         }
         plan.warnings.append(&mut shell.warnings);
+        match links.apply(&engine.store, &engine.data_root) {
+            Ok(created) => {
+                for session in &created {
+                    crate::publish_session(&app, session);
+                }
+            }
+            Err(error) => links.warnings.push(error),
+        }
+        plan.warnings.append(&mut links.warnings);
         if needs_key && !secret::configured(&engine.data_root) {
             plan.warnings.push(
                 "Add an OpenAI API key here to use the imported OpenAI audio settings.".into(),

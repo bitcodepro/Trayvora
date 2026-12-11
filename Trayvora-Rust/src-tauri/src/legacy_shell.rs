@@ -1,6 +1,7 @@
 //! Read-only import plan for Trayvora Classic's templates, routing phrases, discussion options,
-//! interface language, MCP appearance access, IDE following and deep question memory.
-use crate::{key_phrases, legacy_catalog, openai_questions};
+//! interface language, MCP appearance access, IDE following, deep question memory, the global
+//! Explorer folders and the request history database.
+use crate::{key_phrases, legacy_catalog, openai_questions, request_history, shared_explorer};
 use serde_json::{json, Value};
 use std::{
     io::ErrorKind,
@@ -12,34 +13,6 @@ const LARGE: u64 = 2 * 1024 * 1024;
 const MEMORY: u64 = 16 * 1024 * 1024;
 const MAX_TEMPLATES: usize = 40;
 const MAX_TEMPLATE_BYTES: usize = 32 * 1024;
-
-/// Classic files that have no equivalent here, with the reason shown to the user.
-const UNSUPPORTED: [(&str, &str); 6] = [
-    (
-        "explorer-roots.json",
-        "Classic explorer folders are global; here each discussion keeps its own folders in Files.",
-    ),
-    (
-        "desktop-chat.json",
-        "the shared Codex Desktop chat target is chosen per discussion here.",
-    ),
-    (
-        "claude-route.json",
-        "Claude chats are linked per discussion here.",
-    ),
-    (
-        "codex-pending-chats.json",
-        "pending Codex Desktop chats are recorded per discussion here.",
-    ),
-    (
-        "hotkey.json",
-        "the single Classic shortcut was replaced by the voice shortcuts.",
-    ),
-    (
-        "history",
-        "the Classic request history database is not imported; each discussion keeps its own history.",
-    ),
-];
 
 #[derive(Default)]
 pub(crate) struct ShellPlan {
@@ -53,6 +26,8 @@ pub(crate) struct ShellPlan {
     pub appearance_mcp: Option<bool>,
     pub follow_ide: Option<bool>,
     pub questions: Option<openai_questions::History>,
+    pub explorer_roots: Option<Vec<String>>,
+    pub history: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -194,12 +169,14 @@ pub(crate) fn load(directory: &Path) -> Result<ShellPlan, String> {
         }
         break;
     }
-    for (name, reason) in UNSUPPORTED {
-        if directory.join(name).exists() {
-            plan.warnings
-                .push(format!("{name}: not imported, {reason}"));
+    if let Some(value) = read(&directory, "explorer-roots.json", SMALL, warnings) {
+        match strings(&value) {
+            Some(paths) if !paths.is_empty() => plan.explorer_roots = Some(paths),
+            Some(_) => {}
+            None => warnings.push("explorer-roots.json: expected a list of folders.".into()),
         }
     }
+    plan.history = request_history::classic_folder(&directory);
     Ok(plan)
 }
 
@@ -231,6 +208,12 @@ impl ShellPlan {
         }
         if self.questions.is_some() {
             labels.push("deep question history");
+        }
+        if self.explorer_roots.is_some() {
+            labels.push("Explorer folders");
+        }
+        if self.history.is_some() {
+            labels.push("request history");
         }
         labels
     }
@@ -279,8 +262,24 @@ impl ShellPlan {
         stored
     }
 
-    /// Writes the routing phrases and the deep question memory (only into an empty history).
+    /// Writes the routing phrases, the deep question memory (only into an empty history), the
+    /// shared Explorer folders and the Classic request history.
     pub(crate) fn apply_files(&mut self, root: &Path) -> Result<(), String> {
+        if let Some(paths) = self.explorer_roots.take() {
+            match shared_explorer::import(root, &paths) {
+                Ok(warnings) => self.warnings.extend(warnings),
+                Err(error) => self.warnings.push(format!(
+                    "explorer-roots.json: could not save the folders: {error}"
+                )),
+            }
+        }
+        if let Some(folder) = self.history.take() {
+            match request_history::shared(root).and_then(|history| history.import_classic(&folder))
+            {
+                Ok(_) => {}
+                Err(error) => self.warnings.push(error),
+            }
+        }
         if self.key_phrases {
             let warnings =
                 key_phrases::import_legacy(root, self.forward.take(), self.discuss.take())?;
@@ -338,7 +337,26 @@ mod tests {
         )
         .unwrap();
         fs::write(settings.join("follow-ide.json"), r#"{"Enabled":true}"#).unwrap();
-        fs::write(settings.join("explorer-roots.json"), r#"["C:\\Work"]"#).unwrap();
+        let work = app.join("Work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            settings.join("explorer-roots.json"),
+            json!([work, app.join("Gone")]).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(app.join("history")).unwrap();
+        {
+            let classic =
+                rusqlite::Connection::open(app.join("history").join("history.db")).unwrap();
+            classic
+                .execute_batch(
+                    "CREATE TABLE requests (id TEXT NOT NULL PRIMARY KEY, started_ms INTEGER NOT NULL,
+                      finished_ms INTEGER, status TEXT NOT NULL, prompt TEXT NOT NULL, answer TEXT NOT NULL, detail TEXT);
+                     INSERT INTO requests VALUES ('6f1c3c1e-8d7e-4a55-9a3c-0d1e2f3a4b5c', 1, 2, 'Completed', 'Q', 'A', NULL);
+                     PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
         fs::write(
             app.join("Memory").join("questions.json"),
             r#"{"Exchanges":[{"Question":"Q1","Answer":"A1"}],"Summary":"Earlier","Summarized":0}"#,
@@ -355,13 +373,12 @@ mod tests {
                 "interface language",
                 "MCP appearance access",
                 "IDE following",
-                "deep question history"
+                "deep question history",
+                "Explorer folders",
+                "request history"
             ]
         );
-        assert!(plan
-            .warnings
-            .iter()
-            .any(|warning| warning.starts_with("explorer-roots.json: not imported")));
+        assert!(plan.warnings.is_empty());
 
         let merged =
             plan.merge_settings(json!({"theme":"dark","promptTemplates":["Summarize","Mine"]}));
@@ -380,6 +397,18 @@ mod tests {
         let data = app.join("data");
         fs::create_dir_all(&data).unwrap();
         plan.apply_files(&data).unwrap();
+        assert_eq!(crate::shared_explorer::load(&data).len(), 1);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Gone") && warning.contains("was skipped")));
+        let imported = request_history::shared(&data)
+            .unwrap()
+            .recent(None)
+            .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].status, request_history::Status::Completed);
+        request_history::close(&data);
         let history = openai_questions::load(&data, openai_questions::Mode::Long).unwrap();
         assert_eq!(history.exchanges[0].answer, "A1");
         assert_eq!(history.summary.as_deref(), Some("Earlier"));
@@ -392,6 +421,15 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("was kept")));
+        assert_eq!(
+            request_history::shared(&data)
+                .unwrap()
+                .recent(None)
+                .unwrap()
+                .len(),
+            1
+        );
+        request_history::close(&data);
     }
 
     #[test]

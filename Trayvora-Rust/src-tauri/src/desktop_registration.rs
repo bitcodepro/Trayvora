@@ -4,7 +4,7 @@
 //! * Codex Desktop lists a chat without a project only if its id is in `projectless-thread-ids` of
 //!   `.codex-global-state.json` in the Codex profile. Codex Desktop rewrites that file while it runs,
 //!   so the id is added only while Codex Desktop is closed; until then it waits in
-//!   `codex-pending-chats.json` in the Trayvora data folder.
+//!   `codex-pending-chats.json` in the Trayvora data folder (see `codex_registry`).
 //! * Claude Desktop's Code tab lists one `local_<id>.json` per session in
 //!   `%LOCALAPPDATA%\Claude-Data\<profile>\claude-code-sessions\<account>\<org>`. The record for a
 //!   chat Trayvora started is copied from the newest existing one, so it has every field Claude
@@ -23,7 +23,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 /// A JSON value that keeps object members in file order, so files of other apps are rewritten
@@ -180,11 +180,7 @@ fn io(error: std::io::Error) -> String {
 // ---------------------------------------------------------------------------------------------
 
 const PROJECTLESS: &str = "projectless-thread-ids";
-const PENDING_FILE: &str = "codex-pending-chats.json";
-/// Same limit as Classic's settings files: a larger pending list is treated as missing.
-const PENDING_MAX_BYTES: usize = 16_384;
 const CODEX_PLACE: &str = "Codex Desktop chat list";
-static CODEX_GATE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn codex_state_file(profile: &Path) -> PathBuf {
     profile.join(".codex-global-state.json")
@@ -276,45 +272,18 @@ fn is_codex_desktop(exe_name: &str, path: impl FnOnce() -> Option<String>) -> bo
 
 /// Lists `thread_id` among Codex Desktop's chats now, or as soon as Codex Desktop is closed.
 /// Returns true if Codex Desktop shows it the next time it starts; false if it waits.
+/// The waiting list is shared with chats imported from Trayvora Classic (`codex_registry`).
 pub(crate) fn register_codex_chat(
     profile: &Path,
     data_root: &Path,
     thread_id: &str,
     running: impl FnOnce() -> bool,
 ) -> bool {
-    {
-        let _gate = CODEX_GATE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let mut pending = read_pending(data_root);
-        if !pending.iter().any(|id| id == thread_id) {
-            pending.push(thread_id.to_owned());
-        }
-        write_pending(data_root, &pending);
+    if let Err(error) = crate::codex_registry::import(data_root, profile, &[thread_id.to_owned()]) {
+        crate::error_log::write(data_root, CODEX_PLACE, None, &error);
     }
-    apply_pending_codex_chats(profile, data_root, running())
+    crate::codex_registry::apply_pending(data_root, running())
 }
-
-/// Adds waiting chats to Codex Desktop's list when it is not running. Returns true when nothing
-/// is left waiting.
-pub(crate) fn apply_pending_codex_chats(profile: &Path, data_root: &Path, running: bool) -> bool {
-    let _gate = CODEX_GATE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let pending = read_pending(data_root);
-    if pending.is_empty() {
-        return true;
-    }
-    if running {
-        return false;
-    }
-    if !add_to_codex_state(&codex_state_file(profile), &pending, data_root) {
-        return false;
-    }
-    write_pending(data_root, &[]);
-    true
-}
-
 /// Adds ids to the projectless list, keeping every other value in the file as it is. False when
 /// the file is missing or cannot be updated; the error, if any, goes to the error log.
 pub(crate) fn add_to_codex_state(file: &Path, ids: &[String], log_root: &Path) -> bool {
@@ -384,55 +353,6 @@ fn suffixed(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-fn pending_file(data_root: &Path) -> PathBuf {
-    data_root.join(PENDING_FILE)
-}
-
-fn read_pending(data_root: &Path) -> Vec<String> {
-    let Ok(bytes) = fs::read(pending_file(data_root)) else {
-        return Vec::new();
-    };
-    if bytes.len() > PENDING_MAX_BYTES {
-        return Vec::new();
-    }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice::<Option<Vec<String>>>(bytes)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
-/// Writes the pending list atomically; a list too large to read back is not written.
-fn write_pending(data_root: &Path, ids: &[String]) {
-    let Ok(bytes) = serde_json::to_vec(ids) else {
-        return;
-    };
-    if bytes.len() > PENDING_MAX_BYTES || fs::create_dir_all(data_root).is_err() {
-        return;
-    }
-    let file = pending_file(data_root);
-    let temporary = suffixed(&file, &format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
-    if fs::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(&temporary, &file);
-    }
-    let _ = fs::remove_file(&temporary);
-}
-
-/// Adds waiting Codex chats every 15 seconds while Trayvora runs, as soon as Codex Desktop is closed.
-pub(crate) fn start_codex_pending_loop(data_root: PathBuf) {
-    if !cfg!(windows) {
-        return;
-    }
-    std::thread::spawn(move || loop {
-        // Nothing waits in most sessions; skip looking at the running processes then.
-        if pending_file(&data_root).exists() {
-            let profile = crate::claude_binding::codex_profile(None);
-            apply_pending_codex_chats(&profile, &data_root, codex_desktop_running());
-        }
-        std::thread::sleep(Duration::from_secs(15));
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -748,37 +668,45 @@ mod tests {
         let data = root.path().join("data");
         fs::create_dir_all(&profile).unwrap();
         let state = codex_state_file(&profile);
-        fs::write(&state, r#"{"projectless-thread-ids":["old"],"other":1}"#).unwrap();
+        let (old, t1, t2) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        fs::write(
+            &state,
+            format!(r#"{{"projectless-thread-ids":["{old}"],"other":1}}"#),
+        )
+        .unwrap();
 
         // Codex Desktop is running: the chat waits and the state is untouched.
-        assert!(!register_codex_chat(&profile, &data, "t1", || true));
-        assert!(!register_codex_chat(&profile, &data, "t1", || true));
-        assert!(!register_codex_chat(&profile, &data, "t2", || true));
-        assert_eq!(
-            read_pending(&data),
-            vec!["t1".to_string(), "t2".to_string()]
-        );
+        assert!(!register_codex_chat(&profile, &data, &t1, || true));
+        assert!(!register_codex_chat(&profile, &data, &t1, || true));
+        assert!(!register_codex_chat(&profile, &data, &t2, || true));
         assert_eq!(
             read(&state)["projectless-thread-ids"],
-            serde_json::json!(["old"])
+            serde_json::json!([old])
         );
-        assert!(!apply_pending_codex_chats(&profile, &data, true));
+        assert!(!crate::codex_registry::apply_pending(&data, true));
 
-        // Once it is closed, every waiting chat is added and the pending list is emptied.
-        assert!(apply_pending_codex_chats(&profile, &data, false));
+        // Once it is closed, every waiting chat is added once and nothing is left waiting.
+        assert!(crate::codex_registry::apply_pending(&data, false));
         assert_eq!(
             read(&state)["projectless-thread-ids"],
-            serde_json::json!(["old", "t1", "t2"])
+            serde_json::json!([old, t1, t2])
         );
         assert_eq!(read(&state)["other"], 1);
-        assert!(read_pending(&data).is_empty());
-        assert!(apply_pending_codex_chats(&profile, &data, true));
+        // Other values keep their order in the file.
+        assert!(fs::read_to_string(&state)
+            .unwrap()
+            .starts_with(r#"{"projectless-thread-ids""#));
+        assert!(crate::codex_registry::apply_pending(&data, true));
 
         // Registering again is idempotent.
-        assert!(register_codex_chat(&profile, &data, "t1", || false));
+        assert!(register_codex_chat(&profile, &data, &t1, || false));
         assert_eq!(
             read(&state)["projectless-thread-ids"],
-            serde_json::json!(["old", "t1", "t2"])
+            serde_json::json!([old, t1, t2])
         );
     }
 
@@ -787,12 +715,18 @@ mod tests {
         let root = temp("trayvora-codexpending-");
         let profile = root.path().join("profile");
         let data = root.path().join("data");
-        assert!(!register_codex_chat(&profile, &data, "t1", || false));
+        let thread = uuid::Uuid::new_v4().to_string();
+        assert!(!register_codex_chat(&profile, &data, &thread, || false));
         assert!(!profile.exists());
-        assert_eq!(read_pending(&data), vec!["t1".to_string()]);
-        // An oversized pending file is ignored like Classic's settings files.
-        fs::write(pending_file(&data), vec![b' '; PENDING_MAX_BYTES + 1]).unwrap();
-        assert!(read_pending(&data).is_empty());
+        // Still waiting: applying again without Codex Desktop's state keeps it.
+        assert!(!crate::codex_registry::apply_pending(&data, false));
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(codex_state_file(&profile), "{}").unwrap();
+        assert!(crate::codex_registry::apply_pending(&data, false));
+        assert_eq!(
+            read(&codex_state_file(&profile))["projectless-thread-ids"],
+            serde_json::json!([thread])
+        );
         let leftovers: Vec<_> = fs::read_dir(&data)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -800,7 +734,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
     }
-
     #[test]
     fn only_the_packaged_codex_desktop_app_counts_as_running() {
         let desktop = || {
