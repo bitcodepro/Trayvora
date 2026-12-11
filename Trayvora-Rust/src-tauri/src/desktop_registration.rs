@@ -1,0 +1,977 @@
+//! Makes chats that Trayvora creates visible in the desktop apps, as Trayvora Classic does
+//! (`DesktopRegistration.cs`).
+//!
+//! * Codex Desktop lists a chat without a project only if its id is in `projectless-thread-ids` of
+//!   `.codex-global-state.json` in the Codex profile. Codex Desktop rewrites that file while it runs,
+//!   so the id is added only while Codex Desktop is closed; until then it waits in
+//!   `codex-pending-chats.json` in the Trayvora data folder.
+//! * Claude Desktop's Code tab lists one `local_<id>.json` per session in
+//!   `%LOCALAPPDATA%\Claude-Data\<profile>\claude-code-sessions\<account>\<org>`. The record for a
+//!   chat Trayvora started is copied from the newest existing one, so it has every field Claude
+//!   Desktop expects.
+//!
+//! Only ids and records are added, never removed. Every other value in those files is kept in its
+//! original order. Nothing is created when the target app's folder or file is missing. Failures go
+//! to the error log and never fail a delivery.
+use serde::{
+    de::{self, MapAccess, SeqAccess, Visitor},
+    ser::{SerializeMap, SerializeSeq},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
+
+/// A JSON value that keeps object members in file order, so files of other apps are rewritten
+/// with only the intended change. Duplicate member names are refused.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        serde_json::from_slice(bytes).map_err(|error| error.to_string())
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Object(members) => members
+                .iter_mut()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    /// Replaces a member in place, or appends it.
+    fn set(&mut self, key: &str, value: Json) {
+        if let Json::Object(members) = self {
+            match members.iter_mut().find(|(name, _)| name == key) {
+                Some((_, slot)) => *slot = value,
+                None => members.push((key.to_owned(), value)),
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Json::Object(members) = self {
+            members.retain(|(name, _)| name != key);
+        }
+    }
+
+    fn string(text: &str) -> Json {
+        Json::String(text.to_owned())
+    }
+
+    fn compact(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|error| error.to_string())
+    }
+}
+
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Json::Null => serializer.serialize_unit(),
+            Json::Bool(value) => serializer.serialize_bool(*value),
+            Json::Number(value) => value.serialize(serializer),
+            Json::String(value) => serializer.serialize_str(value),
+            Json::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Json::Object(members) => {
+                let mut map = serializer.serialize_map(Some(members.len()))?;
+                for (name, value) in members {
+                    map.serialize_entry(name, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JsonVisitor;
+        impl<'de> Visitor<'de> for JsonVisitor {
+            type Value = Json;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_none<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<Json, E> {
+                Ok(Json::Bool(value))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Json, E> {
+                Ok(Json::Number(value.into()))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Json, E> {
+                Ok(Json::Number(value.into()))
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Json, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Json::Number)
+                    .ok_or_else(|| E::custom("invalid number"))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Json, E> {
+                Ok(Json::string(value))
+            }
+            fn visit_string<E>(self, value: String) -> Result<Json, E> {
+                Ok(Json::String(value))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Json::Array(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+                let mut members: Vec<(String, Json)> = Vec::new();
+                let mut names = HashSet::new();
+                while let Some((name, value)) = map.next_entry::<String, Json>()? {
+                    if !names.insert(name.clone()) {
+                        return Err(de::Error::custom(format!("duplicate member \"{name}\"")));
+                    }
+                    members.push((name, value));
+                }
+                Ok(Json::Object(members))
+            }
+        }
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+fn io(error: std::io::Error) -> String {
+    error.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex Desktop
+// ---------------------------------------------------------------------------------------------
+
+const PROJECTLESS: &str = "projectless-thread-ids";
+const PENDING_FILE: &str = "codex-pending-chats.json";
+/// Same limit as Classic's settings files: a larger pending list is treated as missing.
+const PENDING_MAX_BYTES: usize = 16_384;
+const CODEX_PLACE: &str = "Codex Desktop chat list";
+static CODEX_GATE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn codex_state_file(profile: &Path) -> PathBuf {
+    profile.join(".codex-global-state.json")
+}
+
+/// True while the Codex Desktop app (not the codex CLI) is running.
+#[cfg(windows)]
+pub(crate) fn codex_desktop_running() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+
+    /// None when the path cannot be read, as for an elevated process.
+    fn image(pid: u32) -> Option<String> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut text = vec![0u16; 32768];
+            let mut len = text.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, 0, text.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            (ok != 0).then(|| String::from_utf16_lossy(&text[..len as usize]))
+        }
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return false;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = false;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+        if is_codex_desktop(&name, || image(entry.th32ProcessID)) {
+            found = true;
+            break;
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    found
+}
+
+#[cfg(not(windows))]
+pub(crate) fn codex_desktop_running() -> bool {
+    false
+}
+
+/// The Desktop app is `Codex.exe` (the CLI is lower-case `codex.exe`) from the `OpenAI.Codex`
+/// package. A process whose path cannot be read counts as running.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_codex_desktop(exe_name: &str, path: impl FnOnce() -> Option<String>) -> bool {
+    let stem = match exe_name
+        .len()
+        .checked_sub(4)
+        .and_then(|at| Some((at, exe_name.get(at..)?)))
+    {
+        Some((at, extension)) if extension.eq_ignore_ascii_case(".exe") => &exe_name[..at],
+        _ => exe_name,
+    };
+    if stem != "Codex" {
+        return false;
+    }
+    match path() {
+        Some(path) => path.to_lowercase().contains(r"\openai.codex"),
+        None => true,
+    }
+}
+
+/// Lists `thread_id` among Codex Desktop's chats now, or as soon as Codex Desktop is closed.
+/// Returns true if Codex Desktop shows it the next time it starts; false if it waits.
+pub(crate) fn register_codex_chat(
+    profile: &Path,
+    data_root: &Path,
+    thread_id: &str,
+    running: impl FnOnce() -> bool,
+) -> bool {
+    {
+        let _gate = CODEX_GATE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut pending = read_pending(data_root);
+        if !pending.iter().any(|id| id == thread_id) {
+            pending.push(thread_id.to_owned());
+        }
+        write_pending(data_root, &pending);
+    }
+    apply_pending_codex_chats(profile, data_root, running())
+}
+
+/// Adds waiting chats to Codex Desktop's list when it is not running. Returns true when nothing
+/// is left waiting.
+pub(crate) fn apply_pending_codex_chats(profile: &Path, data_root: &Path, running: bool) -> bool {
+    let _gate = CODEX_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let pending = read_pending(data_root);
+    if pending.is_empty() {
+        return true;
+    }
+    if running {
+        return false;
+    }
+    if !add_to_codex_state(&codex_state_file(profile), &pending, data_root) {
+        return false;
+    }
+    write_pending(data_root, &[]);
+    true
+}
+
+/// Adds ids to the projectless list, keeping every other value in the file as it is. False when
+/// the file is missing or cannot be updated; the error, if any, goes to the error log.
+pub(crate) fn add_to_codex_state(file: &Path, ids: &[String], log_root: &Path) -> bool {
+    if !file.is_file() {
+        return false;
+    }
+    match try_add_to_codex_state(file, ids) {
+        Ok(added) => added,
+        Err(error) => {
+            crate::error_log::write(log_root, CODEX_PLACE, None, &error);
+            false
+        }
+    }
+}
+
+/// Ok(false) when the state is valid JSON but not an object.
+fn try_add_to_codex_state(file: &Path, ids: &[String]) -> Result<bool, String> {
+    let mut root = Json::parse(&fs::read(file).map_err(io)?)?;
+    if !matches!(root, Json::Object(_)) {
+        return Ok(false);
+    }
+    if !matches!(root.get(PROJECTLESS), Some(Json::Array(_))) {
+        root.set(PROJECTLESS, Json::Array(Vec::new()));
+    }
+    let Some(Json::Array(list)) = root.get_mut(PROJECTLESS) else {
+        unreachable!("the projectless list was just ensured");
+    };
+    let mut known = HashSet::new();
+    for item in list.iter() {
+        match item {
+            Json::String(id) => {
+                known.insert(id.clone());
+            }
+            Json::Null => {}
+            _ => {
+                return Err(format!(
+                    "\"{PROJECTLESS}\" holds a value that is not a string."
+                ))
+            }
+        }
+    }
+    let mut changed = false;
+    for id in ids {
+        if known.insert(id.clone()) {
+            list.push(Json::string(id));
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(true);
+    }
+    let backup = suffixed(file, ".trayvora-backup");
+    if !backup.exists() {
+        fs::copy(file, &backup).map_err(io)?;
+    }
+    let temporary = suffixed(file, ".trayvora.tmp");
+    let result = fs::write(&temporary, root.compact()?)
+        .and_then(|()| fs::rename(&temporary, file))
+        .map_err(io);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map(|()| true)
+}
+
+fn suffixed(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn pending_file(data_root: &Path) -> PathBuf {
+    data_root.join(PENDING_FILE)
+}
+
+fn read_pending(data_root: &Path) -> Vec<String> {
+    let Ok(bytes) = fs::read(pending_file(data_root)) else {
+        return Vec::new();
+    };
+    if bytes.len() > PENDING_MAX_BYTES {
+        return Vec::new();
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice::<Option<Vec<String>>>(bytes)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Writes the pending list atomically; a list too large to read back is not written.
+fn write_pending(data_root: &Path, ids: &[String]) {
+    let Ok(bytes) = serde_json::to_vec(ids) else {
+        return;
+    };
+    if bytes.len() > PENDING_MAX_BYTES || fs::create_dir_all(data_root).is_err() {
+        return;
+    }
+    let file = pending_file(data_root);
+    let temporary = suffixed(&file, &format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    if fs::write(&temporary, bytes).is_ok() {
+        let _ = fs::rename(&temporary, &file);
+    }
+    let _ = fs::remove_file(&temporary);
+}
+
+/// Adds waiting Codex chats every 15 seconds while Trayvora runs, as soon as Codex Desktop is closed.
+pub(crate) fn start_codex_pending_loop(data_root: PathBuf) {
+    if !cfg!(windows) {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        // Nothing waits in most sessions; skip looking at the running processes then.
+        if pending_file(&data_root).exists() {
+            let profile = crate::claude_binding::codex_profile(None);
+            apply_pending_codex_chats(&profile, &data_root, codex_desktop_running());
+        }
+        std::thread::sleep(Duration::from_secs(15));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Desktop
+// ---------------------------------------------------------------------------------------------
+
+const CLAUDE_PLACE: &str = "Claude Desktop Code tab";
+static CLAUDE_REGISTERED: Mutex<Option<HashSet<uuid::Uuid>>> = Mutex::new(None);
+/// Values in a copied record that describe the template's own turns.
+const TEMPLATE_TURN_KEYS: [&str; 8] = [
+    "postTurnSummary",
+    "postTurnSummaryFor",
+    "lastAssistantUuid",
+    "latestUserFrameAt",
+    "titleTurn",
+    "promptAppendSnapshot",
+    "toolSurfaceSnapshot",
+    "spawnSeed",
+];
+
+/// `%LOCALAPPDATA%`, where Claude Desktop keeps `Claude-Data`.
+pub(crate) fn local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn directories(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(folder).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.file_type().map_err(io)?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Folders holding Claude Desktop session records, newest first.
+fn claude_session_folders(local_app_data: &Path) -> Result<Vec<PathBuf>, String> {
+    let data = local_app_data.join("Claude-Data");
+    if !data.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut folders = Vec::new();
+    for profile in directories(&data)? {
+        let sessions = profile.join("claude-code-sessions");
+        if !sessions.is_dir() {
+            continue;
+        }
+        for account in directories(&sessions)? {
+            folders.extend(directories(&account)?);
+        }
+    }
+    folders.sort_by_key(|folder| std::cmp::Reverse(modified(folder)));
+    Ok(folders)
+}
+
+/// Adds the Claude Code chat `chat_id` that runs in `workspace` to Claude Desktop's Code tab unless
+/// it is already listed. Returns true if it is listed. Nothing is created without Claude Desktop's
+/// session folder and an existing record to copy.
+pub(crate) fn register_claude_chat(
+    chat_id: uuid::Uuid,
+    workspace: &str,
+    local_app_data: &Path,
+    log_root: &Path,
+) -> bool {
+    let mut registered = CLAUDE_REGISTERED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let registered = registered.get_or_insert_with(HashSet::new);
+    if registered.contains(&chat_id) {
+        return true;
+    }
+    match try_register_claude_chat(chat_id, workspace, local_app_data) {
+        Ok(true) => {
+            registered.insert(chat_id);
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            crate::error_log::write(log_root, CLAUDE_PLACE, None, &error);
+            false
+        }
+    }
+}
+
+fn try_register_claude_chat(
+    chat_id: uuid::Uuid,
+    workspace: &str,
+    local_app_data: &Path,
+) -> Result<bool, String> {
+    let Some(folder) = claude_session_folders(local_app_data)?.into_iter().next() else {
+        return Ok(false);
+    };
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&folder).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("local_")
+            && lower.ends_with(".json")
+            && entry.file_type().map_err(io)?.is_file()
+        {
+            records.push(entry.path());
+        }
+    }
+    records.sort_by_key(|file| std::cmp::Reverse(modified(file)));
+    let mut template = None;
+    for file in records {
+        let record = Json::parse(&fs::read(&file).map_err(io)?)?;
+        if !matches!(record, Json::Object(_)) {
+            continue;
+        }
+        match record.get("cliSessionId") {
+            Some(Json::String(id)) => {
+                if uuid::Uuid::parse_str(id).is_ok_and(|known| known == chat_id) {
+                    return Ok(true);
+                }
+            }
+            Some(Json::Null) | None => {}
+            Some(_) => return Err("A Claude Desktop session has a non-text cliSessionId.".into()),
+        }
+        if template.is_none() {
+            template = Some(record);
+        }
+    }
+    let Some(template) = template else {
+        return Ok(false);
+    };
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or_default();
+    let created = claude_record(&template, chat_id, workspace, None, now);
+    let Some(Json::String(session_id)) = created.get("sessionId") else {
+        unreachable!("the record always gets a session id");
+    };
+    let target = folder.join(format!("{session_id}.json"));
+    let temporary = folder.join(format!("{session_id}.json.trayvora.tmp"));
+    let result = fs::write(&temporary, created.compact()?)
+        .and_then(|()| {
+            if target.exists() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "The Claude Desktop session record already exists.",
+                ))
+            } else {
+                fs::rename(&temporary, &target)
+            }
+        })
+        .map_err(io);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map(|()| true)
+}
+
+/// A session record for a chat built from an existing one. A chat without its own title is shown
+/// as `Trayvora · <workspace folder>`.
+fn claude_record(
+    template: &Json,
+    chat_id: uuid::Uuid,
+    workspace: &str,
+    title: Option<&str>,
+    now_ms: u64,
+) -> Json {
+    let mut record = template.clone();
+    let name = Path::new(workspace)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Trayvora".into());
+    let stamp = Json::Number(now_ms.into());
+    let session_id = format!("local_{}", uuid::Uuid::new_v4());
+    record.set("sessionId", Json::String(session_id));
+    record.set("cliSessionId", Json::String(chat_id.to_string()));
+    record.set("cwd", Json::string(workspace));
+    record.set("originCwd", Json::string(workspace));
+    record.set(
+        "folderPlace",
+        Json::Object(vec![
+            ("cwd".into(), Json::string(workspace)),
+            ("realPath".into(), Json::string(workspace)),
+        ]),
+    );
+    record.set("createdAt", stamp.clone());
+    record.set("lastActivityAt", stamp.clone());
+    record.set("lastFocusedAt", stamp.clone());
+    record.set("lastTurnEdgeAt", stamp);
+    record.set("isArchived", Json::Bool(false));
+    let title = match title {
+        Some(title) if !title.starts_with("New Claude chat") => title.to_owned(),
+        _ => format!("Trayvora · {name}"),
+    };
+    record.set("title", Json::String(title));
+    record.set("titleSource", Json::string("user"));
+    for key in ["previousTitles", "gitAnchors", "gitAnchorsLookupOnly"]
+        .into_iter()
+        .chain(TEMPLATE_TURN_KEYS)
+    {
+        record.remove(key);
+    }
+    record.set("completedTurns", Json::Number(1.into()));
+    record
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().unwrap()
+    }
+
+    fn read(file: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn codex_chat_is_added_to_projectless_list_keeping_other_state() {
+        let root = temp("trayvora-codexstate-");
+        let file = root.path().join(".codex-global-state.json");
+        let original =
+            r#"{"projectless-thread-ids":["a"],"pinned-thread-ids":["p"],"x":{"y":1,"b":2.5}}"#;
+        fs::write(&file, original).unwrap();
+        assert!(add_to_codex_state(
+            &file,
+            &["b".into(), "a".into()],
+            root.path()
+        ));
+        let json = read(&file);
+        assert_eq!(
+            json["projectless-thread-ids"],
+            serde_json::json!(["a", "b"])
+        );
+        assert_eq!(json["pinned-thread-ids"], serde_json::json!(["p"]));
+        assert_eq!(json["x"]["y"], 1);
+        // Member order, including nested objects, is kept.
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            r#"{"projectless-thread-ids":["a","b"],"pinned-thread-ids":["p"],"x":{"y":1,"b":2.5}}"#
+        );
+        let backup = suffixed(&file, ".trayvora-backup");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        assert!(!suffixed(&file, ".trayvora.tmp").exists());
+        // The first backup is never replaced.
+        assert!(add_to_codex_state(&file, &["c".into()], root.path()));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        // Missing state means Codex Desktop is not set up in this profile: nothing is created.
+        let missing = root.path().join("missing.json");
+        assert!(!add_to_codex_state(&missing, &["c".into()], root.path()));
+        assert!(!missing.exists());
+        assert!(!crate::error_log::file(root.path()).exists());
+    }
+
+    #[test]
+    fn codex_state_without_list_gets_one_and_unchanged_state_is_not_rewritten() {
+        let root = temp("trayvora-codexstate-");
+        let file = root.path().join(".codex-global-state.json");
+        fs::write(&file, "\u{feff}{\"z\":true,\"projectless-thread-ids\":7}").unwrap();
+        assert!(add_to_codex_state(&file, &["t".into()], root.path()));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            r#"{"z":true,"projectless-thread-ids":["t"]}"#
+        );
+        fs::remove_file(suffixed(&file, ".trayvora-backup")).unwrap();
+        assert!(add_to_codex_state(&file, &["t".into()], root.path()));
+        assert!(!suffixed(&file, ".trayvora-backup").exists());
+    }
+
+    fn file_with(file: &Path, text: &str) -> PathBuf {
+        fs::write(file, text).unwrap();
+        file.to_path_buf()
+    }
+
+    #[test]
+    fn unreadable_codex_state_is_left_alone_and_logged() {
+        let root = temp("trayvora-codexstate-");
+        let file = root.path().join(".codex-global-state.json");
+        assert!(!add_to_codex_state(
+            &file_with(&file, "[1,2]"),
+            &["t".into()],
+            root.path()
+        ));
+        assert!(!crate::error_log::file(root.path()).exists());
+        for broken in [
+            "{not json",
+            r#"{"projectless-thread-ids":[3]}"#,
+            r#"{"a":1,"a":2}"#,
+        ] {
+            fs::write(&file, broken).unwrap();
+            assert!(
+                !add_to_codex_state(&file, &["t".into()], root.path()),
+                "{broken}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+        }
+        assert!(crate::error_log::file(root.path()).exists());
+    }
+
+    #[test]
+    fn pending_codex_chats_wait_while_codex_desktop_runs() {
+        let root = temp("trayvora-codexpending-");
+        let profile = root.path().join("profile");
+        let data = root.path().join("data");
+        fs::create_dir_all(&profile).unwrap();
+        let state = codex_state_file(&profile);
+        fs::write(&state, r#"{"projectless-thread-ids":["old"],"other":1}"#).unwrap();
+
+        // Codex Desktop is running: the chat waits and the state is untouched.
+        assert!(!register_codex_chat(&profile, &data, "t1", || true));
+        assert!(!register_codex_chat(&profile, &data, "t1", || true));
+        assert!(!register_codex_chat(&profile, &data, "t2", || true));
+        assert_eq!(
+            read_pending(&data),
+            vec!["t1".to_string(), "t2".to_string()]
+        );
+        assert_eq!(
+            read(&state)["projectless-thread-ids"],
+            serde_json::json!(["old"])
+        );
+        assert!(!apply_pending_codex_chats(&profile, &data, true));
+
+        // Once it is closed, every waiting chat is added and the pending list is emptied.
+        assert!(apply_pending_codex_chats(&profile, &data, false));
+        assert_eq!(
+            read(&state)["projectless-thread-ids"],
+            serde_json::json!(["old", "t1", "t2"])
+        );
+        assert_eq!(read(&state)["other"], 1);
+        assert!(read_pending(&data).is_empty());
+        assert!(apply_pending_codex_chats(&profile, &data, true));
+
+        // Registering again is idempotent.
+        assert!(register_codex_chat(&profile, &data, "t1", || false));
+        assert_eq!(
+            read(&state)["projectless-thread-ids"],
+            serde_json::json!(["old", "t1", "t2"])
+        );
+    }
+
+    #[test]
+    fn pending_codex_chat_waits_while_codex_desktop_is_not_set_up() {
+        let root = temp("trayvora-codexpending-");
+        let profile = root.path().join("profile");
+        let data = root.path().join("data");
+        assert!(!register_codex_chat(&profile, &data, "t1", || false));
+        assert!(!profile.exists());
+        assert_eq!(read_pending(&data), vec!["t1".to_string()]);
+        // An oversized pending file is ignored like Classic's settings files.
+        fs::write(pending_file(&data), vec![b' '; PENDING_MAX_BYTES + 1]).unwrap();
+        assert!(read_pending(&data).is_empty());
+        let leftovers: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn only_the_packaged_codex_desktop_app_counts_as_running() {
+        let desktop = || {
+            Some(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__abc\app\Codex.exe".to_string(),
+            )
+        };
+        assert!(is_codex_desktop("Codex.exe", desktop));
+        assert!(is_codex_desktop("Codex.EXE", desktop));
+        assert!(is_codex_desktop("Codex.exe", || None));
+        assert!(!is_codex_desktop("codex.exe", desktop));
+        assert!(!is_codex_desktop("Codex.exe", || Some(
+            r"C:\tools\Codex.exe".into()
+        )));
+        assert!(!is_codex_desktop("CodexHelper.exe", desktop));
+    }
+
+    fn claude_folder(root: &Path) -> PathBuf {
+        let folder = root
+            .join("Claude-Data")
+            .join("claude_x")
+            .join("claude-code-sessions")
+            .join("acc")
+            .join("org");
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn local_records(folder: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn claude_desktop_record_is_copied_from_an_existing_session() {
+        let root = temp("trayvora-claudedesktop-");
+        let folder = claude_folder(root.path());
+        let old = folder.join("local_old.json");
+        let old_text = format!(
+            r#"{{"sessionId":"local_old","cliSessionId":"{}","cwd":"C:\\old","model":"m","postTurnSummary":{{}},"title":"Old","previousTitles":["x"],"custom":{{"keep":[1,2]}}}}"#,
+            uuid::Uuid::new_v4()
+        );
+        fs::write(&old, &old_text).unwrap();
+        let chat = uuid::Uuid::new_v4();
+        let workspace = r"D:\CodexData\workspaces\2026-11-16\new-chat";
+        assert!(register_claude_chat(
+            chat,
+            workspace,
+            root.path(),
+            root.path()
+        ));
+        assert!(register_claude_chat(
+            chat,
+            workspace,
+            root.path(),
+            root.path()
+        ));
+        let files = local_records(&folder);
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), old_text);
+        let created_file = files.iter().find(|file| **file != old).unwrap();
+        let created = read(created_file);
+        assert_eq!(created["cliSessionId"], chat.to_string());
+        assert_eq!(created["cwd"], workspace);
+        assert_eq!(created["originCwd"], workspace);
+        assert_eq!(
+            created["folderPlace"],
+            serde_json::json!({"cwd": workspace, "realPath": workspace})
+        );
+        assert_eq!(created["model"], "m");
+        assert_eq!(created["custom"], serde_json::json!({"keep": [1, 2]}));
+        assert!(created.get("postTurnSummary").is_none());
+        assert!(created.get("previousTitles").is_none());
+        assert_eq!(created["title"], "Trayvora · new-chat");
+        assert_eq!(created["titleSource"], "user");
+        assert_eq!(created["isArchived"], false);
+        assert_eq!(created["completedTurns"], 1);
+        assert!(created["createdAt"].as_u64().unwrap() > 0);
+        let session_id = created["sessionId"].as_str().unwrap();
+        assert!(session_id.starts_with("local_"));
+        assert_eq!(
+            created_file.file_name().unwrap().to_string_lossy(),
+            format!("{session_id}.json")
+        );
+        // Template members keep their order; new ones are appended.
+        let text = fs::read_to_string(created_file).unwrap();
+        assert!(text.starts_with(r#"{"sessionId":"local_"#), "{text}");
+        assert!(text.find("\"model\"").unwrap() < text.find("\"custom\"").unwrap());
+    }
+
+    #[test]
+    fn claude_chat_already_listed_after_a_restart_is_not_added_again() {
+        let root = temp("trayvora-claudedesktop-");
+        let folder = claude_folder(root.path());
+        let chat = uuid::Uuid::new_v4();
+        fs::write(
+            folder.join("local_known.json"),
+            format!(
+                r#"{{"sessionId":"local_known","cliSessionId":"{}"}}"#,
+                chat.simple()
+            ),
+        )
+        .unwrap();
+        assert!(register_claude_chat(
+            chat,
+            r"C:\work",
+            root.path(),
+            root.path()
+        ));
+        assert_eq!(local_records(&folder).len(), 1);
+    }
+
+    #[test]
+    fn claude_registration_is_skipped_without_claude_desktop_sessions() {
+        let root = temp("trayvora-claudedesktop-");
+        let chat = uuid::Uuid::new_v4();
+        // No Claude-Data folder at all.
+        assert!(!register_claude_chat(
+            chat,
+            r"C:\work",
+            root.path(),
+            root.path()
+        ));
+        assert!(!root.path().join("Claude-Data").exists());
+        // A session folder without a record to copy.
+        let folder = claude_folder(root.path());
+        fs::write(folder.join("other.json"), "{}").unwrap();
+        assert!(!register_claude_chat(
+            chat,
+            r"C:\work",
+            root.path(),
+            root.path()
+        ));
+        assert_eq!(local_records(&folder).len(), 1);
+        assert!(!crate::error_log::file(root.path()).exists());
+        // An unreadable record is logged and nothing is written.
+        fs::write(folder.join("local_bad.json"), "{broken").unwrap();
+        assert!(!register_claude_chat(
+            chat,
+            r"C:\work",
+            root.path(),
+            root.path()
+        ));
+        assert_eq!(local_records(&folder).len(), 2);
+        assert!(crate::error_log::file(root.path()).exists());
+    }
+
+    #[test]
+    fn claude_record_uses_the_chat_title_or_the_workspace_folder() {
+        let template = Json::parse(br#"{"title":"Old","spawnSeed":1}"#).unwrap();
+        let chat = uuid::Uuid::new_v4();
+        let named = claude_record(&template, chat, r"C:\a\proj", Some("Fix the build"), 5);
+        assert_eq!(named.get("title"), Some(&Json::string("Fix the build")));
+        assert_eq!(named.get("spawnSeed"), None);
+        let fresh = claude_record(
+            &template,
+            chat,
+            r"C:\a\proj",
+            Some("New Claude chat · proj"),
+            5,
+        );
+        assert_eq!(fresh.get("title"), Some(&Json::string("Trayvora · proj")));
+        let root = claude_record(&template, chat, "", None, 5);
+        assert_eq!(
+            root.get("title"),
+            Some(&Json::string("Trayvora · Trayvora"))
+        );
+        assert_eq!(root.get("lastTurnEdgeAt"), Some(&Json::Number(5.into())));
+    }
+}

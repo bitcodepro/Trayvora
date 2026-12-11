@@ -23,6 +23,7 @@ mod command_runtime;
 mod decision_runtime;
 mod decisions;
 mod delivery_runtime;
+mod desktop_registration;
 mod diagnostics;
 mod discussion_folders;
 mod error_log;
@@ -2599,6 +2600,7 @@ fn main() {
                     error_log::write(&data, "Windows power events", None, &error);
                 }
             }
+            desktop_registration::start_codex_pending_loop(data.clone());
             maintain_desktop_settings(
                 app.handle().clone(),
                 app.state::<Arc<Engine>>().inner().clone(),
