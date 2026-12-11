@@ -392,7 +392,7 @@ export function WorkspaceExplorer({
     <div className="workspace-explorer">
       <div className="workspace-actions">
         <div className="workspace-actions-row">
-          <span className="subtle">Workspace folders</span>
+          <span className="subtle">Workspace</span>
           <div className="spacer" />
           <button
             title="Add workspace folder"

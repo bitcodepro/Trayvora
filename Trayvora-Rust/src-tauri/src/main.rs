@@ -113,7 +113,9 @@ struct Settings {
     claude_profile: Option<PathBuf>,
     whisper_path: Option<PathBuf>,
     whisper_model_path: Option<PathBuf>,
+    #[serde(deserialize_with = "pane_width")]
     sessions_width: Option<u16>,
+    #[serde(deserialize_with = "pane_width")]
     files_width: Option<u16>,
     allow_appearance_mcp: bool,
     transcription_backend: TranscriptionBackend,
@@ -156,6 +158,23 @@ impl Default for Settings {
             appearance: serde_json::Value::Null,
         }
     }
+}
+
+/// A dragged splitter measures fractional pixels (262.19…); keep the nearest whole width instead of
+/// refusing the whole settings save.
+fn pane_width<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    value
+        .map(|width| {
+            if width.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&width) {
+                Ok(width.round() as u16)
+            } else {
+                Err(serde::de::Error::custom(
+                    "Panel width is outside the supported range.",
+                ))
+            }
+        })
+        .transpose()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -1099,6 +1118,21 @@ async fn submit_message(
 #[cfg(test)]
 mod composer_tests {
     use super::*;
+
+    #[test]
+    fn dragged_fractional_panel_widths_are_saved_as_whole_pixels() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "sessionsWidth": 262.199951171875,
+            "filesWidth": 300
+        }))
+        .unwrap();
+        assert_eq!(settings.sessions_width, Some(262));
+        assert_eq!(settings.files_width, Some(300));
+        let missing: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(missing.sessions_width, None);
+        let negative = serde_json::from_value::<Settings>(serde_json::json!({"filesWidth": -5}));
+        assert!(negative.is_err());
+    }
 
     #[test]
     fn only_short_single_recipient_replies_can_update_an_active_turn() {
@@ -2654,6 +2688,7 @@ fn main() {
             account_runtime::cancel_account_login,
             account_runtime::account_sign_out,
             claude_binding::set_claude_permissions,
+            claude_binding::set_claude_options,
             get_shortcuts,
             get_voice_capture_settings,
             save_voice_capture_settings,

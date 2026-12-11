@@ -22,8 +22,8 @@ pub enum Command {
     Version,
     CliHelp,
 }
-const EFFORT: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
-const MODELS: &[&str] = &["auto", "haiku", "sonnet", "opus"];
+pub(crate) const EFFORT: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const MODELS: &[&str] = &["auto", "haiku", "sonnet", "opus"];
 
 fn known(agent: &str) -> bool {
     matches!(agent, "codex" | "claude")

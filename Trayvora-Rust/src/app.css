@@ -171,7 +171,7 @@ select {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 24px 32px;
+  padding: 24px 20px;
 }
 .welcome {
   max-width: 700px;
@@ -263,7 +263,7 @@ select {
   flex-grow: 1;
 }
 .composer {
-  margin: 10px 22px 18px;
+  margin: 8px 12px 12px;
   border: 1px solid var(--border-strong);
   background: var(--bg-elev);
   border-radius: 10px;
@@ -449,7 +449,7 @@ textarea {
   border-radius: 6px;
 }
 .notice {
-  margin: 5px 22px;
+  margin: 5px 12px;
   display: flex;
   justify-content: space-between;
 }
@@ -661,6 +661,12 @@ textarea {
 .delivery-select {
   width: auto;
   max-width: 180px;
+  padding: 6px;
+}
+/* Composer pickers size to their text instead of taking a whole row each. */
+.composer-bottom select {
+  width: auto;
+  max-width: 220px;
   padding: 6px;
 }
 .rounds-input {

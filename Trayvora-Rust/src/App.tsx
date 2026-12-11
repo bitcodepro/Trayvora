@@ -138,6 +138,8 @@ type Session = {
   parentRoom?: string;
   claudeRunProfile?: string | null;
   claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
+  claudeModel?: string | null;
+  claudeEffort?: string | null;
   claudeBinding?: {
     profile: string;
     workspace: string;
@@ -2190,7 +2192,9 @@ export default function App() {
         180,
         Math.min(
           600,
-          initial + (event.clientX - startX) * (side === "sessions" ? 1 : -1),
+          Math.round(
+            initial + (event.clientX - startX) * (side === "sessions" ? 1 : -1),
+          ),
         ),
       );
       setPaneWidths((old) => ({ ...old, [side]: width }));
@@ -2217,7 +2221,7 @@ export default function App() {
       180,
       Math.min(
         600,
-        element.getBoundingClientRect().width +
+        Math.round(element.getBoundingClientRect().width) +
           (key === "ArrowRight" ? 16 : -16) * (side === "sessions" ? 1 : -1),
       ),
     );
@@ -3498,6 +3502,56 @@ export default function App() {
                 <option value="bypassPermissions">
                   Claude: Allow everything
                 </option>
+              </select>
+              <select
+                className="claude-model"
+                disabled={!active}
+                aria-label="Claude model"
+                title="Claude model for this discussion's next request"
+                value={active?.claudeModel ?? "auto"}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const updated = await run<Session>("set_claude_options", {
+                    id: active.id,
+                    model: event.target.value,
+                    effort: active.claudeEffort ?? "auto",
+                  });
+                  if (updated) {
+                    upsert(updated);
+                    if (activeId.current === updated.id) setActive(updated);
+                  }
+                }}
+              >
+                <option value="auto">Model: CLI default</option>
+                <option value="opus">Model: Opus</option>
+                <option value="sonnet">Model: Sonnet</option>
+                <option value="haiku">Model: Haiku</option>
+              </select>
+              <select
+                className="claude-effort"
+                disabled={!active}
+                aria-label="Claude reasoning effort"
+                title="Claude reasoning effort for this discussion's next request"
+                value={active?.claudeEffort ?? "auto"}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const updated = await run<Session>("set_claude_options", {
+                    id: active.id,
+                    model: active.claudeModel ?? "auto",
+                    effort: event.target.value,
+                  });
+                  if (updated) {
+                    upsert(updated);
+                    if (activeId.current === updated.id) setActive(updated);
+                  }
+                }}
+              >
+                <option value="auto">Effort: CLI default</option>
+                <option value="low">Effort: Low</option>
+                <option value="medium">Effort: Medium</option>
+                <option value="high">Effort: High</option>
+                <option value="xhigh">Effort: Extra high</option>
+                <option value="max">Effort: Max</option>
               </select>
               <button
                 disabled={!active}

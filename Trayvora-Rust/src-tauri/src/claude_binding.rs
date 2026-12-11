@@ -183,11 +183,71 @@ pub(crate) fn set_claude_permissions(
         .map(|(session, ())| session)
 }
 
+/// The Claude model and reasoning effort for this discussion's next request, chosen in the composer.
+/// "auto" (or none) leaves the choice to the Claude Code CLI, like `/model auto`.
+#[tauri::command]
+pub(crate) fn set_claude_options(
+    engine: crate::AppState<'_>,
+    id: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Session, String> {
+    let (model, effort) = claude_options(model, effort)?;
+    engine
+        .store
+        .update_session(&id, |session| {
+            session.claude_model = model;
+            session.claude_effort = effort;
+            session.updated_at = crate::storage::now();
+            Ok(())
+        })
+        .map(|(session, ())| session)
+}
+
+fn claude_options(
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let pick = |value: Option<String>, allowed: &[&str], error: &str| {
+        let value = value.unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
+        if !allowed.contains(&value.as_str()) {
+            return Err(error.to_owned());
+        }
+        Ok((value != "auto").then_some(value))
+    };
+    Ok((
+        pick(
+            model,
+            crate::provider_commands::MODELS,
+            "Choose a supported Claude model.",
+        )?,
+        pick(
+            effort,
+            crate::provider_commands::EFFORT,
+            "Choose a supported reasoning effort.",
+        )?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::sync::watch;
+
+    #[test]
+    fn claude_options_accept_only_offered_values() {
+        assert_eq!(
+            claude_options(Some("Opus".into()), Some("high".into())).unwrap(),
+            (Some("opus".into()), Some("high".into()))
+        );
+        assert_eq!(
+            claude_options(Some("auto".into()), None).unwrap(),
+            (None, None)
+        );
+        assert!(claude_options(Some("gpt-5".into()), None).is_err());
+        assert!(claude_options(None, Some("extreme".into())).is_err());
+    }
 
     #[test]
     fn one_codex_writer_per_chat_and_profile() {
