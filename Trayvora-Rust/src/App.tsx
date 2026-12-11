@@ -72,6 +72,7 @@ import {
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import ReactMarkdown from "react-markdown";
+import RecordingLevel from "./RecordingLevel";
 import ReadableReply from "./ReadableReply";
 import "./theme.css";
 import "./app.css";
@@ -1271,10 +1272,15 @@ export default function App() {
           recording: "Recording from global shortcut…",
           transcribing: "Transcribing…",
           finished: "Transcript ready.",
+          nospeech: "No speech detected.",
+          draft: "The destination changed. Your transcript was kept as a draft.",
           error: "Shortcut action failed.",
         };
         setAudioStatus(labels[payload.phase] ?? "");
-        if (payload.phase === "finished" && payload.text)
+        if (
+          (payload.phase === "finished" || payload.phase === "draft") &&
+          payload.text
+        )
           voiceDraft.current(payload.text);
         if (payload.phase === "error" && payload.text) setError(payload.text);
       },
@@ -2247,7 +2253,8 @@ export default function App() {
         setAudioStatus("Transcribing microphone recording…");
         setRecording(false);
         const text = await run<string>("stop_recording");
-        if (text !== undefined) {
+        if (text === "") setAudioStatus("No speech detected.");
+        else if (text !== undefined) {
           setAudioText(text);
           if (selected === selectVersion.current) setDraft(text);
           setAudioStatus("Transcript ready.");
@@ -3504,6 +3511,7 @@ export default function App() {
                   >
                     {discussionMic ? <Square size={15} /> : <Mic size={15} />}
                   </button>
+                  {discussionMic && <RecordingLevel active />}
                   <button
                     type="button"
                     title="Send dictated messages and read completed replies aloud"
@@ -4141,6 +4149,7 @@ export default function App() {
             <p role="status" className="subtle">
               {audioStatus}
             </p>
+            <RecordingLevel active={recording} />
           </div>
         </div>
       )}

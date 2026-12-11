@@ -108,6 +108,13 @@ impl Preferences {
         self.hints = normalize_hints(&self.hints)?;
         Ok(self)
     }
+    /// Computer sound defaults to OpenAI whenever a key is saved (C# SpeechSettings.Resolve).
+    pub fn backend_with_key(&self, place: Place, key_configured: bool) -> Backend {
+        match (place, self.system_backend) {
+            (Place::ComputerSound, None) if key_configured => Backend::OpenAi,
+            _ => self.backend_for(place),
+        }
+    }
     pub fn backend_for(&self, place: Place) -> Backend {
         match place {
             Place::Main => None,
@@ -292,6 +299,15 @@ mod tests {
             normalize_hints(" Codex\r\nCODEX\nMCP\n").unwrap(),
             "Codex\nMCP"
         );
+    }
+    #[test]
+    fn computer_sound_uses_openai_by_default_when_a_key_exists() {
+        let mut p = Preferences::default().validate().unwrap();
+        assert_eq!(p.backend_with_key(Place::ComputerSound, false), Backend::Whisper);
+        assert_eq!(p.backend_with_key(Place::ComputerSound, true), Backend::OpenAi);
+        assert_eq!(p.backend_with_key(Place::Sessions, true), Backend::Whisper);
+        p.system_backend = Some(Backend::Whisper);
+        assert_eq!(p.backend_with_key(Place::ComputerSound, true), Backend::Whisper);
     }
     #[test]
     fn migrates_without_key_or_implicit_cloud() {

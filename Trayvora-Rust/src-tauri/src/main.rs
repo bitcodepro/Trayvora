@@ -9,6 +9,7 @@ mod attachments;
 mod audio_files;
 mod audio_playback;
 mod autostart;
+mod capture;
 mod claude_binding;
 mod claude_cli;
 mod claude_followup;
@@ -186,6 +187,18 @@ struct AudioState {
     stop: Option<watch::Sender<bool>>,
     reply_room: Option<String>,
     recording: Option<ActiveRecording>,
+    last_recording: Option<RecordingSummary>,
+}
+
+/// Live meter while recording, then the summary of the last recording (C# "loudest level").
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingSummary {
+    recording: bool,
+    level: f32,
+    loudest: f32,
+    seconds: f64,
+    silent: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -225,6 +238,30 @@ impl Recording {
             Self::System(recorder) => recorder.stop(),
         }
     }
+    fn level(&self) -> Arc<capture::Level> {
+        match self {
+            Self::Microphone(recorder) => recorder.level(),
+            Self::System(recorder) => recorder.level(),
+        }
+    }
+}
+
+#[tauri::command]
+fn get_recording_level(engine: AppState<'_>) -> Result<Option<RecordingSummary>, String> {
+    let state = lock(&engine.audio)?;
+    Ok(match &state.recording {
+        Some(active) => {
+            let level = active.recording.level();
+            Some(RecordingSummary {
+                recording: true,
+                level: level.current(),
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent: false,
+            })
+        }
+        None => state.last_recording,
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
@@ -1377,7 +1414,7 @@ impl Transcriber {
         preferences: &voice_preferences::Preferences,
         place: voice_preferences::Place,
     ) -> Result<Self, String> {
-        match preferences.backend_for(place) {
+        match preferences.backend_with_key(place, secret::configured(&engine.data_root)) {
             voice_preferences::Backend::Whisper => {
                 let (executable, model) = whisper_paths(settings, preferences)?;
                 Ok(Self::Whisper {
@@ -1517,12 +1554,41 @@ async fn finish_recording_for(engine: &Engine, owner: Option<&str>) -> Result<St
             language,
             ..
         } = recorder;
+        let level = recording.level();
         let path = tauri::async_runtime::spawn_blocking(move || recording.stop())
             .await
             .map_err(|error| error.to_string())??;
-        let result = transcriber
-            .transcribe(&path, Some(&language), &mut stop)
-            .await;
+        let checked = path.clone();
+        let peak = tauri::async_runtime::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|peak| peak);
+        let silent = peak.as_ref().is_ok_and(|peak| capture::is_silent(*peak));
+        if let Ok(mut state) = lock(&engine.audio) {
+            state.last_recording = Some(RecordingSummary {
+                recording: false,
+                level: 0.0,
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent,
+            });
+        }
+        // Silence never reaches Whisper or OpenAI; an empty transcript means "No speech detected".
+        // Long recordings are split near two-minute marks so no upload exceeds the OpenAI limit.
+        let result = match peak {
+            Ok(_) if silent => Ok(String::new()),
+            Ok(_) => transcribe_selected_file(
+                &transcriber,
+                &path,
+                &engine.recording_directory,
+                &language,
+                false,
+                &mut stop,
+            )
+            .await
+            .map(|(text, _)| text),
+            Err(error) => Err(error),
+        };
         let _ = std::fs::remove_file(path);
         result
     }
@@ -1548,9 +1614,17 @@ async fn transcribe_audio(
         &mut stop,
     )
     .await
-    .map(|(text, _)| text);
+    .and_then(|(text, _)| require_transcript(text));
     lock(&engine.audio)?.stop = None;
     result
+}
+
+fn require_transcript(text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        Err("No speech detected.".into())
+    } else {
+        Ok(text)
+    }
 }
 
 async fn transcribe_selected_file(
@@ -1588,6 +1662,13 @@ async fn transcribe_selected_file(
         .map_err(|_| "Audio segmentation stopped.")??;
         audio = rest;
         let Some(clip) = clip else { break };
+        let checked = clip.audio.clone();
+        let peak = tokio::task::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|_| "Audio level check stopped.")?;
+        if peak.is_ok_and(capture::is_silent) {
+            continue;
+        }
         let text = match transcriber {
             Transcriber::Whisper {
                 executable,
@@ -1641,9 +1722,6 @@ async fn transcribe_selected_file(
             output.push_str("\n\n");
         }
         output.push_str(text);
-    }
-    if output.is_empty() {
-        return Err("No usable transcript was produced.".into());
     }
     let captions = captions.finish();
     Ok((output, (!captions.is_empty()).then_some(captions)))
@@ -1721,7 +1799,8 @@ async fn transcribe_audio_batch(
             subtitles,
             &mut stop,
         )
-        .await;
+        .await
+        .and_then(|(text, subtitles)| Ok((require_transcript(text)?, subtitles)));
         match result {
             Ok((text, subtitles)) => rows.push(AudioTranscript {
                 name,
@@ -2681,6 +2760,7 @@ fn main() {
             stop_message,
             transcribe_audio,
             transcribe_audio_batch,
+            get_recording_level,
             export_transcript,
             export_audio_batch,
             get_playback_settings,
