@@ -131,6 +131,7 @@ type Session = {
   sharedBrief?: string;
   parentRoom?: string;
   claudeRunProfile?: string | null;
+  claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
   claudeBinding?: {
     profile: string;
     workspace: string;
@@ -696,6 +697,9 @@ export default function App() {
   const [accountLogin, setAccountLogin] = useState<
     { scope: string; agent: AccountAgent; routeId: string }[]
   >([]);
+  const [signingOut, setSigningOut] = useState<
+    Partial<Record<AccountAgent, boolean>>
+  >({});
   const readinessVersion = useRef(0);
   const accountLoginLocks = useRef(new Set<string>());
   const pendingAccounts: AccountRow[] = (
@@ -813,6 +817,40 @@ export default function App() {
     } finally {
       accountLoginLocks.current.delete(lockKey);
       setAccountLogin((previous) => previous.filter((item) => item !== login));
+      if (scope === readinessScopeRef.current)
+        void checkAccounts(agent, true, true);
+    }
+  }
+  async function signOutAccount(agent: AccountAgent) {
+    const scope = readinessScopeRef.current;
+    const row = accounts.find((row) => row.agent === agent);
+    const lockKey = scope + agent;
+    if (!row?.routeId || accountLoginLocks.current.has(lockKey)) return;
+    accountLoginLocks.current.add(lockKey);
+    setSigningOut((previous) => ({ ...previous, [agent]: true }));
+    setReadinessError("");
+    try {
+      const result = await invoke<AccountRow>("account_sign_out", {
+        id: activeId.current,
+        agent,
+        routeId: row.routeId,
+      });
+      if (scope === readinessScopeRef.current)
+        setReadiness((previous) =>
+          previous?.scope === scope
+            ? {
+                scope,
+                rows: previous.rows.map((item) =>
+                  item.agent === agent ? result : item,
+                ),
+              }
+            : previous,
+        );
+    } catch (error) {
+      if (scope === readinessScopeRef.current) setReadinessError(String(error));
+    } finally {
+      accountLoginLocks.current.delete(lockKey);
+      setSigningOut((previous) => ({ ...previous, [agent]: false }));
       if (scope === readinessScopeRef.current)
         void checkAccounts(agent, true, true);
     }
@@ -3382,6 +3420,31 @@ export default function App() {
                   ? "Claude · " + active.claudeBinding.title
                   : "Claude chats"}
               </button>
+              <select
+                className="claude-permissions"
+                disabled={!active}
+                aria-label="Claude permissions"
+                title={
+                  "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                  "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                  "Allow everything: any command without asking. Use only for trusted tasks."
+                }
+                value={active?.claudePermissionMode ?? "default"}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const updated = await run<Session>("set_claude_permissions", {
+                    id: active.id,
+                    mode: event.target.value,
+                  });
+                  if (updated) upsert(updated);
+                }}
+              >
+                <option value="default">Claude: Ask</option>
+                <option value="acceptEdits">Claude: Allow file edits</option>
+                <option value="bypassPermissions">
+                  Claude: Allow everything
+                </option>
+              </select>
               <button
                 disabled={!active}
                 title={
@@ -4720,6 +4783,8 @@ export default function App() {
                 onRefresh={(agent) => void checkAccounts(agent, true)}
                 onSignIn={(agent) => void signInAccount(agent)}
                 onCancel={(agent) => void cancelAccountLogin(agent)}
+                onSignOut={(agent) => void signOutAccount(agent)}
+                signingOut={signingOut}
                 signingIn={Object.fromEntries(
                   accountLogin
                     .filter((item) => item.scope === readinessScope)

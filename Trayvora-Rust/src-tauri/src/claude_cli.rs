@@ -89,10 +89,146 @@ fn user(id: &str, text: &str, update: bool) -> Value {
     value
 }
 
+/// Per-discussion Claude Code permission choice, stored as the CLI's own mode name.
+pub const PERMISSION_MODES: [&str; 3] = ["default", "acceptEdits", "bypassPermissions"];
+
+/// Unknown or missing values fall back to asking.
+pub fn permission_mode(value: Option<&str>) -> &'static str {
+    PERMISSION_MODES
+        .into_iter()
+        .find(|mode| Some(*mode) == value)
+        .unwrap_or("default")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// CLI permission mode; see [`permission_mode`].
+    pub permission_mode: Option<String>,
+    /// The discussion's attachment folder when the request references stored files.
+    pub readable_folder: Option<std::path::PathBuf>,
+}
+
+/// True when `prompt` refers to a file inside `folder`, either literally or JSON-escaped.
+pub fn mentions_folder(prompt: &str, folder: &std::path::Path) -> bool {
+    let plain = folder.to_string_lossy();
+    let escaped = serde_json::to_string(plain.as_ref()).unwrap_or_default();
+    let escaped = escaped.trim_matches('"');
+    !plain.is_empty() && (prompt.contains(plain.as_ref()) || prompt.contains(escaped))
+}
+
+fn arguments(
+    resume: bool,
+    session: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    options: &Options,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--permission-mode",
+        permission_mode(options.permission_mode.as_deref()),
+        "--permission-prompt-tool",
+        "stdio",
+        if resume { "--resume" } else { "--session-id" },
+        session,
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+        args.extend(["--model".into(), model.into()]);
+    }
+    if let Some(effort) = effort {
+        args.extend(["--effort".into(), effort.into()]);
+    }
+    // Attachments are stored outside the chat folder; let Claude read that folder too.
+    if let Some(folder) = options.readable_folder.as_ref().filter(|path| path.is_dir()) {
+        args.extend(["--add-dir".into(), folder.as_os_str().to_owned()]);
+    }
+    args
+}
+
+/// Short, readable reason from Claude Code's own output, with a sign-in hint for authentication failures.
+pub fn failure_message(reported: Option<&str>, stderr: &str) -> String {
+    fn clip(text: &str) -> String {
+        if text.chars().count() <= 400 {
+            text.to_owned()
+        } else {
+            text.chars().take(400).collect::<String>() + "…"
+        }
+    }
+    let text = match reported.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(reported) => format!("Claude Code: {}", clip(reported)),
+        None => {
+            let lines = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            if lines.is_empty() {
+                return "Claude Code exited without an answer. Check the sign-in and the selected chat in Claude Code.".into();
+            }
+            format!(
+                "Claude Code: {}",
+                clip(&lines[lines.len().saturating_sub(3)..].join(" "))
+            )
+        }
+    };
+    let lower = text.to_lowercase();
+    if ["authenticat", "oauth", "not logged in", "/login", "log in again", "sign in again"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        // The sign-in is shared with Claude Desktop and other Claude Code windows.
+        text + "\nSign in again: open a terminal, run claude, then /login (or use Sign in under Accounts). Then send the message again."
+    } else {
+        text
+    }
+}
+
+/// Tool names Claude Code refused under the current permission mode, from a result event.
+pub fn permission_denials(value: &Value) -> Vec<String> {
+    let mut tools = Vec::new();
+    for name in value
+        .get("permission_denials")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("tool_name")?.as_str())
+    {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if valid && !tools.iter().any(|tool| tool == name) && tools.len() < 8 {
+            tools.push(name.to_owned());
+        }
+    }
+    tools
+}
+
+fn denial_note(tools: &[String]) -> Option<String> {
+    (!tools.is_empty()).then(|| {
+        format!(
+            "Claude Code was not allowed to use: {}. Change Claude permissions for this discussion if the task needs it.",
+            tools.join(", ")
+        )
+    })
+}
+
 pub async fn run(
     request: ProviderRequest,
     profile: &std::path::Path,
     assigned_session: &str,
+    options: Options,
     mut stop: watch::Receiver<bool>,
     mut updates: mpsc::Receiver<Steering>,
     emit: impl Fn(ProviderEvent) + Send + Sync,
@@ -122,35 +258,13 @@ pub async fn run(
         }
         command.current_dir(workspace);
     }
-    command.args([
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--replay-user-messages",
-        "--permission-mode",
-        "default",
-        "--permission-prompt-tool",
-        "stdio",
-    ]);
-    if session_id.is_some() {
-        command.args(["--resume", assigned_session]);
-    } else {
-        command.args(["--session-id", assigned_session]);
-    }
-    if let Some(model) = request
-        .model
-        .as_deref()
-        .filter(|model| !model.trim().is_empty())
-    {
-        command.args(["--model", model]);
-    }
-    if let Some(effort) = request.effort.as_deref() {
-        command.args(["--effort", effort]);
-    }
+    command.args(arguments(
+        session_id.is_some(),
+        assigned_session,
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        &options,
+    ));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -190,6 +304,7 @@ pub async fn run(
     let mut accepting = true;
     let mut visible = String::new();
     let mut failure = None;
+    let mut denied: Vec<String> = Vec::new();
     let stream = async {
         write(&mut stdin, user(&initial_id, &request.prompt, false)).await?;
         loop {
@@ -322,8 +437,16 @@ pub async fn run(
                     } else {
                         for detail in details { emit(ProviderEvent::activity(detail, session_id.clone())); }
                     }
+                    if kind == "result" {
+                        for tool in permission_denials(&value) {
+                            if !denied.contains(&tool) { denied.push(tool); }
+                        }
+                    }
                     if providers::provider_failed(&value) || kind == "error" {
-                        return Err(value["result"].as_str().unwrap_or("Claude reported a request error.").chars().take(500).collect());
+                        let reported = value["result"].as_str().or_else(|| value.pointer("/error/message").and_then(Value::as_str)).unwrap_or("Claude reported a request error.");
+                        let mut message = failure_message(Some(reported), "");
+                        if let Some(note) = denial_note(&denied) { message = format!("{message}\n{note}"); }
+                        return Err(message);
                     }
                     let event = tracker.ingest(&value);
                     for id in event.received {
@@ -401,10 +524,22 @@ pub async fn run(
         .map_err(|error| error.to_string())?;
     if !status.success() || !tracker.relay_allowed() || text.trim().is_empty() {
         let detail = errors.ok().and_then(Result::ok).unwrap_or_default();
-        return Err(format!(
+        let mut message = format!(
             "Claude exited with {status} without a complete reply. {}",
-            detail.trim().chars().take(500).collect::<String>()
-        ));
+            failure_message(None, &detail)
+        );
+        if let Some(note) = denial_note(&denied) {
+            message = format!("{message}\n{note}");
+        }
+        return Err(message);
+    }
+    if let Some(note) = denial_note(&denied) {
+        emit(ProviderEvent {
+            details: None,
+            kind: "activity".into(),
+            text: note,
+            session_id: session_id.clone(),
+        });
     }
     Ok(ProviderResult {
         text,
@@ -424,5 +559,117 @@ mod tests {
         let mut bytes = Vec::new();
         assert!(read_event(&mut reader, &mut bytes, 5).await.is_err());
         assert_eq!(bytes.len(), 6);
+    }
+
+    fn text(args: &[std::ffi::OsString]) -> Vec<String> {
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = args.iter().position(|arg| arg == flag)?;
+        args.get(index + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn permission_choices_map_to_cli_modes_and_unknown_values_ask() {
+        for (stored, expected) in [
+            (None, "default"),
+            (Some("default"), "default"),
+            (Some("acceptEdits"), "acceptEdits"),
+            (Some("bypassPermissions"), "bypassPermissions"),
+            (Some("dangerously-skip-permissions"), "default"),
+            (Some("plan"), "default"),
+        ] {
+            let options = Options {
+                permission_mode: stored.map(str::to_owned),
+                readable_folder: None,
+            };
+            let args = text(&arguments(false, "chat", None, None, &options));
+            assert_eq!(after(&args, "--permission-mode"), Some(expected));
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "--permission-mode").count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn resume_model_effort_and_readable_folder_are_separate_arguments() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            permission_mode: Some("acceptEdits".into()),
+            readable_folder: Some(folder.path().to_owned()),
+        };
+        let args = text(&arguments(true, "abc", Some(" opus "), Some("high"), &options));
+        assert_eq!(after(&args, "--resume"), Some("abc"));
+        assert!(!args.contains(&"--session-id".to_owned()));
+        assert_eq!(after(&args, "--model"), Some("opus"));
+        assert_eq!(after(&args, "--effort"), Some("high"));
+        assert_eq!(
+            after(&args, "--add-dir"),
+            Some(folder.path().to_string_lossy().as_ref())
+        );
+        let fresh = text(&arguments(false, "abc", Some(" "), None, &Options::default()));
+        assert_eq!(after(&fresh, "--session-id"), Some("abc"));
+        assert!(!fresh.contains(&"--model".to_owned()));
+        assert!(!fresh.contains(&"--add-dir".to_owned()));
+        let missing = Options {
+            permission_mode: None,
+            readable_folder: Some(folder.path().join("missing")),
+        };
+        assert!(!text(&arguments(false, "abc", None, None, &missing)).contains(&"--add-dir".to_owned()));
+    }
+
+    #[test]
+    fn attachment_folder_is_detected_in_plain_or_json_paths() {
+        let folder = std::path::Path::new(r"C:\Data\attachments\room");
+        let json = serde_json::json!(folder.join("file.txt")).to_string();
+        assert!(mentions_folder(&format!("See {json}"), folder));
+        assert!(mentions_folder(r"See C:\Data\attachments\room\file.txt", folder));
+        assert!(!mentions_folder("No attachments here", folder));
+    }
+
+    #[test]
+    fn failures_show_claude_codes_own_reason() {
+        assert_eq!(
+            failure_message(Some("Invalid model name"), ""),
+            "Claude Code: Invalid model name"
+        );
+        assert_eq!(
+            failure_message(None, "line one\r\nline two\n\nline three\nline four\n"),
+            "Claude Code: line two line three line four"
+        );
+        assert!(failure_message(None, " ").starts_with("Claude Code exited without an answer"));
+        assert!(failure_message(Some(&"x".repeat(1000)), "").ends_with('…'));
+        for reason in [
+            "Not logged in · Please run /login",
+            "OAuth token has expired",
+            "Failed to authenticate. API Error: 401",
+        ] {
+            let message = failure_message(Some(reason), "");
+            assert!(message.starts_with(&format!("Claude Code: {reason}")));
+            assert!(message.contains("run claude, then /login"), "{message}");
+        }
+        assert!(failure_message(None, "Error: not logged in").contains("then /login"));
+    }
+
+    #[test]
+    fn permission_denials_list_safe_unique_tool_names() {
+        let value = serde_json::json!({"type":"result","permission_denials":[
+            {"tool_name":"Bash","tool_input":{"command":"secret"}},
+            {"tool_name":"Bash"},
+            {"tool_name":"Write"},
+            {"tool_name":"bad name; rm"},
+            {"tool_use_id":"x"}
+        ]});
+        let tools = permission_denials(&value);
+        assert_eq!(tools, ["Bash", "Write"]);
+        let note = denial_note(&tools).unwrap();
+        assert!(note.contains("Bash, Write"));
+        assert!(!note.contains("secret"));
+        assert!(denial_note(&[]).is_none());
+        assert!(permission_denials(&serde_json::json!({"type":"result"})).is_empty());
     }
 }

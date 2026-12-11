@@ -20,6 +20,96 @@ fn route(
     }
 }
 
+fn sign_out_route(
+    agent: &str,
+) -> Result<(&'static str, &'static str, &'static [&'static str], bool), String> {
+    match agent {
+        "codex" => Ok(("codex", "CODEX_HOME", &["logout"], false)),
+        "claude" => Ok(("claude", "CLAUDE_CONFIG_DIR", &["auth", "logout"], true)),
+        _ => Err("Choose Codex or Claude to sign out.".into()),
+    }
+}
+
+/// Builds the fixed, non-interactive sign-out command for the selected CLI profile.
+pub(crate) fn sign_out_command(
+    agent: &str,
+    executable: Option<&str>,
+    profile: Option<&Path>,
+    workspace: &Path,
+) -> Result<tokio::process::Command, String> {
+    let (default_executable, profile_key, args, claude) = sign_out_route(agent)?;
+    if !workspace.is_absolute() || !workspace.is_dir() {
+        return Err("The sign out workspace must be an existing absolute directory.".into());
+    }
+    if profile.is_some_and(|p| !p.is_absolute()) {
+        return Err("Choose an absolute sign out profile.".into());
+    }
+    let executable = executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_executable);
+    let mut command = crate::providers::cli_command(executable, claude)?;
+    command
+        .args(args)
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(profile) = profile {
+        command.env(profile_key, profile);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    Ok(command)
+}
+
+/// Must only be invoked by an explicit, confirmed user Sign out action.
+pub async fn sign_out(
+    agent: &str,
+    executable: Option<&str>,
+    profile: Option<&Path>,
+    workspace: &Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let mut command = sign_out_command(agent, executable, profile, workspace)?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start {agent} sign out: {error}"))?;
+    #[cfg(windows)]
+    let _job = crate::providers::ProcessJob::attach(child.id().ok_or("Sign out process ID unavailable.")?)
+        .map_err(|error| format!("Could not isolate sign out process: {error}"))?;
+    let mut stdout = child.stdout.take().ok_or("Sign out output unavailable.")?;
+    let mut stderr = child.stderr.take().ok_or("Sign out output unavailable.")?;
+    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let mut stdout = (&mut stdout).take(8 * 1024);
+        let mut stderr = (&mut stderr).take(8 * 1024);
+        let (_, _, status) = tokio::join!(
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut errors),
+            child.wait()
+        );
+        (status, output, errors)
+    })
+    .await;
+    let Ok((status, output, errors)) = finished else {
+        crate::providers::terminate(&mut child).await;
+        return Err("Sign out did not finish within a minute.".into());
+    };
+    let status = status.map_err(|error| format!("Could not wait for {agent} sign out: {error}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(if errors.is_empty() { &output } else { &errors })
+        .trim()
+        .chars()
+        .take(300)
+        .collect::<String>();
+    Err(format!("Sign out exited with {status}. {detail}").trim().to_owned())
+}
+
 /// Must only be invoked by an explicit user Sign in action.
 /// The console displays provider-owned login instructions; no credentials are captured.
 pub async fn sign_in(
@@ -111,6 +201,46 @@ mod tests {
             ("codex", "CODEX_HOME", &["login"][..], false)
         );
         assert!(route("claude --dangerously-skip-permissions").is_err());
+    }
+    #[test]
+    fn sign_out_uses_fixed_arguments_and_the_selected_profile_without_running() {
+        let folder = tempfile::tempdir().unwrap();
+        // Placeholder files only; the commands are built and inspected, never started.
+        let claude = folder.path().join("claude.exe");
+        let codex = folder.path().join("codex.exe");
+        std::fs::write(&claude, b"").unwrap();
+        std::fs::write(&codex, b"").unwrap();
+        let profile = folder.path().join("profile");
+        let check = |agent: &str, exe: &Path, args: &[&str], key: &str| {
+            let command = sign_out_command(
+                agent,
+                Some(exe.to_str().unwrap()),
+                Some(&profile),
+                folder.path(),
+            )
+            .unwrap();
+            let command = command.as_std();
+            assert_eq!(Path::new(command.get_program()), exe);
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()
+            );
+            assert_eq!(command.get_current_dir(), Some(folder.path()));
+            assert!(command
+                .get_envs()
+                .any(|(name, value)| name == key && value == Some(profile.as_os_str())));
+        };
+        check("claude", &claude, &["auth", "logout"], "CLAUDE_CONFIG_DIR");
+        check("codex", &codex, &["logout"], "CODEX_HOME");
+        assert!(sign_out_command("claude --all", None, None, folder.path()).is_err());
+        assert!(sign_out_command("codex", Some(codex.to_str().unwrap()), None, Path::new("relative")).is_err());
+        assert!(sign_out_command(
+            "codex",
+            Some(codex.to_str().unwrap()),
+            Some(Path::new("relative")),
+            folder.path()
+        )
+        .is_err());
     }
     #[tokio::test]
     async fn early_cancellation_never_resolves_or_launches_an_executable() {

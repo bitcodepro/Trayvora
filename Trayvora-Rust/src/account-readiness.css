@@ -207,3 +207,16 @@
   color: var(--text-faint);
   font-size: var(--fs-sm);
 }
+.account-readiness-confirm {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  max-width: 420px;
+}
+.account-readiness-actions .account-readiness-signout {
+  color: var(--red);
+  border-color: var(--red);
+}

@@ -438,6 +438,64 @@ pub(crate) async fn begin_account_login(
     Ok(row)
 }
 
+/// Signs the selected CLI profile out after the user confirmed it in the UI.
+#[tauri::command]
+pub(crate) async fn account_sign_out(
+    engine: AppState<'_>,
+    id: Option<String>,
+    agent: String,
+    route_id: String,
+) -> Result<Row, String> {
+    let selected = self::agent(&agent)?;
+    let agents = [selected];
+    let (before, lease) = {
+        let _settings = lock(&engine.route_settings)?;
+        let before = routes(&engine, id.as_deref(), &agents)?;
+        let route = &before[0];
+        if let Some(error) = &route.error {
+            return Err(error.clone());
+        }
+        if engine.accounts.slot(route)?.route_id != route_id {
+            return Err(
+                "The selected account profile changed. Refresh its status before signing out."
+                    .into(),
+            );
+        }
+        let (sender, _stop) = watch::channel(false);
+        {
+            let mut logins = lock(&engine.accounts.logins)?;
+            if logins.contains_key(&route.profile_key) {
+                return Err("Finish or cancel the sign-in for this profile first.".into());
+            }
+            logins.insert(
+                route.profile_key.clone(),
+                Login {
+                    route_id: route_id.clone(),
+                    stop: sender,
+                },
+            );
+        }
+        engine.accounts.invalidate(&route.profile_key);
+        let lease = Lease {
+            accounts: &engine.accounts,
+            profile: route.profile_key.clone(),
+        };
+        (before, lease)
+    };
+    let route = &before[0];
+    let result = account_login::sign_out(
+        selected,
+        route.executable.as_deref(),
+        route.profile.as_deref(),
+        &route.workspace,
+    )
+    .await;
+    drop(lease);
+    result?;
+    assert_current(&engine, id.as_deref(), &agents, &before)?;
+    engine.accounts.row(route, true).await
+}
+
 #[tauri::command]
 pub(crate) fn cancel_account_login(
     engine: AppState<'_>,

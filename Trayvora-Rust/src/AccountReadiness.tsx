@@ -1,7 +1,9 @@
+import { useState } from "react";
 import {
   CircleCheck,
   CircleHelp,
   LogIn,
+  LogOut,
   RefreshCw,
   ShieldAlert,
   Unplug,
@@ -58,7 +60,9 @@ export interface AccountReadinessProps {
   onRefresh: (agent: AccountAgent) => void;
   onSignIn?: (agent: AccountAgent) => void;
   onCancel?: (agent: AccountAgent) => void;
+  onSignOut?: (agent: AccountAgent) => void;
   signingIn?: Partial<Record<AccountAgent, boolean>>;
+  signingOut?: Partial<Record<AccountAgent, boolean>>;
   error?: string;
 }
 function StatusIcon({ state }: { state: AccountStatus["state"] }) {
@@ -75,9 +79,14 @@ export function AccountReadiness({
   onRefresh,
   onSignIn,
   onCancel,
+  onSignOut,
   signingIn = {},
+  signingOut = {},
   error,
 }: AccountReadinessProps) {
+  const [confirmSignOut, setConfirmSignOut] = useState<AccountAgent | null>(
+    null,
+  );
   return (
     <section
       className="account-readiness"
@@ -115,7 +124,11 @@ export function AccountReadiness({
               <button
                 type="button"
                 onClick={() => onRefresh(agent)}
-                disabled={status.state === "checking" || signingIn[agent]}
+                disabled={
+                  status.state === "checking" ||
+                  signingIn[agent] ||
+                  signingOut[agent]
+                }
                 aria-label={"Refresh " + names[agent] + " account status"}
               >
                 <RefreshCw size={15} />
@@ -134,6 +147,41 @@ export function AccountReadiness({
                     Sign in
                   </button>
                 )}
+              {onSignOut &&
+                !signingIn[agent] &&
+                status.state === "signedIn" &&
+                confirmSignOut !== agent && (
+                  <button
+                    type="button"
+                    disabled={signingOut[agent]}
+                    onClick={() => setConfirmSignOut(agent)}
+                    aria-label={"Sign out of " + names[agent]}
+                  >
+                    <LogOut size={15} />
+                    {signingOut[agent] ? "Signing out…" : "Sign out"}
+                  </button>
+                )}
+              {onSignOut && confirmSignOut === agent && (
+                <span role="alert" className="account-readiness-confirm">
+                  <span>
+                    Sign {names[agent]} out of this profile? Other apps using
+                    the same profile are signed out too.
+                  </span>
+                  <button type="button" onClick={() => setConfirmSignOut(null)}>
+                    Keep signed in
+                  </button>
+                  <button
+                    type="button"
+                    className="account-readiness-signout"
+                    onClick={() => {
+                      setConfirmSignOut(null);
+                      onSignOut(agent);
+                    }}
+                  >
+                    Sign out
+                  </button>
+                </span>
+              )}
               {signingIn[agent] && (
                 <>
                   <span role="status" className="account-readiness-waiting">
