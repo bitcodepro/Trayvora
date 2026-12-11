@@ -117,6 +117,9 @@ struct Settings {
     sessions_width: Option<u16>,
     #[serde(deserialize_with = "pane_width")]
     files_width: Option<u16>,
+    /// Message box height set with the divider above it; missing means the default.
+    #[serde(deserialize_with = "pane_width", skip_serializing_if = "Option::is_none")]
+    composer_height: Option<u16>,
     allow_appearance_mcp: bool,
     transcription_backend: TranscriptionBackend,
     speech_backend: SpeechBackend,
@@ -143,6 +146,7 @@ impl Default for Settings {
             whisper_model_path: None,
             sessions_width: None,
             files_width: None,
+            composer_height: None,
             allow_appearance_mcp: false,
             transcription_backend: TranscriptionBackend::Whisper,
             speech_backend: SpeechBackend::Windows,
@@ -435,6 +439,12 @@ fn save_settings(engine: AppState<'_>, settings: Settings) -> Result<Settings, S
         if !(140..=720).contains(&width) {
             return Err("Panel width is outside the supported range.".into());
         }
+    }
+    if settings
+        .composer_height
+        .is_some_and(|height| !(60..=2000).contains(&height))
+    {
+        return Err("Message box height is outside the supported range.".into());
     }
     if !matches!(
         settings.openai_transcription_model.as_str(),
@@ -1139,6 +1149,9 @@ mod composer_tests {
         .unwrap();
         assert_eq!(settings.sessions_width, Some(262));
         assert_eq!(settings.files_width, Some(300));
+        let tall: Settings =
+            serde_json::from_value(serde_json::json!({"composerHeight": 240.6})).unwrap();
+        assert_eq!(tall.composer_height, Some(241));
         let missing: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(missing.sessions_width, None);
         let negative = serde_json::from_value::<Settings>(serde_json::json!({"filesWidth": -5}));

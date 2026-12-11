@@ -185,6 +185,7 @@ type Preferences = {
   whisperModelPath?: string;
   sessionsWidth?: number;
   filesWidth?: number;
+  composerHeight?: number;
   allowAppearanceMcp?: boolean;
   appearance?: Appearance;
 };
@@ -479,6 +480,8 @@ export default function App() {
     sessions?: number;
     files?: number;
   }>({});
+  // Message box height while its divider is dragged; saved as composerHeight when released.
+  const [composerHeight, setComposerHeight] = useState<number>();
   const audioVersion = useRef(0);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [newTitle, setNewTitle] = useState("");
@@ -2247,6 +2250,40 @@ export default function App() {
     window.addEventListener("pointerup", finish, { once: true });
   }
 
+  /** Limits the message box so the conversation keeps at least a few lines on screen. */
+  function composerLimit(height: number) {
+    const most = Math.max(120, Math.round(window.innerHeight * 0.6));
+    return Math.max(60, Math.min(most, Math.round(height)));
+  }
+
+  function resizeComposer(startY: number) {
+    const input = composerInput.current;
+    if (!input) return;
+    const initial = input.getBoundingClientRect().height;
+    let height = composerLimit(initial);
+    const move = (event: PointerEvent) => {
+      height = composerLimit(initial + (startY - event.clientY));
+      setComposerHeight(height);
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      void save({ ...settings, composerHeight: height });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish, { once: true });
+  }
+
+  function composerKey(key: string) {
+    const input = composerInput.current;
+    if (!input || (key !== "ArrowUp" && key !== "ArrowDown")) return;
+    const height = composerLimit(
+      input.getBoundingClientRect().height + (key === "ArrowUp" ? 16 : -16),
+    );
+    setComposerHeight(height);
+    void save({ ...settings, composerHeight: height });
+  }
+
   function paneKey(
     side: "sessions" | "files",
     key: string,
@@ -3191,6 +3228,28 @@ export default function App() {
               )}
             </div>
           )}
+          <div
+            className="composer-divider"
+            role="separator"
+            aria-label="Resize message box"
+            aria-orientation="horizontal"
+            title="Drag to change the message box height. Double-click restores it."
+            tabIndex={0}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              resizeComposer(event.clientY);
+            }}
+            onDoubleClick={() => {
+              setComposerHeight(undefined);
+              void save({ ...settings, composerHeight: undefined });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                event.preventDefault();
+                composerKey(event.key);
+              }
+            }}
+          />
           <div className="composer">
             <div className="composer-tabs">
               {(["chat", "codex", "claude"] as const).map((mode) => (
@@ -3243,6 +3302,16 @@ export default function App() {
             </div>
             <textarea
               ref={composerInput}
+              style={
+                (composerHeight ?? settings.composerHeight)
+                  ? {
+                      height: composerLimit(
+                        composerHeight ?? settings.composerHeight ?? 87,
+                      ),
+                      maxHeight: "none",
+                    }
+                  : undefined
+              }
               placeholder={
                 composerMode !== "chat"
                   ? "Type / for " +

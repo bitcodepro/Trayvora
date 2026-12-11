@@ -1227,5 +1227,8 @@
   "Codex reasoning effort": "Зусилля міркувань Codex",
   "Codex reasoning effort for this discussion's next request": "Зусилля міркувань Codex для наступного запиту в цьому обговоренні",
   "Choose a Codex model from the list.": "Виберіть модель Codex зі списку.",
-  "Codex model for this discussion's next request.\nWith the default, a linked Codex Desktop chat keeps its own model.": "Модель Codex для наступного запиту в цьому обговоренні.\nЗа замовчуванням пов'язаний чат Codex Desktop залишає свою модель."
+  "Codex model for this discussion's next request.\nWith the default, a linked Codex Desktop chat keeps its own model.": "Модель Codex для наступного запиту в цьому обговоренні.\nЗа замовчуванням пов'язаний чат Codex Desktop залишає свою модель.",
+  "Resize message box": "Змінити висоту поля повідомлення",
+  "Drag to change the message box height. Double-click restores it.": "Перетягніть, щоб змінити висоту поля повідомлення. Подвійне клацання повертає стандартну.",
+  "Message box height is outside the supported range.": "Висота поля повідомлення поза підтримуваним діапазоном."
 }
