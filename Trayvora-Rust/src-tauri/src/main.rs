@@ -44,6 +44,7 @@ mod media_runtime;
 mod microphone;
 mod notifications;
 mod openai_audio;
+mod openai_http;
 mod openai_questions;
 mod portable_update;
 mod power;

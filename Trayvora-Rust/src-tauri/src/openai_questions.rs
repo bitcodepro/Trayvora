@@ -1,3 +1,4 @@
+use crate::openai_http::{self, Service};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -86,35 +87,37 @@ async fn request(
         return Err("Select a valid OpenAI question model.".into());
     }
     let body = json!({"model":model,"store":false,"stream":true,"instructions":instructions,
-        "max_output_tokens":1200,"input":input});
+        "reasoning":{"effort":"none"},"max_output_tokens":1200,"input":input});
     if body.to_string().len() > INPUT_LIMIT {
         return Err("Question context exceeds 256 KB. Compact older history first.".into());
     }
     let client = Client::builder()
-        .timeout(Duration::from_secs(90))
+        .timeout(Service::Questions.timeout())
         .connect_timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Cannot initialize OpenAI transport.")?;
     let operation = async {
         let mut response = client
-            .post("https://api.openai.com/v1/responses")
+            .post(openai_http::url("/v1/responses"))
             .bearer_auth(key)
             .json(&body)
             .send()
             .await
-            .map_err(|_| "Could not reach OpenAI questions.")?;
+            .map_err(|error| openai_http::transport_error(Service::Questions, &error))?;
         if !response.status().is_success() {
-            return Err(format!(
-                "OpenAI questions failed with HTTP {}.",
-                response.status().as_u16()
+            // The error body is never read; it can echo request details.
+            return Err(openai_http::status_error(
+                Service::Questions,
+                response.status().as_u16(),
+                model,
             ));
         }
         let mut decoder = Decoder::default();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| "Could not read the OpenAI answer.")?
+            .map_err(|error| openai_http::transport_error(Service::Questions, &error))?
         {
             decoder.push(&chunk, &emit)?;
         }
@@ -204,6 +207,50 @@ mod tests {
             decoder.push(&[*byte], &|_| {}).unwrap();
         }
         assert_eq!(decoder.finish().unwrap(), "Привет");
+    }
+    #[tokio::test]
+    async fn questions_send_no_reasoning_and_map_errors_without_the_body() {
+        use crate::openai_http::mock;
+        let stream = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        );
+        let server = mock::serve(mock::reply("200 OK", "text/event-stream", stream)).await;
+        let (_tx, mut rx) = watch::channel(false);
+        let answer = ask("sk-fixture", DEFAULT_MODEL, "Hello?", &[], None, &mut rx, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answer, "Hi");
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /v1/responses"));
+        assert!(request.contains(r#""reasoning":{"effort":"none"}"#));
+        for (status, expected) in [
+            ("401 Unauthorized", "OpenAI rejected the key or model access.".to_string()),
+            ("403 Forbidden", "OpenAI rejected the key or model access.".into()),
+            ("404 Not Found", format!("{DEFAULT_MODEL} is unavailable for this API project.")),
+            ("429 Too Many Requests", "OpenAI rate limit or quota reached. Check API billing.".into()),
+            ("500 Internal Server Error", "OpenAI is temporarily unavailable (HTTP 500). Try again later.".into()),
+        ] {
+            let server = mock::serve(mock::reply(
+                status,
+                "application/json",
+                r#"{"error":{"message":"Incorrect API key provided: sk-fixture-secret"}}"#,
+            ))
+            .await;
+            let error = ask("sk-fixture-secret", DEFAULT_MODEL, "Hello?", &[], None, &mut rx, |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!error.contains("sk-") && !error.contains("Incorrect"));
+            server.await.unwrap();
+        }
+        let _stalled = mock::serve(None).await;
+        mock::set_timeout(Some(Duration::from_millis(300)));
+        let error = ask("sk-fixture", DEFAULT_MODEL, "Hello?", &[], None, &mut rx, |_| {})
+            .await
+            .unwrap_err();
+        mock::set_timeout(None);
+        assert_eq!(error, "OpenAI did not answer in time.");
     }
     #[test]
     fn incomplete_stream_does_not_look_successful() {
