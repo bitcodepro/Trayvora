@@ -214,6 +214,12 @@ pub(crate) fn enqueue_checked(
     entry: Entry,
     validate: impl FnOnce(&Session) -> Result<(), String>,
 ) -> Result<Session, String> {
+    let mut entry = entry;
+    if let Ok(settings) = engine.store.load_settings() {
+        entry.delivery = entry
+            .delivery
+            .with_default_rounds(crate::shell_settings::discussion_rounds(&settings));
+    }
     {
         let _jobs = lock(&engine.jobs)?;
         // Validates the attachments; their content is read when the message is sent.

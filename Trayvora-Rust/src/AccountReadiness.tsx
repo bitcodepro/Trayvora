@@ -164,8 +164,12 @@ export function AccountReadiness({
               {onSignOut && confirmSignOut === agent && (
                 <span role="alert" className="account-readiness-confirm">
                   <span>
-                    Sign {names[agent]} out of this profile? Other apps using
-                    the same profile are signed out too.
+                    <strong>{names[agent]}</strong>
+                    {": "}
+                    <span>
+                      Sign out of this profile? Other apps using the same
+                      profile are signed out too.
+                    </span>
                   </span>
                   <button type="button" onClick={() => setConfirmSignOut(null)}>
                     Keep signed in

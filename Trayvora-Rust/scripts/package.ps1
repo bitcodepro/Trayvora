@@ -1,4 +1,4 @@
-param([switch]$Debug)
+param([switch]$Debug, [string[]]$ExtraConfig = @())
 $ErrorActionPreference = 'Stop'
 $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ((Split-Path -Leaf $project) -ne 'Trayvora-Rust') { throw 'Run this script from the Trayvora-Rust project.' }
@@ -25,6 +25,7 @@ try {
     $resources = & (Join-Path $PSScriptRoot 'verify-resources.ps1') -Project $project
     if (!$resources.verified) { throw 'Whisper bundle verification failed.' }
     $buildArgs = @('build','--ci','--no-sign','--bundles','nsis','--config',$config)
+    foreach ($overlay in $ExtraConfig) { $buildArgs += @('--config', $overlay) }
     $profile = 'release'
     if ($Debug) { $buildArgs += '--debug'; $profile = 'debug' }
     & ./node_modules/.bin/tauri.cmd @buildArgs

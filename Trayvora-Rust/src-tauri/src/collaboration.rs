@@ -47,6 +47,14 @@ impl Delivery {
         matches!(self.next, Next::Reply)
     }
 
+    /// Fills the saved default round count into a discussion that did not choose one.
+    pub(crate) fn with_default_rounds(mut self, rounds: u8) -> Self {
+        if matches!(self.next, Next::Discuss) && self.rounds.is_none() {
+            self.rounds = Some(rounds.clamp(1, 10));
+        }
+        self
+    }
+
     pub(crate) fn with_phrase(mut self, infer: impl FnOnce() -> Option<Next>) -> Self {
         if matches!(self.next, Next::Reply) {
             self.next = infer().unwrap_or(Next::Reply);
@@ -245,6 +253,20 @@ pub fn plan(recipient: &str, delivery: Option<Delivery>) -> Result<Plan, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_default_rounds_apply_only_to_discussions_without_a_count() {
+        let discuss = Delivery::default().with_phrase(|| Some(Next::Discuss));
+        let plan_for = |delivery: Delivery| plan("codex", Some(delivery)).unwrap().follow.len();
+        assert_eq!(plan_for(discuss.clone()), 10);
+        assert_eq!(plan_for(discuss.clone().with_default_rounds(2)), 4);
+        let explicit = Delivery {
+            next: Next::Discuss,
+            rounds: Some(3),
+        };
+        assert_eq!(plan_for(explicit.with_default_rounds(7)), 6);
+        assert!(Delivery::default().with_default_rounds(7).rounds.is_none());
+    }
 
     #[test]
     fn routing_phrases_fill_the_default_without_overriding_an_explicit_choice() {

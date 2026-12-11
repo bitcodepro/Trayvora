@@ -35,8 +35,10 @@ export default function LegacyPreferencesImport() {
       <h3>Import from Trayvora Classic</h3>
       <p className="subtle">
         Choose the old settings folder to import appearance, recognition,
-        playback and voice shortcuts. The imported fields update this profile.
-        Set an OpenAI API key in this installation if needed.
+        playback, voice shortcuts, templates, routing phrases, discussion
+        settings, interface language, MCP appearance access and the deep
+        question history. The imported fields update this profile. Set an
+        OpenAI API key in this installation if needed.
       </p>
       <button type="button" disabled={busy} onClick={() => void chooseAndImport()}>
         {busy ? "Importing settings…" : "Import legacy settings…"}

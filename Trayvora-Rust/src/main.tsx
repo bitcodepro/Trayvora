@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import VoiceReviewWindow from "./VoiceReviewWindow";
 import FloatingVoiceAgent from "./FloatingVoiceAgent";
+import { startLanguage } from "./i18n";
 
 declare global {
   interface Window {
@@ -26,3 +27,4 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <Surface />
   </React.StrictMode>,
 );
+void startLanguage();

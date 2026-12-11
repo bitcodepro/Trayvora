@@ -475,12 +475,33 @@ impl Run {
                     _ => "failed",
                 }
                 .into();
+                crate::error_log::write(
+                    &self.engine.data_root,
+                    &format!(
+                        "Sessions · {}",
+                        if turn.step.agent == collaboration::Agent::Claude {
+                            "Claude"
+                        } else if desktop {
+                            "Codex Desktop"
+                        } else {
+                            "Codex"
+                        }
+                    ),
+                    Some(&format!("discussion \"{}\"", session.title)),
+                    &error,
+                );
                 progress.reply.error = Some(error);
                 (status, None)
             }
         };
         use crate::diagnostics::{record, Event};
-        if self.persist(turn.step.agent, &progress, None).is_err() {
+        if let Err(error) = self.persist(turn.step.agent, &progress, None) {
+            crate::error_log::write(
+                &self.engine.data_root,
+                "Saving the agent reply",
+                Some(&format!("discussion \"{}\"", session.title)),
+                &error,
+            );
             record(&self.engine.data_root, Event::ReplyPersistenceFailed);
             return (Status::Unconfirmed, None);
         }
@@ -564,16 +585,17 @@ impl Run {
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
-            let selected_workspace = session
-                .workspace
-                .as_deref()
-                .map(std::path::Path::new)
-                .unwrap_or(&self.engine.working_directory);
             let (actual, workspace) = if let Some(thread) = thread {
                 let workspace = client.resume_with_workspace(thread).await?;
                 (thread.to_owned(), workspace)
             } else {
-                let created = client.create_thread(selected_workspace).await?;
+                // Without a selected workspace, use the dated new-chat folder Codex Desktop uses itself.
+                let selected_workspace = match session.workspace.as_deref() {
+                    Some(path) => std::path::PathBuf::from(path),
+                    None => crate::chat_folders::new_chat_folder()
+                        .unwrap_or_else(|_| self.engine.working_directory.clone()),
+                };
+                let created = client.create_thread(&selected_workspace).await?;
                 _writer = Some(claude_binding::reserve_codex(
                     &self.engine,
                     profile.as_deref(),

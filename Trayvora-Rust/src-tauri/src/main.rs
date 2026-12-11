@@ -3,12 +3,14 @@
 mod account_login;
 mod account_probe;
 mod account_runtime;
+mod activity_log;
 mod activity_runtime;
 mod agent_activity;
 mod attachments;
 mod audio_files;
 mod audio_playback;
 mod autostart;
+mod chat_folders;
 mod claude_binding;
 mod claude_cli;
 mod claude_followup;
@@ -22,6 +24,7 @@ mod decisions;
 mod delivery_runtime;
 mod diagnostics;
 mod discussion_folders;
+mod error_log;
 mod explorer_runtime;
 mod explorer_watch;
 mod external_dictation;
@@ -36,6 +39,7 @@ mod legacy_catalog;
 mod legacy_import;
 mod legacy_preferences;
 mod legacy_preferences_runtime;
+mod legacy_shell;
 mod loopback;
 mod mcp;
 mod media_encoding;
@@ -45,6 +49,7 @@ mod microphone;
 mod notifications;
 mod openai_audio;
 mod openai_questions;
+mod package_check;
 mod portable_update;
 mod power;
 mod preview_diff;
@@ -56,10 +61,12 @@ mod queue;
 mod queue_runtime;
 mod reconciliation;
 mod secret;
+mod shell_settings;
 mod storage;
 mod terminal_commands;
 mod terminal_pty;
 mod terminal_runtime;
+mod tray;
 mod update_apply;
 mod update_runtime;
 mod voice;
@@ -1944,6 +1951,9 @@ async fn export_speech_file(
         } else {
             diagnostics::Event::AudioExportFailed
         };
+        if let Err(error) = &result {
+            error_log::write(&engine.data_root, "Audio export", None, error);
+        }
         diagnostics::record(&engine.data_root, event);
     }
     result
@@ -2226,6 +2236,12 @@ fn on_shortcut(app: &AppHandle, key: tauri_plugin_global_shortcut::Shortcut) {
         let action = lock(&engine.shortcuts)
             .ok()
             .and_then(|active| active.action(&key));
+        if let Some(action) = action {
+            activity_log::add(
+                activity_log::PRESS_KIND,
+                format!("{} pressed", activity_log::describe(action)),
+            );
+        }
         use hotkeys::Action;
         use voice_routes::Mode;
         let mode = match action {
@@ -2269,6 +2285,7 @@ fn maintain_desktop_settings(app: AppHandle, engine: Arc<Engine>) {
             lock(&shortcut_engine.shortcuts)?.apply(&shortcut_app, desired)
         })();
         if let Err(error) = result {
+            error_log::write(&shortcut_engine.data_root, "Global shortcuts", None, &error);
             shortcut_event(&shortcut_app, "error", Some(error));
         }
     });
@@ -2372,85 +2389,35 @@ fn show_workspace(app: &AppHandle) {
     }
 }
 
-fn configure_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
-
-    let show = MenuItem::with_id(app, "show", "Show Trayvora", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Trayvora", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "Hide to tray", true, None::<&str>)?;
-    let floating = MenuItem::with_id(
-        app,
-        "floating",
-        "Show floating microphone",
-        true,
-        None::<&str>,
-    )?;
-    let quick = MenuItem::with_id(app, "quick", "Quick questions", true, None::<&str>)?;
-    let deep = MenuItem::with_id(app, "deep", "Deep questions", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let updates = MenuItem::with_id(app, "updates", "Updates…", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "stop-audio", "Stop audio", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show, &hide, &floating, &quick, &deep, &settings, &updates, &stop, &quit,
-        ],
-    )?;
-    let mut builder = TrayIconBuilder::with_id("trayvora")
-        .tooltip("Trayvora")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_workspace(app),
-            "hide" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
-            "floating" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = floating_voice::show(&app) {
-                        shortcut_event(&app, "error", Some(error));
-                    }
-                });
-            }
-            "quick" | "deep" | "settings" | "updates" => {
-                show_workspace(app);
-                let _ = app.emit_to("main", "tray-open", event.id().as_ref());
-            }
-            "stop-audio" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let engine = app.state::<Arc<Engine>>();
-                    let _ = stop_question(engine.clone());
-                    let _ = voice_runtime::cancel_audio(&app, &engine);
-                    shortcut_event(&app, "cancelled", None);
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
-                show_workspace(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+/// Shows a startup failure that happened before the window could open.
+fn startup_failed(message: &str) {
+    eprintln!("Trayvora: {message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(&format!(
+            "Trayvora could not start.\n\n{message}\n\nThe error was saved in the error log."
+        ));
+        let title = wide("Trayvora");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
-    builder.build(app)?;
-    Ok(())
 }
 
 fn main() {
+    if let Ok(data) = data_directory() {
+        error_log::install_panic_hook(data);
+    }
+    if std::env::args_os().any(|arg| arg == package_check::ARGUMENT) {
+        std::process::exit(package_check::run());
+    }
     let mut args = std::env::args_os().skip(1);
     if args
         .next()
@@ -2473,7 +2440,7 @@ fn main() {
         }
         return;
     }
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, key, event| {
@@ -2487,8 +2454,21 @@ fn main() {
             show_workspace(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // Closing the main window keeps Trayvora in the tray; Quit in the tray menu exits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let data = data_directory().map_err(io::Error::other)?;
+            error_log::notify_with(app.handle().clone());
+            activity_log::start(&data, app.handle().clone());
+            let pruned = data.clone();
+            std::thread::spawn(move || error_log::prune(&pruned));
             app.manage(Arc::new(
                 setup_engine(data.clone()).map_err(io::Error::other)?,
             ));
@@ -2496,7 +2476,7 @@ fn main() {
                 .data_directory(data.join("webview"))
                 .visible(!std::env::args_os().any(|arg| arg == "--start-hidden"))
                 .build()?;
-            configure_tray(app)?;
+            tray::configure(app)?;
             diagnostics::record(&data, diagnostics::Event::Started);
             if let Ok(playback) = audio_playback::load_settings(&data) {
                 volume_wheel::set_enabled(playback.alt_wheel);
@@ -2508,7 +2488,10 @@ fn main() {
                         *state = subscription;
                     }
                 }
-                Err(error) => eprintln!("Trayvora: {error}"),
+                Err(error) => {
+                    eprintln!("Trayvora: {error}");
+                    error_log::write(&data, "Windows power events", None, &error);
+                }
             }
             maintain_desktop_settings(
                 app.handle().clone(),
@@ -2526,6 +2509,14 @@ fn main() {
             delete_session,
             folder_runtime::import_legacy_organizer,
             legacy_preferences_runtime::import_legacy_preferences,
+            error_log::error_log_entries,
+            error_log::clear_error_log,
+            activity_log::activity_log_entries,
+            activity_log::clear_activity_log,
+            shell_settings::get_shell_preferences,
+            shell_settings::save_ui_language,
+            shell_settings::save_discussion_rounds,
+            autostart::remove_legacy_startup,
             folder_runtime::get_discussion_folders,
             folder_runtime::discussion_rows,
             folder_runtime::add_discussion_folder,
@@ -2667,9 +2658,19 @@ fn main() {
             export_speech_file,
             stop_audio
         ])
-        .build(tauri::generate_context!())
-        .expect("Could not start Trayvora")
-        .run(|app, event| {
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            let message = error.to_string();
+            if let Ok(data) = data_directory() {
+                error_log::write_kind(&data, "Startup", None, "Startup", &message, "");
+            }
+            startup_failed(&message);
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let engine = app.state::<Arc<Engine>>();
                 if let Ok(jobs) = engine.jobs.lock() {
