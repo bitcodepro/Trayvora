@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   File,
   Folder,
   FolderOpen,
+  GitBranch,
+  GitBranchPlus,
   GitCompareArrows,
   Plus,
   RefreshCw,
@@ -56,6 +60,9 @@ export function WorkspaceExplorer({
   const [cache, setCache] = useState<Record<string, Cached>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [refresh, setRefresh] = useState(0);
+  const [rootNotes, setRootNotes] = useState<
+    Record<string, { text: string; error?: boolean; busy?: boolean }>
+  >({});
   const scopes = useRef(new Map<string, Set<string>>());
   const knownRoots = useRef(new Map<string, Set<string>>());
   const cacheScope = useRef("");
@@ -154,6 +161,77 @@ export function WorkspaceExplorer({
     }
     for (const node of nodes.values()) void load(node, true, explicitRefresh);
   }, [token]);
+
+  useEffect(() => {
+    setRootNotes({});
+  }, [scope]);
+
+  // Refresh after files or Git metadata change on disk.
+  useEffect(() => {
+    if (!sessionId || !visible || pending || !roots.length) return;
+    let disposed = false;
+    let last = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bump = () => {
+      timer = undefined;
+      last = Date.now();
+      if (!disposed) setRefresh((value) => value + 1);
+    };
+    const stop = listen<{ sessionId: string }>("explorer-changed", (event) => {
+      if (disposed || event.payload.sessionId !== sessionId || timer) return;
+      timer = setTimeout(bump, Math.max(0, last + 1500 - Date.now()));
+    });
+    void invoke("watch_explorer", { id: sessionId }).catch(() => {
+      /* The Refresh button still works without a watcher. */
+    });
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      void stop.then((unlisten) => unlisten());
+      void invoke("unwatch_explorer", { id: sessionId }).catch(() => {});
+    };
+  }, [sessionId, visible, pending, rootSignature]);
+
+  async function rootAction(
+    rootId: string,
+    command:
+      | "open_workspace_folder"
+      | "workspace_git_head"
+      | "initialize_workspace_git",
+  ) {
+    if (!sessionId) return;
+    const captured = scope;
+    setRootNotes((previous) => ({
+      ...previous,
+      [rootId]: { text: "Working…", busy: true },
+    }));
+    try {
+      const text = await invoke<string | null>(command, {
+        id: sessionId,
+        rootId,
+      });
+      if (captured !== scope) return;
+      setRootNotes((previous) => ({
+        ...previous,
+        [rootId]: {
+          text:
+            command === "open_workspace_folder"
+              ? "Opened in File Explorer."
+              : command === "initialize_workspace_git"
+                ? "Git repository created.\n" + (text ?? "")
+                : (text ?? ""),
+        },
+      }));
+      if (command === "initialize_workspace_git")
+        setRefresh((value) => value + 1);
+    } catch (reason) {
+      if (captured !== scope) return;
+      setRootNotes((previous) => ({
+        ...previous,
+        [rootId]: { text: String(reason), error: true },
+      }));
+    }
+  }
 
   function toggle(node: Node) {
     const key = nodeKey(node);
@@ -383,6 +461,41 @@ export function WorkspaceExplorer({
                   <FolderOpen size={16} />
                   <strong>{root.label}</strong>
                 </button>
+                <button
+                  className="workspace-root-action"
+                  aria-label={"Open " + root.label + " in File Explorer"}
+                  title="Open in File Explorer"
+                  disabled={rootNotes[root.id]?.busy}
+                  onClick={() => void rootAction(root.id, "open_workspace_folder")}
+                >
+                  <ExternalLink size={13} />
+                </button>
+                <button
+                  className="workspace-root-action"
+                  aria-label={"Read Git branch and HEAD of " + root.label}
+                  title="Read Git branch and HEAD"
+                  disabled={rootNotes[root.id]?.busy}
+                  onClick={() => void rootAction(root.id, "workspace_git_head")}
+                >
+                  <GitBranch size={13} />
+                </button>
+                {!onlyChanges &&
+                  cache[key]?.data &&
+                  !cache[key]?.loading &&
+                  cache[key]?.data?.entries.length === 0 &&
+                  !cache[key]?.data?.truncated && (
+                    <button
+                      className="workspace-root-action"
+                      aria-label={"Initialize Git in " + root.label}
+                      title="Initialize Git in this empty folder"
+                      disabled={rootNotes[root.id]?.busy}
+                      onClick={() =>
+                        void rootAction(root.id, "initialize_workspace_git")
+                      }
+                    >
+                      <GitBranchPlus size={13} />
+                    </button>
+                  )}
                 {root.source === "additional" && removeFolder && (
                   <button
                     className="workspace-remove"
@@ -394,6 +507,31 @@ export function WorkspaceExplorer({
                   </button>
                 )}
               </div>
+              {rootNotes[root.id] && (
+                <div
+                  className={
+                    "workspace-root-note" +
+                    (rootNotes[root.id].error ? " is-error" : "")
+                  }
+                  role={rootNotes[root.id].error ? "alert" : "status"}
+                >
+                  <span>{rootNotes[root.id].text}</span>
+                  {!rootNotes[root.id].busy && (
+                    <button
+                      aria-label="Dismiss"
+                      onClick={() =>
+                        setRootNotes((previous) => {
+                          const next = { ...previous };
+                          delete next[root.id];
+                          return next;
+                        })
+                      }
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )}
               {open && (
                 <div role="group">{children(node, 1, new Set([key]))}</div>
               )}

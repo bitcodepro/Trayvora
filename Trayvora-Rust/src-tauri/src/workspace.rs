@@ -12,6 +12,40 @@ pub struct FileEntry {
     pub status: Option<String>,
 }
 
+/// A local folder on a drive, with no symbolic link or junction in the path or any parent.
+/// Network shares and device paths (`\\server\share`, `\\?\C:\`) are rejected.
+pub fn local_folder(path: &std::path::Path) -> Result<PathBuf, String> {
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\") || text.starts_with("//") || !path.is_absolute() {
+        return Err("Choose a local project folder on a drive.".into());
+    }
+    #[cfg(windows)]
+    if !matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) {
+        return Err("Choose a local project folder on a drive.".into());
+    }
+    let full =
+        std::path::absolute(path).map_err(|_| "Choose a local project folder on a drive.")?;
+    for entry in full.ancestors() {
+        let metadata = fs::symlink_metadata(entry)
+            .map_err(|_| "Choose an existing folder without symbolic links or junctions.")?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = false;
+        if reparse || metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("Choose an existing folder without symbolic links or junctions.".into());
+        }
+    }
+    Ok(full)
+}
+
 pub fn relative_key(relative: &str) -> Result<String, String> {
     if relative.is_empty() {
         return Ok(String::new());
@@ -81,6 +115,67 @@ pub fn read_file(root: &str, relative: &str) -> Result<String, String> {
     }
     fs::read_to_string(target).map_err(|e| format!("Cannot preview this file as text: {e}"))
 }
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn accepts_existing_workspace_and_normalizes_its_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let expected = std::path::absolute(folder.path()).unwrap();
+        assert_eq!(local_folder(&folder.path().join(".")).unwrap(), expected);
+        fs::create_dir(folder.path().join("child")).unwrap();
+        assert_eq!(
+            local_folder(&folder.path().join("child").join("..")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn rejects_paths_outside_local_drive() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("missing-project");
+        let file = folder.path().join("file.txt");
+        fs::write(&file, "x").unwrap();
+        for path in [
+            r"relative\project",
+            r"\\server\project",
+            r"\\?\E:\project",
+            r"\\?\UNC\server\project",
+            r"\\.\C:\project",
+            missing.to_str().unwrap(),
+            file.to_str().unwrap(),
+        ] {
+            assert!(local_folder(Path::new(path)).is_err(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_and_folders_below_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("target");
+        fs::create_dir_all(target.join("inner")).unwrap();
+        let link = folder.path().join("link");
+        let created = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output();
+        if !created.is_ok_and(|output| output.status.success()) || !link.exists() {
+            eprintln!("Skipping junction test: mklink /J is not permitted here.");
+            return;
+        }
+        assert!(local_folder(&target).is_ok());
+        assert!(local_folder(&link).is_err());
+        assert!(local_folder(&link.join("inner")).is_err());
+        // Removing the junction leaves the target intact.
+        fs::remove_dir(&link).unwrap();
+        assert!(target.join("inner").is_dir());
+    }
+}
+
 #[cfg(test)]
 mod diff_tests {
     use super::*;

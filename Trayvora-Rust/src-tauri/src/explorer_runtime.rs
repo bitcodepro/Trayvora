@@ -70,6 +70,8 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Choose an absolute workspace folder.".into());
     }
+    // Saved roots may use the verbatim form of a local drive path.
+    workspace::local_folder(Path::new(&display(path)))?;
     let directory = std::fs::canonicalize(path)
         .map_err(|error| format!("Workspace is unavailable: {error}"))?;
     if !directory.is_dir() {
@@ -195,6 +197,7 @@ pub(crate) async fn add_explorer_folder(
 ) -> Result<Session, String> {
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        workspace::local_folder(&path)?;
         let path = identity(&canonical(&path)?)?;
         edit_session(&engine, &id, |session| {
             if session.explorer_folders.len() >= 16 && !session.explorer_folders.contains(&path) {

@@ -268,11 +268,18 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
             }
         }
         if let Some(home) = std::env::var_os("USERPROFILE") {
-            candidates.push(PathBuf::from(home).join(".local/bin").join(if claude {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".local/bin").join(if claude {
                 "claude.exe"
             } else {
                 "codex.exe"
             }));
+            if claude && home.is_absolute() {
+                // Claude Desktop bundles Claude Code under its own app data folder.
+                candidates.extend(desktop_bundled_claude(
+                    &home.join("AppData").join("Local").join("Claude-Data"),
+                ));
+            }
         }
     }
     for candidate in candidates {
@@ -307,6 +314,49 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
         "Could not find {}. Set its executable path in Settings.",
         if claude { "Claude Code" } else { "Codex" }
     ))
+}
+
+fn bundled_version(name: &str) -> Option<Vec<u32>> {
+    let parts = name
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (2..=4).contains(&parts.len()).then_some(parts)
+}
+
+/// Claude Code copies bundled with Claude Desktop:
+/// `Claude-Data\<package>\claude-code\<version>\<build>\claude.exe`, newest version first.
+pub(crate) fn desktop_bundled_claude(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let folders = |path: &std::path::Path| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    let mut versions = folders(root)
+        .into_iter()
+        .map(|package| package.join("claude-code"))
+        .filter(|folder| folder.is_dir())
+        .flat_map(|folder| folders(&folder))
+        .filter_map(|folder| {
+            let version = bundled_version(folder.file_name()?.to_str()?)?;
+            Some((version, folder))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .flat_map(|(_, folder)| {
+            let mut builds = folders(&folder);
+            builds.sort();
+            builds
+        })
+        .map(|build| build.join("claude.exe"))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 fn completed_codex_message(value: &Value) -> Option<&str> {
@@ -348,6 +398,38 @@ mod tests {
         assert!(!provider_failed(
             &json!({"type":"result","is_error":false,"result":"Done"})
         ));
+    }
+    #[test]
+    fn desktop_bundled_claude_prefers_the_newest_numeric_version() {
+        let root = tempfile::tempdir().unwrap();
+        let place = |package: &str, version: &str, build: &str| {
+            let folder = root
+                .path()
+                .join(package)
+                .join("claude-code")
+                .join(version)
+                .join(build);
+            std::fs::create_dir_all(&folder).unwrap();
+            // Placeholder file only; it is never started.
+            std::fs::write(folder.join("claude.exe"), b"").unwrap();
+            folder.join("claude.exe")
+        };
+        let old = place("package-a", "2.9.1", "build");
+        let newest = place("package-b", "2.10.0", "build");
+        place("package-a", "latest", "build");
+        std::fs::create_dir_all(
+            root.path()
+                .join("package-c")
+                .join("claude-code")
+                .join("3.0.0")
+                .join("empty"),
+        )
+        .unwrap();
+        assert_eq!(desktop_bundled_claude(root.path()), vec![newest, old]);
+        assert!(desktop_bundled_claude(&root.path().join("missing")).is_empty());
+        assert_eq!(bundled_version("1.2.3.4"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(bundled_version("1"), None);
+        assert_eq!(bundled_version("1.2-beta"), None);
     }
     #[tokio::test]
     async fn stopped_request_never_starts_a_process() {

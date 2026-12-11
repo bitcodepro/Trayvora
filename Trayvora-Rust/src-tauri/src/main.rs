@@ -23,6 +23,7 @@ mod delivery_runtime;
 mod diagnostics;
 mod discussion_folders;
 mod explorer_runtime;
+mod explorer_watch;
 mod external_dictation;
 mod floating_voice;
 mod folder_runtime;
@@ -71,6 +72,7 @@ mod whisper_models;
 mod windows_speech;
 mod workbench;
 mod workspace;
+mod workspace_actions;
 mod workspace_git;
 
 use serde::{Deserialize, Serialize};
@@ -312,13 +314,11 @@ fn set_workspace(
     id: String,
     workspace: Option<String>,
 ) -> Result<Session, String> {
+    let workspace = workspace
+        .map(|path| workspace::local_folder(std::path::Path::new(&path)))
+        .transpose()?
+        .map(|path| path.to_string_lossy().into_owned());
     edit_session(&engine, &id, |session| {
-        if let Some(path) = &workspace {
-            let dir = PathBuf::from(path);
-            if !dir.is_absolute() || !dir.is_dir() {
-                return Err("Choose an existing workspace folder.".into());
-            }
-        }
         if session.workspace != workspace {
             require_empty_queue(session)?;
             // A provider session belongs to the workspace where it was started.
@@ -2644,6 +2644,11 @@ fn main() {
             explorer_runtime::explorer_read_file,
             explorer_runtime::explorer_read_diff,
             explorer_runtime::explorer_adjacent_change,
+            workspace_actions::open_workspace_folder,
+            workspace_actions::workspace_git_head,
+            workspace_actions::initialize_workspace_git,
+            explorer_watch::watch_explorer,
+            explorer_watch::unwatch_explorer,
             preview_runtime::open_code_preview,
             preview_runtime::ask_about_preview,
             activity_runtime::draft_activity_question,
