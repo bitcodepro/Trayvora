@@ -40,9 +40,16 @@ pub enum Next {
 pub struct Delivery {
     next: Next,
     rounds: Option<u8>,
+    /// Chosen routing for a message to Trayvora's own Codex (C# VoiceOverlay "Routing").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<crate::request_routing::RequestRoute>,
 }
 
 impl Delivery {
+    pub(crate) fn route(&self) -> crate::request_routing::RequestRoute {
+        self.route.unwrap_or_default()
+    }
+
     pub(crate) fn reply_only(&self) -> bool {
         matches!(self.next, Next::Reply)
     }
@@ -110,7 +117,7 @@ impl Step {
     }
 }
 
-/// Longest message sent inline. Codex limits the size of one turn's input.
+/// Longest message sent inline. A longer one is saved as a file ([`for_agent_with_file`]).
 pub const MAX_INLINE_CHARS: usize = 12_000;
 const PREVIEW_CHARS: usize = 1_500;
 
@@ -163,6 +170,37 @@ pub fn for_agent_with_file(
     Ok((message, Some(file)))
 }
 
+/// The text and the turn files one agent run receives (C# DiscussionWindow delivery: ForAgentWithFile,
+/// then the long-message file ahead of the attachments). Claude reads a long message from its file
+/// through the attachment folder it may access. Codex gets the file and `attachments` as turn
+/// files whose text is put into the turn whole (C# CodexSession.AttachmentInput): Trayvora's own
+/// Codex runs without the shell tool and cannot open a file by its path.
+pub fn for_agent_run(
+    agent: Agent,
+    text: &str,
+    folder: impl FnOnce() -> Result<std::path::PathBuf, String>,
+    name: &str,
+    attachments: &[crate::codex_desktop::TurnAttachment],
+) -> Result<(String, Vec<crate::codex_desktop::TurnAttachment>), String> {
+    let (message, file) = for_agent_with_file(text, folder, name)?;
+    if agent == Agent::Claude {
+        return Ok((message, Vec::new()));
+    }
+    let mut files = Vec::with_capacity(attachments.len() + 1);
+    if let Some(path) = file {
+        files.push(crate::codex_desktop::TurnAttachment {
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path,
+            image: false,
+        });
+    }
+    files.extend(attachments.iter().cloned());
+    Ok((message, files))
+}
+
 fn utc_stamp() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,7 +232,7 @@ pub struct Plan {
 }
 
 pub fn plan(recipient: &str, delivery: Option<Delivery>) -> Result<Plan, String> {
-    let Delivery { next, rounds } = delivery.unwrap_or_default();
+    let Delivery { next, rounds, .. } = delivery.unwrap_or_default();
     let lead = match recipient {
         "codex" => Agent::Codex,
         "claude" => Agent::Claude,
@@ -263,6 +301,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Discuss,
             rounds: Some(3),
+            route: None,
         };
         assert_eq!(plan_for(explicit.with_default_rounds(7)), 6);
         assert!(Delivery::default().with_default_rounds(7).rounds.is_none());
@@ -275,6 +314,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Relay,
             rounds: None,
+            route: None,
         };
         let resolved = explicit.with_phrase(|| panic!("the explicit route must skip inference"));
         assert!(matches!(resolved.next, Next::Relay));
@@ -286,6 +326,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Relay,
                 rounds: None,
+                route: None,
             }),
         )
         .unwrap();
@@ -301,6 +342,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Discuss,
                 rounds: Some(2),
+                route: None,
             }),
         )
         .unwrap();
@@ -344,12 +386,78 @@ mod tests {
         assert_eq!(utc_stamp().len(), 15);
     }
     #[test]
+    fn long_message_is_inlined_for_codex_exec_and_a_path_for_claude() {
+        let folder = tempfile::tempdir().unwrap();
+        let text = format!("{}FINAL SENTENCE", "Long requirement. ".repeat(2_000));
+        let notes = folder.path().join("notes.txt");
+        std::fs::write(&notes, "ATTACHED NOTE").unwrap();
+        let attachment = crate::codex_desktop::TurnAttachment {
+            name: "notes.txt".into(),
+            path: notes,
+            image: false,
+        };
+
+        let (claude, files) = for_agent_run(
+            Agent::Claude,
+            &text,
+            || Ok(folder.path().to_owned()),
+            "user-to-claude",
+            std::slice::from_ref(&attachment),
+        )
+        .unwrap();
+        assert!(files.is_empty());
+        assert!(claude.contains("Read the whole file before you answer: "));
+        assert!(claude.contains(&folder.path().display().to_string()));
+        assert!(!claude.contains("FINAL SENTENCE"));
+
+        let (message, files) = for_agent_run(
+            Agent::Codex,
+            &text,
+            || Ok(folder.path().to_owned()),
+            "user-to-codex",
+            std::slice::from_ref(&attachment),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].name, "notes.txt");
+        let prompt = crate::providers::exec_prompt(&message, &files);
+        // The whole message reaches Codex before the user's own attachment.
+        let whole = prompt.find(&text).expect("the whole message is inlined");
+        assert!(whole < prompt.find("ATTACHED NOTE").unwrap());
+        assert!(prompt.starts_with("[Trayvora: this message is long"));
+
+        let (short, files) = for_agent_run(
+            Agent::Codex,
+            "Short",
+            || panic!("no file for a short message"),
+            "x",
+            &[],
+        )
+        .unwrap();
+        assert_eq!((short.as_str(), files.len()), ("Short", 0));
+    }
+
+    #[test]
+    fn composer_route_reaches_the_delivery_and_defaults_to_automatic() {
+        use crate::request_routing::RequestRoute;
+        let chosen: Delivery =
+            serde_json::from_value(serde_json::json!({"next":"reply","rounds":5,"route":"local-git"}))
+                .unwrap();
+        assert_eq!(chosen.route(), RequestRoute::LocalGit);
+        let saved: Delivery =
+            serde_json::from_value(serde_json::json!({"next":"relay"})).unwrap();
+        assert_eq!(saved.route(), RequestRoute::Auto);
+        assert!(serde_json::to_value(&saved).unwrap().get("route").is_none());
+    }
+
+    #[test]
     fn rejects_an_ambiguous_lead_and_unbounded_rounds() {
         assert!(plan(
             "both",
             Some(Delivery {
                 next: Next::Relay,
-                rounds: None
+                rounds: None,
+                route: None,
             })
         )
         .is_err());
@@ -357,7 +465,8 @@ mod tests {
             "claude",
             Some(Delivery {
                 next: Next::Discuss,
-                rounds: Some(255)
+                rounds: Some(255),
+                route: None,
             })
         )
         .is_err());
