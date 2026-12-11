@@ -2786,6 +2786,7 @@ fn main() {
             transcribe_audio,
             transcribe_audio_batch,
             get_recording_level,
+            volume_wheel::volume_wheel_available,
             export_transcript,
             export_audio_batch,
             get_playback_settings,

@@ -17,6 +17,7 @@ export default function PlaybackSettings() {
   const [outputs, setOutputs] = useState<Output[]>([]);
   const [voices, setVoices] = useState<Voice[]>([]);
   const [error, setError] = useState("");
+  const [wheelAvailable, setWheelAvailable] = useState(true);
   const saving = useRef(Promise.resolve());
   const revision = useRef(0);
 
@@ -38,6 +39,9 @@ export default function PlaybackSettings() {
       .then(setSettings)
       .catch((reason) => setError(String(reason)));
     void refresh();
+    void invoke<boolean>("volume_wheel_available")
+      .then(setWheelAvailable)
+      .catch(() => setWheelAvailable(false));
     const off = listen<Preferences>(
       "playback-settings-changed",
       ({ payload }) => setSettings(payload),
@@ -168,8 +172,15 @@ export default function PlaybackSettings() {
             save({ ...settings, altWheel: event.target.checked })
           }
         />
-        Alt + mouse wheel adjusts Trayvora volume
+        Alt + mouse wheel adjusts Trayvora volume, also while audio plays
+        {settings.altWheel ? ` (${Math.round(settings.volume * 100)}%)` : ""}
       </label>
+      {settings.altWheel && !wheelAvailable && (
+        <p className="subtle" role="status">
+          Alt + mouse wheel is unavailable: Windows did not allow the mouse
+          hook. Use the volume control instead.
+        </p>
+      )}
       {missing && (
         <p className="subtle">
           Connect the saved output device or choose another output.
