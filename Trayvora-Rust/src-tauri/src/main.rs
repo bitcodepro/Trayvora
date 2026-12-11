@@ -2293,7 +2293,8 @@ fn configured_shortcuts(engine: &Engine) -> Result<hotkeys::Preferences, String>
         Some(shortcuts) => {
             serde_json::from_value(shortcuts.clone()).map_err(|error| error.to_string())
         }
-        None => Ok(hotkeys::Preferences::default()),
+        // Distinct defaults apply only while the user has not saved shortcuts.
+        None => Ok(hotkeys::Preferences::defaults()),
     }
 }
 
@@ -2323,13 +2324,14 @@ async fn save_shortcuts(
         let next = hotkeys::Shortcuts::parse(&shortcuts)?;
         let mut active = lock(&engine.shortcuts)?;
         let previous = *active;
-        active.apply(&app, next)?;
+        // A shortcut Windows refuses keeps every previous binding and is not saved.
+        active.apply(&mut hotkeys::AppRegistrar(&app), next, true)?;
         if let Err(error) = mcp::update_settings(&engine.data_root, |mut settings| {
             settings["shortcuts"] =
                 serde_json::to_value(&shortcuts).map_err(|error| error.to_string())?;
             Ok(settings)
         }) {
-            let _ = active.apply(&app, previous);
+            let _ = active.apply(&mut hotkeys::AppRegistrar(&app), previous, true);
             return Err(error);
         }
         Ok(shortcuts)
@@ -2391,11 +2393,19 @@ fn maintain_desktop_settings(app: AppHandle, engine: Arc<Engine>) {
     let shortcut_engine = engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = (|| {
-            let desired = hotkeys::Shortcuts::parse(&configured_shortcuts(&shortcut_engine)?)?;
-            lock(&shortcut_engine.shortcuts)?.apply(&shortcut_app, desired)
+            let (desired, mut warnings) =
+                hotkeys::Shortcuts::parse_lenient(&configured_shortcuts(&shortcut_engine)?);
+            warnings.extend(lock(&shortcut_engine.shortcuts)?.apply(
+                &mut hotkeys::AppRegistrar(&shortcut_app),
+                desired,
+                false,
+            )?);
+            Ok::<_, String>(warnings)
         })();
-        if let Err(error) = result {
-            shortcut_event(&shortcut_app, "error", Some(error));
+        match result {
+            Ok(warnings) if warnings.is_empty() => {}
+            Ok(warnings) => shortcut_event(&shortcut_app, "error", Some(warnings.join(" "))),
+            Err(error) => shortcut_event(&shortcut_app, "error", Some(error)),
         }
     });
     tauri::async_runtime::spawn(async move {

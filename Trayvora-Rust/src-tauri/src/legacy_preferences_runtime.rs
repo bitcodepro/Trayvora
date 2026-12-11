@@ -208,7 +208,11 @@ pub(crate) async fn import_legacy_preferences(
             .map(|legacy| configured_shortcuts(&engine).map(|current| legacy.merge(current)))
             .transpose()?;
         if let Some(shortcuts) = &shortcuts {
-            active_shortcuts.apply(&app, hotkeys::Shortcuts::parse(shortcuts)?)?;
+            active_shortcuts.apply(
+                &mut hotkeys::AppRegistrar(&app),
+                hotkeys::Shortcuts::parse(shortcuts)?,
+                true,
+            )?;
         }
 
         let volume = plan.playback.as_ref().and_then(|playback| playback.volume);
@@ -236,7 +240,11 @@ pub(crate) async fn import_legacy_preferences(
             })
         });
         if let Err(error) = save {
-            if shortcuts.is_some() && active_shortcuts.apply(&app, previous_shortcuts).is_err() {
+            if shortcuts.is_some()
+                && active_shortcuts
+                    .apply(&mut hotkeys::AppRegistrar(&app), previous_shortcuts, true)
+                    .is_err()
+            {
                 return Err(format!(
                     "{error} The earlier shortcut registrations could not all be restored."
                 ));

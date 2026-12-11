@@ -4650,28 +4650,34 @@ export default function App() {
             <>
               <p className="subtle">
                 Press the same recording shortcut again to stop. Leave a field
-                empty to disable it.
+                empty to disable it. Use Ctrl, Alt or Win with a letter, digit,
+                Space or F-key; F1–F24 may be used alone. A shortcut that
+                Windows or another app already uses is not saved.
               </p>
               {(
                 [
-                  ["dictate", "Dictate to composer", "Ctrl+Shift+Z"],
-                  ["anywhere", "Dictate anywhere", "Ctrl+Shift+X"],
+                  ["dictate", "Dictate to composer", "Ctrl+Alt+Shift+D"],
+                  ["anywhere", "Dictate anywhere", "Ctrl+Alt+Shift+A"],
                   [
                     "desktopDictation",
                     "Dictate into Codex Desktop",
-                    "Ctrl+Shift+D",
+                    "Ctrl+Alt+Shift+C",
                   ],
-                  ["autoSend", "Record and send in background", "Ctrl+Shift+G"],
-                  ["review", "Record and review", "Ctrl+Shift+J"],
+                  [
+                    "autoSend",
+                    "Record and send in background",
+                    "Ctrl+Alt+Shift+X",
+                  ],
+                  ["review", "Record and review", "Ctrl+Shift+Z"],
                   [
                     "sendReview",
                     "Send reviewed transcript",
-                    "Ctrl+Shift+Enter",
+                    "Ctrl+Alt+Shift+V",
                   ],
-                  ["quick", "Quick question by voice", "Ctrl+Shift+Q"],
-                  ["deep", "Deep question by voice", "Ctrl+Shift+D"],
-                  ["systemAudio", "Ask about system audio", "Ctrl+Shift+L"],
-                  ["stopAudio", "Stop audio", "Ctrl+Shift+X"],
+                  ["quick", "Quick question by voice", "Ctrl+Alt+Shift+Q"],
+                  ["deep", "Deep question by voice", "Ctrl+Alt+Shift+L"],
+                  ["systemAudio", "Ask about system audio", "Ctrl+Alt+Shift+W"],
+                  ["stopAudio", "Stop audio", "Ctrl+Alt+Shift+S"],
                 ] as const
               ).map(([key, label, example]) => (
                 <label key={key}>
