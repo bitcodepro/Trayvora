@@ -37,7 +37,7 @@ pub struct Draft {
 
 impl Draft {
     pub(crate) fn consume(&mut self, entry: &Entry) {
-        if self.text.trim() == entry.text {
+        if self.text.trim() == entry.text || entry.typed.as_deref() == Some(self.text.trim()) {
             self.text.clear();
             self.attachment_ids.retain(|id| !entry.attachment_ids.contains(id));
         }
@@ -74,6 +74,9 @@ pub struct Entry {
     pub decision_route: Option<crate::decisions::Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_route: Option<crate::voice_routes::Route>,
+    /// The text as typed when a routing phrase was removed from `text`; clears the composer draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
 }
 
 impl Entry {
@@ -105,6 +108,7 @@ impl Entry {
             touches,
             decision_route: None,
             voice_route: None,
+            typed: None,
         })
     }
 

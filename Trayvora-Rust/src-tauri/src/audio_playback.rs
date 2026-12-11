@@ -50,7 +50,7 @@ impl Default for PlaybackSettings {
         Self {
             output_device: None,
             volume: 1.0,
-            alt_wheel: false,
+            alt_wheel: true,
             language: SpeechLanguage::Auto,
             windows_voice: None,
         }

@@ -75,6 +75,7 @@ import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import RecordingLevel from "./RecordingLevel";
 import ReadableReply from "./ReadableReply";
 import "./theme.css";
 import "./app.css";
@@ -151,6 +152,7 @@ type Preferences = {
   plainReplies?: boolean;
   openaiTranscriptionModel?: string;
   openaiVoice?: string;
+  openaiSpeed?: number;
   speechRate?: number;
   openaiQuestionModel?: string;
   allowAudioMcp?: boolean;
@@ -1318,10 +1320,15 @@ export default function App() {
           recording: "Recording from global shortcut…",
           transcribing: "Transcribing…",
           finished: "Transcript ready.",
+          nospeech: "No speech detected.",
+          draft: "The destination changed. Your transcript was kept as a draft.",
           error: "Shortcut action failed.",
         };
         setAudioStatus(labels[payload.phase] ?? "");
-        if (payload.phase === "finished" && payload.text)
+        if (
+          (payload.phase === "finished" || payload.phase === "draft") &&
+          payload.text
+        )
           voiceDraft.current(payload.text);
         if (payload.phase === "error" && payload.text) setError(payload.text);
       },
@@ -2326,7 +2333,8 @@ export default function App() {
         setAudioStatus("Transcribing microphone recording…");
         setRecording(false);
         const text = await run<string>("stop_recording");
-        if (text !== undefined) {
+        if (text === "") setAudioStatus("No speech detected.");
+        else if (text !== undefined) {
           setAudioText(text);
           if (selected === selectVersion.current) setDraft(text);
           setAudioStatus("Transcript ready.");
@@ -3620,6 +3628,7 @@ export default function App() {
                   >
                     {discussionMic ? <Square size={15} /> : <Mic size={15} />}
                   </button>
+                  {discussionMic && <RecordingLevel active />}
                   <button
                     type="button"
                     title="Send dictated messages and read completed replies aloud"
@@ -4271,6 +4280,7 @@ export default function App() {
             <p role="status" className="subtle">
               {audioStatus}
             </p>
+            <RecordingLevel active={recording} />
           </div>
         </div>
       )}
@@ -4774,28 +4784,34 @@ export default function App() {
             <>
               <p className="subtle">
                 Press the same recording shortcut again to stop. Leave a field
-                empty to disable it.
+                empty to disable it. Use Ctrl, Alt or Win with a letter, digit,
+                Space or F-key; F1–F24 may be used alone. A shortcut that
+                Windows or another app already uses is not saved.
               </p>
               {(
                 [
-                  ["dictate", "Dictate to composer", "Ctrl+Shift+Z"],
-                  ["anywhere", "Dictate anywhere", "Ctrl+Shift+X"],
+                  ["dictate", "Dictate to composer", "Ctrl+Alt+Shift+D"],
+                  ["anywhere", "Dictate anywhere", "Ctrl+Alt+Shift+A"],
                   [
                     "desktopDictation",
                     "Dictate into Codex Desktop",
-                    "Ctrl+Shift+D",
+                    "Ctrl+Alt+Shift+C",
                   ],
-                  ["autoSend", "Record and send in background", "Ctrl+Shift+G"],
-                  ["review", "Record and review", "Ctrl+Shift+J"],
+                  [
+                    "autoSend",
+                    "Record and send in background",
+                    "Ctrl+Alt+Shift+X",
+                  ],
+                  ["review", "Record and review", "Ctrl+Shift+Z"],
                   [
                     "sendReview",
                     "Send reviewed transcript",
-                    "Ctrl+Shift+Enter",
+                    "Ctrl+Alt+Shift+V",
                   ],
-                  ["quick", "Quick question by voice", "Ctrl+Shift+Q"],
-                  ["deep", "Deep question by voice", "Ctrl+Shift+D"],
-                  ["systemAudio", "Ask about system audio", "Ctrl+Shift+L"],
-                  ["stopAudio", "Stop audio", "Ctrl+Shift+X"],
+                  ["quick", "Quick question by voice", "Ctrl+Alt+Shift+Q"],
+                  ["deep", "Deep question by voice", "Ctrl+Alt+Shift+L"],
+                  ["systemAudio", "Ask about system audio", "Ctrl+Alt+Shift+W"],
+                  ["stopAudio", "Stop audio", "Ctrl+Alt+Shift+S"],
                 ] as const
               ).map(([key, label, example]) => (
                 <label key={key}>
@@ -4962,7 +4978,7 @@ export default function App() {
               <label>
                 OpenAI voice
                 <select
-                  value={settings.openaiVoice ?? "alloy"}
+                  value={settings.openaiVoice ?? "marin"}
                   onChange={(event) =>
                     void save({ ...settings, openaiVoice: event.target.value })
                   }
@@ -4987,7 +5003,26 @@ export default function App() {
                 </select>
               </label>
               <label>
-                Speech rate
+                OpenAI speed
+                <input
+                  key={"openai-speed-" + legacyPreferencesRevision}
+                  type="number"
+                  min={0.25}
+                  max={4}
+                  step={0.05}
+                  defaultValue={settings.openaiSpeed ?? 1.15}
+                  onBlur={(event) => {
+                    const speed = event.currentTarget.valueAsNumber;
+                    if (speed >= 0.25 && speed <= 4)
+                      void save({
+                        ...settings,
+                        openaiSpeed: Math.round(speed * 100) / 100,
+                      });
+                  }}
+                />
+              </label>
+              <label>
+                Windows speech rate
                 <input
                   key={legacyPreferencesRevision}
                   type="number"

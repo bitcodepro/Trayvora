@@ -89,6 +89,12 @@ pub enum Completion {
     Deep {
         text: String,
     },
+    /// Silence or an empty transcript: a normal outcome, nothing is sent (C# "No speech detected").
+    NoSpeech,
+    /// The discussion or recipient changed while recording: the transcript is kept as a draft.
+    Draft {
+        text: String,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -193,8 +199,11 @@ impl VoiceRoutes {
             return Err("This voice capture is no longer active.".into());
         }
         let capture = self.active.take().expect("capture identity checked");
-        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
-            return Err("The recognized text is empty or exceeds the voice limit.".into());
+        if text.trim().is_empty() {
+            return Ok(Completion::NoSpeech);
+        }
+        if text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+            return Err("The recognized text exceeds the voice limit.".into());
         }
         match capture.mode {
             Mode::Dictate => Ok(Completion::Composer { text: text.into() }),
@@ -208,7 +217,9 @@ impl VoiceRoutes {
                 let route = capture
                     .route
                     .ok_or("The captured voice route is missing.")?;
-                validate_current(&route, current_route)?;
+                if validate_current(&route, current_route).is_err() {
+                    return Ok(Completion::Draft { text: text.into() });
+                }
                 if capture.mode == Mode::AutoSend {
                     return Ok(Completion::Send {
                         text: text.into(),
@@ -387,19 +398,39 @@ mod tests {
         );
     }
     #[test]
-    fn stale_generation_or_recipient_never_sends() {
-        for mutate in [0, 1, 2] {
-            let mut state = VoiceRoutes::default();
-            let capture = begin(&mut state, Mode::AutoSend);
-            let mut changed = route();
-            match mutate {
-                0 => changed.room = "room-b".into(),
-                1 => changed.generation = "new-thread".into(),
-                _ => changed.recipient = "claude".into(),
+    fn stale_generation_or_recipient_never_sends_and_keeps_a_draft() {
+        for mode in [Mode::AutoSend, Mode::Review] {
+            for mutate in [0, 1, 2, 3] {
+                let mut state = VoiceRoutes::default();
+                let capture = begin(&mut state, mode);
+                let mut changed = route();
+                match mutate {
+                    0 => changed.room = "room-b".into(),
+                    1 => changed.generation = "new-thread".into(),
+                    2 => changed.recipient = "claude".into(),
+                    _ => {}
+                }
+                let current = (mutate != 3).then_some(&changed);
+                assert_eq!(
+                    state.complete(&capture, "hello", current, 0).unwrap(),
+                    Completion::Draft {
+                        text: "hello".into()
+                    }
+                );
+                assert!(state.active_id().is_none());
+                assert!(state.reviews.is_empty());
             }
-            assert!(state
-                .complete(&capture, "hello", Some(&changed), 0)
-                .is_err());
+        }
+    }
+    #[test]
+    fn silence_is_a_normal_outcome_for_every_mode() {
+        for mode in [Mode::Dictate, Mode::AutoSend, Mode::Review, Mode::Quick, Mode::Deep] {
+            let mut state = VoiceRoutes::default();
+            let capture = begin(&mut state, mode);
+            assert_eq!(
+                state.complete(&capture, " \n ", Some(&route()), 0).unwrap(),
+                Completion::NoSpeech
+            );
             assert!(state.active_id().is_none());
         }
     }

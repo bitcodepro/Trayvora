@@ -1183,5 +1183,18 @@
   "Long lines are shortened. Selection refers only to the displayed content.": "Довгі рядки скорочено. Виділення стосується лише показаного вмісту.",
   "Choose file… (open any local text file read-only)": "Вибрати файл… (відкрити будь-який локальний текстовий файл лише для читання)",
   "Choose a local file to preview": "Виберіть локальний файл для перегляду",
-  "Dismiss": "Закрити"
+  "Dismiss": "Закрити",
+  "Press the same recording shortcut again to stop. Leave a field empty to disable it. Use Ctrl, Alt or Win with a letter, digit, Space or F-key; F1–F24 may be used alone. A shortcut that Windows or another app already uses is not saved.": "Щоб зупинити запис, натисніть те саме сполучення ще раз. Залиште поле порожнім, щоб вимкнути сполучення. Використовуйте Ctrl, Alt або Win з літерою, цифрою, пробілом чи F-клавішею; F1–F24 можна використовувати окремо. Сполучення, яке вже зайняте Windows або іншою програмою, не зберігається.",
+  "OpenAI speed": "Швидкість OpenAI",
+  "Windows speech rate": "Швидкість мовлення Windows",
+  "Alt + mouse wheel adjusts Trayvora volume, also while audio plays": "Alt + коліщатко миші змінює гучність Trayvora, зокрема під час відтворення",
+  "Alt + mouse wheel is unavailable: Windows did not allow the mouse hook. Use the volume control instead.": "Alt + коліщатко миші недоступне: Windows не дозволила перехоплення миші. Скористайтеся регулятором гучності.",
+  "Recording level": "Рівень запису",
+  "Recorded": "Записано",
+  "sec": "с",
+  "Loudest level": "Найгучніший рівень",
+  "Silence": "Тиша",
+  "Use phrases such as “обсуди с Клодом” or “… перешли Клоду” anywhere in a message sent from the discussion composer. One phrase per line. A forwarding phrase is removed from the sent text. An explicitly selected review or discussion takes priority.": "Використовуйте фрази на кшталт «обсуди с Клодом» або «… перешли Клоду» будь-де в повідомленні, надісланому з поля введення обговорення. Одна фраза на рядок. Фраза пересилання вилучається з надісланого тексту. Явно вибрані перевірка чи обговорення мають пріоритет.",
+  "Also catch built-in variations (other word forms, “потом/затем/then …”, → Claude, #codex)": "Також розпізнавати вбудовані варіанти (інші форми слів, «потом/затем/then …», → Claude, #codex)",
+  "Saved microphone": "Збережений мікрофон"
 }

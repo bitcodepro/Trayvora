@@ -71,22 +71,15 @@ fn merge_playback(
     if let Some(voice) = &playback.openai_voice {
         stored["openaiVoice"] = json!(voice);
     }
-    let cloud = stored["speechBackend"] == "openai";
-    let rate = if cloud {
-        playback.openai_speed.and_then(|speed| {
-            let step = ((speed - 1.0) / 0.075).round() as i32;
-            if (-10..=10).contains(&step) && (1.0 + step as f32 * 0.075 - speed).abs() < 0.001 {
-                Some(step)
-            } else {
-                warnings.push(
-                    "The legacy OpenAI speed has no exact match. The current rate was kept.".into(),
-                );
-                None
-            }
-        })
-    } else {
-        playback.windows_rate
-    };
+    if let Some(speed) = playback
+        .openai_speed
+        .filter(|speed| speed.is_finite() && (0.25..=4.0).contains(speed))
+    {
+        stored["openaiSpeed"] = json!(speed);
+    }
+    // The OpenAI speed is its own setting now; the shared rate is the Windows voice rate.
+    let _ = warnings;
+    let rate = playback.windows_rate;
     if let Some(rate) = rate {
         stored["speechRate"] = json!(rate);
     }
@@ -219,7 +212,11 @@ pub(crate) async fn import_legacy_preferences(
             .map(|legacy| configured_shortcuts(&engine).map(|current| legacy.merge(current)))
             .transpose()?;
         if let Some(shortcuts) = &shortcuts {
-            active_shortcuts.apply(&app, hotkeys::Shortcuts::parse(shortcuts)?)?;
+            active_shortcuts.apply(
+                &mut hotkeys::AppRegistrar(&app),
+                hotkeys::Shortcuts::parse(shortcuts)?,
+                true,
+            )?;
         }
 
         let volume = plan.playback.as_ref().and_then(|playback| playback.volume);
@@ -248,7 +245,11 @@ pub(crate) async fn import_legacy_preferences(
             })
         });
         if let Err(error) = save {
-            if shortcuts.is_some() && active_shortcuts.apply(&app, previous_shortcuts).is_err() {
+            if shortcuts.is_some()
+                && active_shortcuts
+                    .apply(&mut hotkeys::AppRegistrar(&app), previous_shortcuts, true)
+                    .is_err()
+            {
                 return Err(format!(
                     "{error} The earlier shortcut registrations could not all be restored."
                 ));

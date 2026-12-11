@@ -452,14 +452,44 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
                 Completion::Send { route, text } => deliver(app, engine, &route, text),
                 Completion::Review { token, .. } => present_review(app, engine, token),
                 Completion::Quick { text } => {
-                    question(app, engine, openai_questions::Mode::Short, text).await
+                    let read_aloud = reads_answer_aloud(engine, mode);
+                    question(app, engine, openai_questions::Mode::Short, text, read_aloud).await
                 }
                 Completion::Deep { text } => {
-                    question(app, engine, openai_questions::Mode::Long, text).await
+                    let read_aloud = reads_answer_aloud(engine, mode);
+                    question(app, engine, openai_questions::Mode::Long, text, read_aloud).await
+                }
+                Completion::NoSpeech => {
+                    if visible {
+                        shortcut_event(app, "nospeech", None);
+                    }
+                    set_tray_status(app, "Trayvora · No speech detected");
+                    Ok(())
+                }
+                Completion::Draft { text } => {
+                    show_workspace(app);
+                    shortcut_event(app, "draft", Some(text));
+                    Ok(())
                 }
             }
         }
     }
+}
+
+/// Computer-sound questions are always answered aloud; voice questions only when read-aloud
+/// (Voice mode) is on (C# VoiceOverlay.AskQuestionAsync).
+fn reads_answer_aloud(engine: &Engine, mode: Mode) -> bool {
+    answer_aloud(
+        mode,
+        lock(&engine.voice_runtime.target)
+            .ok()
+            .and_then(|target| target.as_ref().map(|target| target.voice_mode))
+            .unwrap_or(false),
+    )
+}
+
+fn answer_aloud(mode: Mode, read_aloud: bool) -> bool {
+    mode == Mode::System || read_aloud
 }
 
 async fn question(
@@ -467,6 +497,7 @@ async fn question(
     engine: &Engine,
     mode: openai_questions::Mode,
     text: String,
+    read_aloud: bool,
 ) -> Result<(), String> {
     let kind = if matches!(mode, openai_questions::Mode::Short) {
         "quick"
@@ -488,10 +519,25 @@ async fn question(
         "voice-question-finished",
         serde_json::json!({"mode":mode,"history":history}),
     );
-    if let Some(last) = history.exchanges.last() {
-        crate::play_speech(engine, &last.answer, None).await?;
+    if read_aloud {
+        if let Some(last) = history.exchanges.last() {
+            crate::play_speech(engine, &last.answer, None).await?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_computer_sound_or_read_aloud_speaks_the_answer() {
+        assert!(answer_aloud(Mode::System, false));
+        assert!(!answer_aloud(Mode::Quick, false));
+        assert!(!answer_aloud(Mode::Deep, false));
+        assert!(answer_aloud(Mode::Quick, true));
+        assert!(answer_aloud(Mode::Deep, true));
+    }
 }
 
 fn present_review(app: &AppHandle, engine: &Arc<Engine>, token: String) -> Result<(), String> {

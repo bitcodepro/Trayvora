@@ -276,13 +276,10 @@ fn playback(value: &Value, warnings: &mut Vec<String>) -> Option<LegacyPlayback>
         )
         .then(|| voice.to_owned())
     });
-    // Return only values that round-trip through Trayvora's single shared rate.
-    // Caller chooses the rate of the playback provider that will actually be selected.
+    // The OpenAI speed is imported as its own setting (0.25 to 4, as the OpenAI API accepts).
     output.openai_speed = playback_field(value, "OpenAiSpeed", warnings, |item| {
         let speed = item.as_f64()?;
-        let rate = ((speed - 1.0) / 0.075).round();
-        ((-10.0..=10.0).contains(&rate) && (1.0 + rate * 0.075 - speed).abs() < 0.00001)
-            .then_some(speed as f32)
+        (0.25..=4.0).contains(&speed).then_some(speed as f32)
     });
     output.volume = playback_field(value, "Volume", warnings, |item| {
         item.as_i64()
@@ -414,7 +411,7 @@ mod tests {
         .unwrap();
         fs::write(
             temp.path().join(PLAYBACK),
-            json!({"OpenAiSpeed": 2.0, "Volume": 83}).to_string(),
+            json!({"OpenAiSpeed": 5.0, "Volume": 83}).to_string(),
         )
         .unwrap();
         let plan = load(temp.path()).unwrap();

@@ -10,6 +10,7 @@ mod attachments;
 mod audio_files;
 mod audio_playback;
 mod autostart;
+mod capture;
 mod chat_folders;
 mod claude_binding;
 mod claude_cli;
@@ -48,6 +49,7 @@ mod media_runtime;
 mod microphone;
 mod notifications;
 mod openai_audio;
+mod openai_http;
 mod openai_questions;
 mod package_check;
 mod portable_update;
@@ -111,6 +113,8 @@ struct Settings {
     speech_backend: SpeechBackend,
     openai_transcription_model: String,
     openai_voice: String,
+    /// OpenAI speed multiplier, separate from the Windows voice rate (C# PlaybackOptions).
+    openai_speed: f32,
     speech_rate: i32,
     openai_question_model: String,
     allow_audio_mcp: bool,
@@ -134,7 +138,8 @@ impl Default for Settings {
             transcription_backend: TranscriptionBackend::Whisper,
             speech_backend: SpeechBackend::Windows,
             openai_transcription_model: "gpt-4o-mini-transcribe".into(),
-            openai_voice: "alloy".into(),
+            openai_voice: "marin".into(),
+            openai_speed: 1.15,
             speech_rate: 0,
             openai_question_model: openai_questions::DEFAULT_MODEL.into(),
             allow_audio_mcp: false,
@@ -195,6 +200,18 @@ struct AudioState {
     stop: Option<watch::Sender<bool>>,
     reply_room: Option<String>,
     recording: Option<ActiveRecording>,
+    last_recording: Option<RecordingSummary>,
+}
+
+/// Live meter while recording, then the summary of the last recording (C# "loudest level").
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingSummary {
+    recording: bool,
+    level: f32,
+    loudest: f32,
+    seconds: f64,
+    silent: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -234,6 +251,30 @@ impl Recording {
             Self::System(recorder) => recorder.stop(),
         }
     }
+    fn level(&self) -> Arc<capture::Level> {
+        match self {
+            Self::Microphone(recorder) => recorder.level(),
+            Self::System(recorder) => recorder.level(),
+        }
+    }
+}
+
+#[tauri::command]
+fn get_recording_level(engine: AppState<'_>) -> Result<Option<RecordingSummary>, String> {
+    let state = lock(&engine.audio)?;
+    Ok(match &state.recording {
+        Some(active) => {
+            let level = active.recording.level();
+            Some(RecordingSummary {
+                recording: true,
+                level: level.current(),
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent: false,
+            })
+        }
+        None => state.last_recording,
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
@@ -395,6 +436,9 @@ fn save_settings(engine: AppState<'_>, settings: Settings) -> Result<Settings, S
     }
     if !(-10..=10).contains(&settings.speech_rate) {
         return Err("Set a playback rate between -10 and 10.".into());
+    }
+    if !settings.openai_speed.is_finite() || !(0.25..=4.0).contains(&settings.openai_speed) {
+        return Err("Set an OpenAI speed between 0.25 and 4.".into());
     }
     if settings.openai_question_model.is_empty()
         || settings.openai_question_model.len() > 100
@@ -943,15 +987,11 @@ fn send_message(
     attachment_ids: Option<Vec<String>>,
     delivery: Option<collaboration::Delivery>,
 ) -> Result<Session, String> {
-    let delivery = delivery
-        .unwrap_or_default()
-        .with_phrase(|| key_phrases::detect(&engine.data_root, &agent, &text));
-    let entry = queue::Entry::new(
-        agent,
-        text.trim().to_owned(),
-        attachment_ids.unwrap_or_default(),
-        delivery,
-    )?;
+    let (delivery, text, typed) =
+        key_phrases::apply(&engine.data_root, &agent, delivery.unwrap_or_default(), &text);
+    let mut entry =
+        queue::Entry::new(agent, text, attachment_ids.unwrap_or_default(), delivery)?;
+    entry.typed = typed;
     queue_runtime::enqueue(&app, engine.inner(), &id, entry)
 }
 
@@ -994,20 +1034,21 @@ async fn submit_message(
     intent: SubmitIntent,
     expected_delivery: Option<String>,
 ) -> Result<SubmitOutcome, String> {
-    let text = text.trim();
-    let delivery = if agent == "both" {
-        collaboration::Delivery::default()
+    let (delivery, routed, typed) = if agent == "both" {
+        (collaboration::Delivery::default(), text.trim().to_owned(), None)
     } else if matches!(intent, SubmitIntent::Update) {
-        delivery
+        (delivery, text.trim().to_owned(), None)
     } else {
-        delivery.with_phrase(|| key_phrases::detect(&engine.data_root, &agent, text))
+        key_phrases::apply(&engine.data_root, &agent, delivery, &text)
     };
-    let entry = queue::Entry::new(
+    let text = routed.as_str();
+    let mut entry = queue::Entry::new(
         agent.clone(),
         text.to_owned(),
         attachment_ids,
         delivery.clone(),
     )?;
+    entry.typed = typed;
     if !matches!(intent, SubmitIntent::Queue) {
         if let Some(id) = id
             .as_deref()
@@ -1352,7 +1393,7 @@ impl Transcriber {
         preferences: &voice_preferences::Preferences,
         place: voice_preferences::Place,
     ) -> Result<Self, String> {
-        match preferences.backend_for(place) {
+        match preferences.backend_with_key(place, secret::configured(&engine.data_root)) {
             voice_preferences::Backend::Whisper => {
                 let (executable, model) = whisper_paths(settings, preferences)?;
                 Ok(Self::Whisper {
@@ -1492,12 +1533,41 @@ async fn finish_recording_for(engine: &Engine, owner: Option<&str>) -> Result<St
             language,
             ..
         } = recorder;
+        let level = recording.level();
         let path = tauri::async_runtime::spawn_blocking(move || recording.stop())
             .await
             .map_err(|error| error.to_string())??;
-        let result = transcriber
-            .transcribe(&path, Some(&language), &mut stop)
-            .await;
+        let checked = path.clone();
+        let peak = tauri::async_runtime::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|peak| peak);
+        let silent = peak.as_ref().is_ok_and(|peak| capture::is_silent(*peak));
+        if let Ok(mut state) = lock(&engine.audio) {
+            state.last_recording = Some(RecordingSummary {
+                recording: false,
+                level: 0.0,
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent,
+            });
+        }
+        // Silence never reaches Whisper or OpenAI; an empty transcript means "No speech detected".
+        // Long recordings are split near two-minute marks so no upload exceeds the OpenAI limit.
+        let result = match peak {
+            Ok(_) if silent => Ok(String::new()),
+            Ok(_) => transcribe_selected_file(
+                &transcriber,
+                &path,
+                &engine.recording_directory,
+                &language,
+                false,
+                &mut stop,
+            )
+            .await
+            .map(|(text, _)| text),
+            Err(error) => Err(error),
+        };
         let _ = std::fs::remove_file(path);
         result
     }
@@ -1523,9 +1593,17 @@ async fn transcribe_audio(
         &mut stop,
     )
     .await
-    .map(|(text, _)| text);
+    .and_then(|(text, _)| require_transcript(text));
     lock(&engine.audio)?.stop = None;
     result
+}
+
+fn require_transcript(text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        Err("No speech detected.".into())
+    } else {
+        Ok(text)
+    }
 }
 
 async fn transcribe_selected_file(
@@ -1563,6 +1641,13 @@ async fn transcribe_selected_file(
         .map_err(|_| "Audio segmentation stopped.")??;
         audio = rest;
         let Some(clip) = clip else { break };
+        let checked = clip.audio.clone();
+        let peak = tokio::task::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|_| "Audio level check stopped.")?;
+        if peak.is_ok_and(capture::is_silent) {
+            continue;
+        }
         let text = match transcriber {
             Transcriber::Whisper {
                 executable,
@@ -1616,9 +1701,6 @@ async fn transcribe_selected_file(
             output.push_str("\n\n");
         }
         output.push_str(text);
-    }
-    if output.is_empty() {
-        return Err("No usable transcript was produced.".into());
     }
     let captions = captions.finish();
     Ok((output, (!captions.is_empty()).then_some(captions)))
@@ -1696,7 +1778,8 @@ async fn transcribe_audio_batch(
             subtitles,
             &mut stop,
         )
-        .await;
+        .await
+        .and_then(|(text, subtitles)| Ok((require_transcript(text)?, subtitles)));
         match result {
             Ok((text, subtitles)) => rows.push(AudioTranscript {
                 name,
@@ -1876,7 +1959,7 @@ async fn synthesize_speech(
                 text,
                 "gpt-4o-mini-tts",
                 &settings.openai_voice,
-                1.0 + (rate as f32) * 0.075,
+                settings.openai_speed,
                 stop,
             )
             .await
@@ -1904,19 +1987,40 @@ async fn export_speech_file(
     let rate = settings.speech_rate;
     let mut stop = start_audio(&engine)?;
     let result = async {
+        // OpenAI reads at most 4096 characters per request: longer text is generated in pieces
+        // split at sentence ends and joined into one file (C# TextToAudioView).
+        let pieces = audio_files::split_speech(&text, OPENAI_SPEECH_PIECE);
         let bytes = match (settings.speech_backend, format) {
-            (SpeechBackend::OpenAi, SpeechFormat::Mp3) => {
+            (SpeechBackend::OpenAi, SpeechFormat::Mp3) if pieces.len() <= 1 => {
                 let key = secret::get(&engine.data_root)?;
                 openai_audio::synthesize_formatted(
                     &key,
                     &text,
                     "gpt-4o-mini-tts",
                     &settings.openai_voice,
-                    1.0 + (rate as f32) * 0.075,
+                    settings.openai_speed,
                     format,
                     &mut stop,
                 )
                 .await?
+            }
+            (SpeechBackend::OpenAi, format) => {
+                let mut clips = Vec::with_capacity(pieces.len());
+                for piece in &pieces {
+                    if *stop.borrow() {
+                        return Err("Speech cancelled.".into());
+                    }
+                    clips.push(synthesize_speech(&engine, &settings, piece, rate, &mut stop).await?);
+                }
+                let wav = tauri::async_runtime::spawn_blocking(move || audio_files::join_wav(&clips))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                match format {
+                    SpeechFormat::Wav => wav,
+                    SpeechFormat::Mp3 => {
+                        windows_speech::encode_mp3(&engine.data_root, wav, stop.clone()).await?
+                    }
+                }
             }
             (_, format) => {
                 let wav = synthesize_speech(&engine, &settings, &text, rate, &mut stop).await?;
@@ -1959,6 +2063,8 @@ async fn export_speech_file(
     result
 }
 
+const OPENAI_SPEECH_PIECE: usize = 4000;
+
 async fn play_speech(engine: &Engine, text: &str, rate: Option<i32>) -> Result<(), String> {
     speech_with_scope(engine, text, rate, None).await
 }
@@ -1984,28 +2090,16 @@ async fn speech_with_scope(
     let result = async {
         let playback = audio_playback::load_settings(&engine.data_root)?;
         let limit = if matches!(settings.speech_backend, SpeechBackend::OpenAi) {
-            3900
+            OPENAI_SPEECH_PIECE
         } else {
             30_000
         };
-        let mut remaining = text.trim();
-        while !remaining.is_empty() && !*stop.borrow() {
-            let end = remaining
-                .char_indices()
-                .nth(limit)
-                .map_or(remaining.len(), |(index, _)| index);
-            let split = if end < remaining.len() {
-                remaining[..end]
-                    .rfind(char::is_whitespace)
-                    .filter(|&i| i > end / 2)
-                    .unwrap_or(end)
-            } else {
-                end
-            };
-            let (part, rest) = remaining.split_at(split);
-            let wav = synthesize_speech(engine, &settings, part, rate, &mut stop).await?;
+        for part in audio_files::split_speech(text, limit) {
+            if *stop.borrow() {
+                break;
+            }
+            let wav = synthesize_speech(engine, &settings, &part, rate, &mut stop).await?;
             audio_playback::play_wav_with_settings(wav, &stop, &playback).await?;
-            remaining = rest.trim_start();
         }
         Ok(())
     }
@@ -2177,7 +2271,8 @@ fn configured_shortcuts(engine: &Engine) -> Result<hotkeys::Preferences, String>
         Some(shortcuts) => {
             serde_json::from_value(shortcuts.clone()).map_err(|error| error.to_string())
         }
-        None => Ok(hotkeys::Preferences::default()),
+        // Distinct defaults apply only while the user has not saved shortcuts.
+        None => Ok(hotkeys::Preferences::defaults()),
     }
 }
 
@@ -2207,13 +2302,14 @@ async fn save_shortcuts(
         let next = hotkeys::Shortcuts::parse(&shortcuts)?;
         let mut active = lock(&engine.shortcuts)?;
         let previous = *active;
-        active.apply(&app, next)?;
+        // A shortcut Windows refuses keeps every previous binding and is not saved.
+        active.apply(&mut hotkeys::AppRegistrar(&app), next, true)?;
         if let Err(error) = mcp::update_settings(&engine.data_root, |mut settings| {
             settings["shortcuts"] =
                 serde_json::to_value(&shortcuts).map_err(|error| error.to_string())?;
             Ok(settings)
         }) {
-            let _ = active.apply(&app, previous);
+            let _ = active.apply(&mut hotkeys::AppRegistrar(&app), previous, true);
             return Err(error);
         }
         Ok(shortcuts)
@@ -2281,12 +2377,22 @@ fn maintain_desktop_settings(app: AppHandle, engine: Arc<Engine>) {
     let shortcut_engine = engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = (|| {
-            let desired = hotkeys::Shortcuts::parse(&configured_shortcuts(&shortcut_engine)?)?;
-            lock(&shortcut_engine.shortcuts)?.apply(&shortcut_app, desired)
+            let (desired, mut warnings) =
+                hotkeys::Shortcuts::parse_lenient(&configured_shortcuts(&shortcut_engine)?);
+            warnings.extend(lock(&shortcut_engine.shortcuts)?.apply(
+                &mut hotkeys::AppRegistrar(&shortcut_app),
+                desired,
+                false,
+            )?);
+            Ok::<_, String>(warnings)
         })();
-        if let Err(error) = result {
-            error_log::write(&shortcut_engine.data_root, "Global shortcuts", None, &error);
-            shortcut_event(&shortcut_app, "error", Some(error));
+        match result {
+            Ok(warnings) if warnings.is_empty() => {}
+            Ok(warnings) => shortcut_event(&shortcut_app, "error", Some(warnings.join(" "))),
+            Err(error) => {
+                error_log::write(&shortcut_engine.data_root, "Global shortcuts", None, &error);
+                shortcut_event(&shortcut_app, "error", Some(error));
+            }
         }
     });
     tauri::async_runtime::spawn(async move {
@@ -2648,6 +2754,8 @@ fn main() {
             stop_message,
             transcribe_audio,
             transcribe_audio_batch,
+            get_recording_level,
+            volume_wheel::volume_wheel_available,
             export_transcript,
             export_audio_batch,
             get_playback_settings,

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -45,109 +45,226 @@ pub enum Action {
     Deep,
 }
 
+impl Preferences {
+    /// Distinct defaults from the C# app (VoiceHotkeys), used only while nothing has been saved.
+    pub fn defaults() -> Self {
+        let pick = |key: &str| Some(format!("Ctrl+Alt+Shift+{key}"));
+        Self {
+            review: Some("Ctrl+Shift+Z".into()),
+            auto_send: pick("X"),
+            send_review: pick("V"),
+            dictate: pick("D"),
+            deep: pick("L"),
+            quick: pick("Q"),
+            system_audio: pick("W"),
+            stop_audio: pick("S"),
+            anywhere: pick("A"),
+            desktop_dictation: None,
+        }
+    }
+
+    fn entries(&self) -> [(Action, &Option<String>); 10] {
+        [
+            (Action::Dictate, &self.dictate),
+            (Action::Anywhere, &self.anywhere),
+            (Action::DesktopDictation, &self.desktop_dictation),
+            (Action::StopAudio, &self.stop_audio),
+            (Action::SystemAudio, &self.system_audio),
+            (Action::AutoSend, &self.auto_send),
+            (Action::Review, &self.review),
+            (Action::SendReview, &self.send_review),
+            (Action::Quick, &self.quick),
+            (Action::Deep, &self.deep),
+        ]
+    }
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dictate => "Dictate to composer",
+            Self::Anywhere => "Dictate anywhere",
+            Self::DesktopDictation => "Dictate into Codex Desktop",
+            Self::StopAudio => "Stop audio",
+            Self::SystemAudio => "Ask about system audio",
+            Self::AutoSend => "Record and send in background",
+            Self::Review => "Record and review",
+            Self::SendReview => "Send reviewed transcript",
+            Self::Quick => "Quick question by voice",
+            Self::Deep => "Deep question by voice",
+        }
+    }
+}
+
+/// Space, letters, digits and F1-F24 (C# HotkeyShortcut.IsSupportedKey). A global shortcut needs
+/// Ctrl, Alt or Win; Shift alone would block typing. F-keys may also be used alone.
+fn parse_key(value: &str) -> Result<Shortcut, String> {
+    let key = value
+        .parse::<Shortcut>()
+        .map_err(|error| format!("Invalid shortcut {value}: {error}"))?;
+    let code = format!("{:?}", key.key);
+    let function = code
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    let supported = function
+        || code == "Space"
+        || (code.len() == 4 && code.starts_with("Key"))
+        || (code.len() == 6 && code.starts_with("Digit"));
+    if !supported {
+        return Err(format!(
+            "{value}: use a letter, digit, Space or F1-F24 for a global shortcut."
+        ));
+    }
+    let strong = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER;
+    if !key.mods.intersects(strong) && !function {
+        return Err(format!(
+            "{value}: a global shortcut must include Ctrl, Alt or Win (F-keys may be used alone)."
+        ));
+    }
+    Ok(key)
+}
+
+/// Registers and releases global shortcuts. Implemented by the app and by tests.
+pub trait Registrar {
+    fn register(&mut self, key: Shortcut) -> Result<(), String>;
+    fn unregister(&mut self, key: Shortcut) -> Result<(), String>;
+}
+
+pub struct AppRegistrar<'a>(pub &'a AppHandle);
+
+impl Registrar for AppRegistrar<'_> {
+    fn register(&mut self, key: Shortcut) -> Result<(), String> {
+        self.0
+            .global_shortcut()
+            .register(key)
+            .map_err(|error| error.to_string())
+    }
+    fn unregister(&mut self, key: Shortcut) -> Result<(), String> {
+        self.0
+            .global_shortcut()
+            .unregister(key)
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl Shortcuts {
+    /// Strict parsing for saving: every entry must be valid and distinct.
     pub fn parse(preferences: &Preferences) -> Result<Self, String> {
-        fn parse_key(value: &Option<String>) -> Result<Option<Shortcut>, String> {
-            let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(None);
-            };
-            let key = value
-                .parse::<Shortcut>()
-                .map_err(|error| format!("Invalid shortcut: {error}"))?;
-            if key.mods.is_empty() {
-                return Err("A global shortcut must include Ctrl, Alt, Shift or Super.".into());
-            }
-            Ok(Some(key))
+        let (keys, problems) = Self::parse_lenient(preferences);
+        match problems.into_iter().next() {
+            Some(problem) => Err(problem),
+            None => Ok(keys),
         }
-        let keys = Self {
-            dictate: parse_key(&preferences.dictate)?,
-            anywhere: parse_key(&preferences.anywhere)?,
-            desktop_dictation: parse_key(&preferences.desktop_dictation)?,
-            stop_audio: parse_key(&preferences.stop_audio)?,
-            system_audio: parse_key(&preferences.system_audio)?,
-            auto_send: parse_key(&preferences.auto_send)?,
-            review: parse_key(&preferences.review)?,
-            send_review: parse_key(&preferences.send_review)?,
-            quick: parse_key(&preferences.quick)?,
-            deep: parse_key(&preferences.deep)?,
-        };
+    }
+
+    /// Startup parsing: an invalid or repeated entry is skipped with a warning instead of
+    /// disabling every shortcut.
+    pub fn parse_lenient(preferences: &Preferences) -> (Self, Vec<String>) {
+        let mut keys = Self::default();
+        let mut problems = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if keys.keys().any(|key| !seen.insert(key)) {
-            return Err("Choose a different shortcut for each audio action.".into());
+        for (action, value) in preferences.entries() {
+            let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match parse_key(value) {
+                Ok(key) if seen.insert(key) => *keys.slot(action) = Some(key),
+                Ok(_) => problems.push("Choose a different shortcut for each audio action.".into()),
+                Err(error) => problems.push(format!("{}: {error}", action.label())),
+            }
         }
-        Ok(keys)
+        (keys, problems)
+    }
+
+    fn slot(&mut self, action: Action) -> &mut Option<Shortcut> {
+        match action {
+            Action::Dictate => &mut self.dictate,
+            Action::Anywhere => &mut self.anywhere,
+            Action::DesktopDictation => &mut self.desktop_dictation,
+            Action::StopAudio => &mut self.stop_audio,
+            Action::SystemAudio => &mut self.system_audio,
+            Action::AutoSend => &mut self.auto_send,
+            Action::Review => &mut self.review,
+            Action::SendReview => &mut self.send_review,
+            Action::Quick => &mut self.quick,
+            Action::Deep => &mut self.deep,
+        }
+    }
+
+    fn entries(self) -> impl Iterator<Item = (Action, Shortcut)> {
+        [
+            (Action::Dictate, self.dictate),
+            (Action::Anywhere, self.anywhere),
+            (Action::DesktopDictation, self.desktop_dictation),
+            (Action::StopAudio, self.stop_audio),
+            (Action::SystemAudio, self.system_audio),
+            (Action::AutoSend, self.auto_send),
+            (Action::Review, self.review),
+            (Action::SendReview, self.send_review),
+            (Action::Quick, self.quick),
+            (Action::Deep, self.deep),
+        ]
+        .into_iter()
+        .filter_map(|(action, key)| key.map(|key| (action, key)))
     }
 
     fn keys(self) -> impl Iterator<Item = Shortcut> {
-        [
-            self.dictate,
-            self.anywhere,
-            self.desktop_dictation,
-            self.stop_audio,
-            self.system_audio,
-            self.auto_send,
-            self.review,
-            self.send_review,
-            self.quick,
-            self.deep,
-        ]
-        .into_iter()
-        .flatten()
+        self.entries().map(|(_, key)| key)
     }
 
     pub fn action(self, key: &Shortcut) -> Option<Action> {
-        if self.dictate.as_ref() == Some(key) {
-            Some(Action::Dictate)
-        } else if self.anywhere.as_ref() == Some(key) {
-            Some(Action::Anywhere)
-        } else if self.desktop_dictation.as_ref() == Some(key) {
-            Some(Action::DesktopDictation)
-        } else if self.stop_audio.as_ref() == Some(key) {
-            Some(Action::StopAudio)
-        } else if self.system_audio.as_ref() == Some(key) {
-            Some(Action::SystemAudio)
-        } else if self.auto_send.as_ref() == Some(key) {
-            Some(Action::AutoSend)
-        } else if self.review.as_ref() == Some(key) {
-            Some(Action::Review)
-        } else if self.send_review.as_ref() == Some(key) {
-            Some(Action::SendReview)
-        } else if self.quick.as_ref() == Some(key) {
-            Some(Action::Quick)
-        } else if self.deep.as_ref() == Some(key) {
-            Some(Action::Deep)
-        } else {
-            None
-        }
+        self.entries()
+            .find(|(_, candidate)| candidate == key)
+            .map(|(action, _)| action)
     }
 
-    pub fn apply(&mut self, app: &AppHandle, next: Self) -> Result<(), String> {
-        let global = app.global_shortcut();
+    /// Registers each shortcut separately (C# VoiceHotkeyBindings.Apply). When `persist` is set, a
+    /// shortcut that cannot be registered rejects the whole change and keeps the previous bindings.
+    /// Otherwise it is skipped with a warning so one conflict does not disable the others.
+    pub fn apply(
+        &mut self,
+        registrar: &mut dyn Registrar,
+        next: Self,
+        persist: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut installed = next;
         let mut registered = Vec::new();
-        for key in next.keys().filter(|key| self.action(key).is_none()) {
-            if let Err(error) = global.register(key) {
-                for added in registered {
-                    let _ = global.unregister(added);
+        let mut warnings = Vec::new();
+        for (action, key) in next.entries().filter(|(_, key)| self.action(key).is_none()) {
+            if let Err(error) = registrar.register(key) {
+                let warning = format!("{key} is unavailable for {}: {error}", action.label());
+                if persist {
+                    for added in registered {
+                        let _ = registrar.unregister(added);
+                    }
+                    return Err(warning);
                 }
-                return Err(format!("Could not register {key}: {error}"));
+                *installed.slot(action) = None;
+                warnings.push(warning);
+                continue;
             }
             registered.push(key);
         }
         let mut removed = Vec::new();
         for key in self.keys().filter(|key| next.action(key).is_none()) {
-            if let Err(error) = global.unregister(key) {
-                for added in registered {
-                    let _ = global.unregister(added);
+            if let Err(error) = registrar.unregister(key) {
+                if persist {
+                    for added in registered {
+                        let _ = registrar.unregister(added);
+                    }
+                    for previous in removed {
+                        let _ = registrar.register(previous);
+                    }
+                    return Err(format!("Could not release {key}: {error}"));
                 }
-                for previous in removed {
-                    let _ = global.register(previous);
-                }
-                return Err(format!("Could not release {key}: {error}"));
+                warnings.push(format!("Could not release {key}: {error}"));
+                continue;
             }
             removed.push(key);
         }
-        *self = next;
-        Ok(())
+        *self = installed;
+        Ok(warnings)
     }
 }
 
@@ -243,11 +360,118 @@ mod tests {
                 ..Default::default()
             },
             Preferences {
-                deep: Some("F9".into()),
+                deep: Some("Shift+F9".into()),
+                quick: Some("shift+f9".into()),
                 ..Default::default()
             },
         ] {
             assert!(Shortcuts::parse(&settings).is_err());
         }
+    }
+
+    #[test]
+    fn bare_function_keys_are_allowed_and_shift_only_is_rejected() {
+        for valid in ["F9", "Shift+F12", "Ctrl+Space", "Alt+1", "Super+K", "Ctrl+Alt+Shift+D"] {
+            assert!(parse_key(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["Shift+A", "A", "Ctrl+Enter", "Ctrl+Shift+Enter", "Alt+Tab", "Shift+1"] {
+            assert!(parse_key(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn defaults_are_distinct_and_valid() {
+        let defaults = Preferences::defaults();
+        let keys = Shortcuts::parse(&defaults).unwrap();
+        assert_eq!(keys.keys().count(), 9);
+        assert_eq!(
+            keys.action(&"Ctrl+Shift+Z".parse().unwrap()),
+            Some(Action::Review)
+        );
+        assert_eq!(
+            keys.action(&"Ctrl+Alt+Shift+S".parse().unwrap()),
+            Some(Action::StopAudio)
+        );
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        taken: Vec<Shortcut>,
+        active: Vec<Shortcut>,
+    }
+    impl Registrar for Fake {
+        fn register(&mut self, key: Shortcut) -> Result<(), String> {
+            if self.taken.contains(&key) || self.active.contains(&key) {
+                return Err("already registered".into());
+            }
+            self.active.push(key);
+            Ok(())
+        }
+        fn unregister(&mut self, key: Shortcut) -> Result<(), String> {
+            self.active.retain(|active| *active != key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_conflict_at_startup_warns_and_keeps_the_other_shortcuts() {
+        let conflict: Shortcut = "Ctrl+Alt+Shift+Q".parse().unwrap();
+        let mut registrar = Fake {
+            taken: vec![conflict],
+            ..Default::default()
+        };
+        let mut active = Shortcuts::default();
+        let warnings = active
+            .apply(
+                &mut registrar,
+                Shortcuts::parse(&Preferences::defaults()).unwrap(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Quick question by voice"));
+        assert_eq!(registrar.active.len(), 8);
+        assert_eq!(active.action(&conflict), None);
+        assert_eq!(
+            active.action(&"Ctrl+Alt+Shift+D".parse().unwrap()),
+            Some(Action::Dictate)
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_previous_bindings() {
+        let previous = Shortcuts::parse(&Preferences {
+            dictate: Some("Ctrl+Alt+U".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let conflict: Shortcut = "Ctrl+Alt+J".parse().unwrap();
+        let mut registrar = Fake {
+            taken: vec![conflict],
+            ..Default::default()
+        };
+        let mut active = Shortcuts::default();
+        active.apply(&mut registrar, previous, true).unwrap();
+        let candidate = Shortcuts::parse(&Preferences {
+            dictate: Some("Ctrl+Alt+K".into()),
+            quick: Some("Ctrl+Alt+J".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = active.apply(&mut registrar, candidate, true).unwrap_err();
+        assert!(error.contains("Ctrl+Alt+J") || error.contains("KeyJ"), "{error}");
+        assert_eq!(registrar.active, ["Ctrl+Alt+U".parse::<Shortcut>().unwrap()]);
+        assert_eq!(
+            active.action(&"Ctrl+Alt+U".parse().unwrap()),
+            Some(Action::Dictate)
+        );
+        // A successful change releases the replaced shortcut.
+        let next = Shortcuts::parse(&Preferences {
+            dictate: Some("Ctrl+Alt+K".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(active.apply(&mut registrar, next, true).unwrap().is_empty());
+        assert_eq!(registrar.active, ["Ctrl+Alt+K".parse::<Shortcut>().unwrap()]);
     }
 }

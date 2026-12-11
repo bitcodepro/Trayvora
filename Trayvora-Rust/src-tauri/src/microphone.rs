@@ -1,3 +1,4 @@
+use crate::capture::{Level, Pipeline, TARGET_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
     path::PathBuf,
@@ -12,28 +13,138 @@ use std::{
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicrophoneDevice {
+    /// Stable Windows endpoint ID. Older settings that stored a device name still resolve by name.
+    pub id: String,
     pub name: String,
     pub is_default: bool,
 }
-/// Enumerates names only. Does not open a recording stream.
+
+/// An active audio endpoint in the same order CPAL enumerates it (eAll, then filtered by direction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub id: String,
+    pub name: String,
+}
+
+#[cfg(windows)]
+pub(crate) fn endpoints(capture: bool) -> Result<(Vec<Endpoint>, Option<String>), String> {
+    use windows::{
+        core::Interface,
+        Win32::{
+            Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+            Foundation::RPC_E_CHANGED_MODE,
+            Media::Audio::{
+                eAll, eCapture, eConsole, eRender, IMMDeviceEnumerator, IMMEndpoint,
+                MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+            },
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                StructuredStorage::PropVariantToStringAlloc, CLSCTX_ALL,
+                COINIT_APARTMENTTHREADED, STGM_READ,
+            },
+        },
+    };
+    fn take(text: windows::core::PWSTR) -> String {
+        let value = unsafe { text.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(text.0 as *const _)) };
+        value
+    }
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+        return Err("Windows audio devices are unavailable.".into());
+    }
+    let wanted = if capture { eCapture } else { eRender };
+    let result = (|| -> windows::core::Result<(Vec<Endpoint>, Option<String>)> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let collection = enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?;
+            let mut list = Vec::new();
+            for index in 0..collection.GetCount()? {
+                let device = collection.Item(index)?;
+                if device.cast::<IMMEndpoint>()?.GetDataFlow()? != wanted {
+                    continue;
+                }
+                let id = take(device.GetId()?);
+                let value = device
+                    .OpenPropertyStore(STGM_READ)?
+                    .GetValue(&PKEY_Device_FriendlyName)?;
+                let name = take(PropVariantToStringAlloc(&value)?);
+                list.push(Endpoint { id, name });
+            }
+            let default = enumerator
+                .GetDefaultAudioEndpoint(wanted, eConsole)
+                .and_then(|device| device.GetId())
+                .ok()
+                .map(take);
+            Ok((list, default))
+        }
+    })();
+    if initialized.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result.map_err(|_| "Could not list Windows audio devices.".into())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn endpoints(_capture: bool) -> Result<(Vec<Endpoint>, Option<String>), String> {
+    Err("Audio endpoint IDs require Windows.".into())
+}
+
+/// Enumerates devices only. Does not open a recording stream.
 pub fn devices() -> Result<Vec<MicrophoneDevice>, String> {
     let host = cpal::default_host();
-    let default = host.default_input_device().and_then(|d| d.name().ok());
-    let mut devices = host
-        .input_devices()
-        .map_err(|e| format!("Could not list microphones: {e}"))?
-        .filter_map(|d| d.name().ok())
-        .map(|name| MicrophoneDevice {
-            is_default: default.as_deref() == Some(name.as_str()),
-            name,
-        })
-        .collect::<Vec<_>>();
+    let mut devices = match endpoints(true) {
+        Ok((list, default)) => list
+            .into_iter()
+            .map(|endpoint| MicrophoneDevice {
+                is_default: default.as_deref() == Some(endpoint.id.as_str()),
+                id: endpoint.id,
+                name: endpoint.name,
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => {
+            let default = host.default_input_device().and_then(|d| d.name().ok());
+            host.input_devices()
+                .map_err(|e| format!("Could not list microphones: {e}"))?
+                .filter_map(|d| d.name().ok())
+                .map(|name| MicrophoneDevice {
+                    is_default: default.as_deref() == Some(name.as_str()),
+                    id: name.clone(),
+                    name,
+                })
+                .collect()
+        }
+    };
     devices.sort_by(|a, b| {
         b.is_default
             .cmp(&a.is_default)
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(devices)
+}
+
+/// Resolves a saved microphone (endpoint ID, or a device name saved by older versions) to the index of
+/// the CPAL input device. An ID never falls back to another device with a different name.
+pub(crate) fn resolve_index(
+    endpoints: &[Endpoint],
+    names: &[String],
+    selection: &str,
+) -> Result<usize, String> {
+    if let Some(position) = endpoints.iter().position(|e| e.id == selection) {
+        let name = &endpoints[position].name;
+        if names.get(position) == Some(name) {
+            return Ok(position);
+        }
+        return named_index(names, name);
+    }
+    if selection.starts_with("{0.0.") {
+        return Err(
+            "The selected microphone is unavailable. Choose another device or Windows default."
+                .into(),
+        );
+    }
+    named_index(names, selection)
 }
 fn validate_name(name: Option<&str>) -> Result<Option<String>, String> {
     let name = name.map(str::trim).filter(|s| !s.is_empty());
@@ -55,6 +166,7 @@ fn named_index(names: &[String], name: &str) -> Result<usize, String> {
 pub struct Recorder {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<Result<PathBuf, String>>>,
+    level: Arc<Level>,
 }
 
 impl Recorder {
@@ -79,8 +191,16 @@ impl Recorder {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let abandoned = Arc::new(AtomicBool::new(false));
         let abandoned_worker = abandoned.clone();
+        let level = Level::new(1);
+        let worker_level = level.clone();
         let worker = thread::spawn(move || {
-            let result = capture(output, microphone.as_deref(), stop_rx, &ready_tx);
+            let result = capture(
+                output,
+                microphone.as_deref(),
+                stop_rx,
+                &ready_tx,
+                worker_level,
+            );
             if abandoned_worker.load(Ordering::SeqCst) {
                 if let Ok(path) = &result {
                     let _ = std::fs::remove_file(path);
@@ -96,6 +216,7 @@ impl Recorder {
             Ok(Ok(())) => Ok(Self {
                 stop: Some(stop_tx),
                 worker: Some(worker),
+                level,
             }),
             Ok(Err(error)) => {
                 let _ = worker.join();
@@ -111,6 +232,10 @@ impl Recorder {
                 Err("Microphone initialization timed out or stopped.".into())
             }
         }
+    }
+
+    pub fn level(&self) -> Arc<Level> {
+        self.level.clone()
     }
 
     pub fn stop(mut self) -> Result<PathBuf, String> {
@@ -140,9 +265,7 @@ impl Drop for Recorder {
 
 struct Capture {
     writer: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
-    channels: usize,
-    rate: u32,
-    phase: u32,
+    pipeline: Pipeline,
     error: Option<String>,
 }
 
@@ -151,21 +274,15 @@ impl Capture {
     where
         f32: cpal::FromSample<T>,
     {
-        for frame in data.chunks_exact(self.channels) {
-            let mono = frame
-                .iter()
-                .map(|sample| sample.to_sample::<f32>())
-                .sum::<f32>()
-                / self.channels as f32;
-            self.phase += 16_000;
-            while self.phase >= self.rate {
-                self.phase -= self.rate;
-                let value = (mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                if let Err(error) = self.writer.write_sample(value) {
-                    self.error.get_or_insert_with(|| error.to_string());
-                    return;
-                }
-            }
+        if self.error.is_some() {
+            return;
+        }
+        let writer = &mut self.writer;
+        if let Err(error) = self
+            .pipeline
+            .push(data, |value| writer.write_sample(value).map_err(|e| e.to_string()))
+        {
+            self.error = Some(error);
         }
     }
 }
@@ -213,16 +330,18 @@ fn capture(
     microphone: Option<&str>,
     stop: mpsc::Receiver<()>,
     ready: &mpsc::SyncSender<Result<(), String>>,
+    level: Arc<Level>,
 ) -> Result<PathBuf, String> {
     let host = cpal::default_host();
-    let device = if let Some(name) = microphone {
+    let device = if let Some(selection) = microphone {
         let mut devices = host
             .input_devices()
             .map_err(|e| e.to_string())?
-            .filter_map(|d| d.name().ok().map(|n| (n, d)))
+            .map(|d| (d.name().unwrap_or_default(), d))
             .collect::<Vec<_>>();
         let names = devices.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        let index = named_index(&names, name)?;
+        let listed = endpoints(true).map(|(list, _)| list).unwrap_or_default();
+        let index = resolve_index(&listed, &names, selection)?;
         devices.remove(index).1
     } else {
         host.default_input_device()
@@ -244,7 +363,7 @@ fn capture(
         std::io::BufWriter::new(file),
         hound::WavSpec {
             channels: 1,
-            sample_rate: 16_000,
+            sample_rate: TARGET_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         },
@@ -252,9 +371,7 @@ fn capture(
     .map_err(|e| e.to_string())?;
     let state = Arc::new(Mutex::new(Capture {
         writer,
-        channels: config.channels as usize,
-        rate: config.sample_rate.0,
-        phase: 0,
+        pipeline: Pipeline::new(config.channels as usize, config.sample_rate.0, level, 0),
         error: None,
     }));
     let input = match supported.sample_format() {
@@ -307,6 +424,25 @@ mod selection_tests {
         assert_eq!(named_index(&names, "A").unwrap(), 0);
         assert!(named_index(&names, "B").is_err());
         assert!(named_index(&names, "missing").is_err());
+    }
+    #[test]
+    fn saved_endpoint_id_selects_that_device_even_with_duplicate_names() {
+        let endpoints = vec![
+            Endpoint { id: "{0.0.1.00000000}.{a}".into(), name: "USB".into() },
+            Endpoint { id: "{0.0.1.00000000}.{b}".into(), name: "USB".into() },
+            Endpoint { id: "{0.0.1.00000000}.{c}".into(), name: "Array".into() },
+        ];
+        let names = vec!["USB".to_string(), "USB".into(), "Array".into()];
+        assert_eq!(resolve_index(&endpoints, &names, "{0.0.1.00000000}.{b}").unwrap(), 1);
+        assert_eq!(resolve_index(&endpoints, &names, "{0.0.1.00000000}.{c}").unwrap(), 2);
+        // A removed device never falls back to another microphone.
+        assert!(resolve_index(&endpoints, &names, "{0.0.1.00000000}.{gone}").is_err());
+        // Names saved by older versions still resolve when unique.
+        assert_eq!(resolve_index(&endpoints, &names, "Array").unwrap(), 2);
+        assert!(resolve_index(&endpoints, &names, "USB").is_err());
+        // Different enumeration order falls back to the endpoint's unique name.
+        let reordered = vec!["Array".to_string(), "USB".into()];
+        assert_eq!(resolve_index(&endpoints, &reordered, "{0.0.1.00000000}.{c}").unwrap(), 0);
     }
     #[test]
     fn invalid_names_fail_before_microphone_access() {

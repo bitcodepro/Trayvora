@@ -14,7 +14,7 @@ export interface VoiceCapturePreferences {
   questionBackend: Backend;
   systemBackend: Backend;
 }
-type Microphone = { name: string; isDefault: boolean };
+type Microphone = { id: string; name: string; isDefault: boolean };
 
 export default function VoiceCaptureSettings() {
   const [settings, setSettings] = useState<VoiceCapturePreferences | null>(
@@ -103,7 +103,20 @@ export default function VoiceCaptureSettings() {
 
   const unavailable =
     settings.microphone !== null &&
-    !devices.some((device) => device.name === settings.microphone);
+    !devices.some(
+      (device) =>
+        device.id === settings.microphone ||
+        device.name === settings.microphone,
+    );
+  // Settings saved by older versions hold a device name; show it as that device until re-selected.
+  const selectedMicrophone =
+    devices.find(
+      (device) =>
+        device.id === settings.microphone ||
+        device.name === settings.microphone,
+    )?.id ??
+    settings.microphone ??
+    "";
   const backends: {
     key: "sessionBackend" | "questionBackend" | "systemBackend";
     label: string;
@@ -122,7 +135,7 @@ export default function VoiceCaptureSettings() {
     {
       key: "systemBackend",
       label: "System audio",
-      hint: "Recognizer used for captured computer audio. Microphone selection does not change this source.",
+      hint: "Recognizer used for captured computer audio. By default OpenAI is used when an API key is saved. Microphone selection does not change this source.",
     },
   ];
   return (
@@ -134,17 +147,20 @@ export default function VoiceCaptureSettings() {
       <label>
         Microphone
         <select
-          value={settings.microphone ?? ""}
+          value={selectedMicrophone}
           onChange={(event) => save({ microphone: event.target.value || null })}
         >
           <option value="">Windows default microphone</option>
           {unavailable && (
             <option value={settings.microphone!}>
-              {settings.microphone} — unavailable
+              {settings.microphone!.startsWith("{")
+                ? "Saved microphone"
+                : settings.microphone}{" "}
+              — unavailable
             </option>
           )}
           {devices.map((device) => (
-            <option key={device.name} value={device.name}>
+            <option key={device.id} value={device.id}>
               {device.name}
               {device.isDefault ? " (current default)" : ""}
             </option>
