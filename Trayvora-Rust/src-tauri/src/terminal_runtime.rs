@@ -131,6 +131,7 @@ fn powershell_spec(route: &TerminalRoute) -> Result<TerminalSpec, String> {
         cwd: route.workspace.clone(),
         args: vec!["-NoLogo".into(), "-NoExit".into()],
         env: BTreeMap::new(),
+        remove_env: Vec::new(),
     })
 }
 fn spec(route: &TerminalRoute) -> Result<TerminalSpec, String> {
@@ -172,6 +173,7 @@ fn spec(route: &TerminalRoute) -> Result<TerminalSpec, String> {
         cwd: route.workspace.clone(),
         args: command.get_args().map(OsString::from).collect(),
         env,
+        remove_env: crate::codex_desktop::REMOVED_CHILD_ENV.iter().map(OsString::from).collect(),
     })
 }
 impl TerminalRuntime {
@@ -514,6 +516,21 @@ mod powershell_tests {
             assert_eq!(spec.args, vec![OsString::from("-NoLogo"), "-NoExit".into()]);
             assert_eq!(spec.cwd, folder.path());
             assert!(spec.env.is_empty());
+            // A user's own PowerShell keeps its environment.
+            assert!(spec.remove_env.is_empty());
+        }
+    }
+
+    #[test]
+    fn agent_consoles_do_not_inherit_api_keys_or_endpoints() {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("codex.exe");
+        std::fs::write(&executable, b"synthetic").unwrap();
+        let mut codex = route("codex", folder.path().to_owned());
+        codex.executable = Some(executable.to_string_lossy().into_owned());
+        let spec = spec(&codex).unwrap();
+        for name in ["OPENAI_API_KEY", "CODEX_API_KEY", "ACCESS_TOKEN", "OPENAI_BASE_URL"] {
+            assert!(spec.remove_env.contains(&OsString::from(name)), "{name}");
         }
     }
 }

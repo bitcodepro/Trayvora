@@ -24,6 +24,8 @@ pub struct TerminalSpec {
     pub cwd: PathBuf,
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
+    /// Inherited variables the child must not see (agent consoles drop API keys and endpoints).
+    pub remove_env: Vec<OsString>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,6 +196,9 @@ impl TerminalPty {
         let mut command = CommandBuilder::new(spec.executable.as_os_str());
         command.cwd(&spec.cwd);
         command.args(spec.args);
+        for name in spec.remove_env {
+            command.env_remove(name);
+        }
         for (name, value) in spec.env {
             command.env(name, value);
         }
@@ -456,6 +461,7 @@ mod tests {
                 cwd: PathBuf::from("."),
                 args: vec![],
                 env: BTreeMap::new(),
+                remove_env: Vec::new(),
             },
             80,
             24,
@@ -479,6 +485,7 @@ mod native_tests {
                 cwd: directory.path().to_owned(),
                 args: vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into()],
                 env: BTreeMap::new(),
+                remove_env: Vec::new(),
             },
             80,
             24,
@@ -571,6 +578,7 @@ mod tail_order_tests {
                 cwd: directory.path().to_owned(),
                 args: vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into()],
                 env: BTreeMap::new(),
+                remove_env: Vec::new(),
             },
             80,
             24,
