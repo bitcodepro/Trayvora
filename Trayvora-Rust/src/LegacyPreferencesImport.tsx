@@ -36,9 +36,10 @@ export default function LegacyPreferencesImport() {
       <p className="subtle">
         Choose the old settings folder to import appearance, recognition,
         playback, voice shortcuts, templates, routing phrases, discussion
-        settings, interface language, MCP appearance access and the deep
-        question history. The imported fields update this profile. Set an
-        OpenAI API key in this installation if needed.
+        settings, interface language, MCP appearance access, the deep question
+        history, the shared Explorer folders, the request history and the
+        linked Codex Desktop and Claude chats. The imported fields update this
+        profile. Set an OpenAI API key in this installation if needed.
       </p>
       <button type="button" disabled={busy} onClick={() => void chooseAndImport()}>
         {busy ? "Importing settings…" : "Import legacy settings…"}

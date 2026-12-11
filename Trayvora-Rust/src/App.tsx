@@ -23,6 +23,7 @@ import CodePreview, {
 } from "./CodePreview";
 import ImageViewer from "./ImageViewer";
 import DiagnosticsDialog from "./DiagnosticsDialog";
+import RequestHistoryDialog from "./RequestHistoryDialog";
 import type { InteractiveTerminalRoute } from "./InteractiveTerminal";
 import AccountReadiness, {
   AgentReadiness,
@@ -279,19 +280,7 @@ export default function App() {
   >([]);
   const lastVisit = useRef<string | null>(null);
   const [templates, setTemplates] = useState<string[] | null>(null);
-  const [requestHistory, setRequestHistory] = useState<
-    | {
-        sessionId: string;
-        messageId: string;
-        title: string;
-        request: string;
-        agent: string;
-        status: string;
-        error?: string;
-      }[]
-    | null
-  >(null);
-  const [historyErrors, setHistoryErrors] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [briefDraft, setBriefDraft] = useState("");
   const [approvals, setApprovals] = useState<
@@ -953,6 +942,8 @@ export default function App() {
     if (session) {
       upsert(session);
       if (activeId.current === id) setActive(session);
+      // A shared Explorer folder leaves every discussion without changing this one.
+      if (activeId.current === id) void loadExplorerRoots();
     }
   }
 
@@ -1240,15 +1231,8 @@ export default function App() {
     }
   }
 
-  async function openRequestHistory(failedOnly = false) {
-    const rows = await run<NonNullable<typeof requestHistory>>(
-      "request_history",
-      { failedOnly },
-    );
-    if (rows) {
-      setHistoryErrors(failedOnly);
-      setRequestHistory(rows);
-    }
+  function openRequestHistory() {
+    setHistoryOpen(true);
   }
 
   async function exportMarkdown(id: string) {
@@ -1362,6 +1346,7 @@ export default function App() {
         setSettingsSection("agentAccounts");
         setSettingsOpen(true);
       }
+      if (payload === "history") setHistoryOpen(true);
     });
     const batchProgress = listen<{
       index: number;
@@ -4442,63 +4427,23 @@ export default function App() {
         </div>
       )}
       {showDiagnostics && <DiagnosticsDialog close={() => setShowDiagnostics(false)} />}
-      {requestHistory && (
-        <div className="modal-backdrop">
-          <section className="modal" role="dialog" aria-label="Request history">
-            <div className="bar">
-              <h2>Request history</h2>
-              <div className="spacer" />
-              <button
-                onClick={() => setRequestHistory(null)}
-                aria-label="Close history"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="bar">
-              <button
-                type="button"
-                aria-pressed={!historyErrors}
-                onClick={() => void openRequestHistory()}
-              >
-                All requests
-              </button>
-              <button
-                type="button"
-                aria-pressed={historyErrors}
-                onClick={() => void openRequestHistory(true)}
-              >
-                Errors
-              </button>
-            </div>
-            {requestHistory.length === 0 && (
-              <p className="subtle">No matching requests.</p>
-            )}
-            {requestHistory.map((row) => (
-              <details key={row.messageId}>
-                <summary>
-                  {row.title} · {row.agent} · {row.status} · {row.request}
-                </summary>
-                {row.error && <p>{row.error}</p>}
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setRequestHistory(null);
-                    await select(row.sessionId);
-                    if (activeId.current === row.sessionId)
-                      requestAnimationFrame(() =>
-                        document
-                          .getElementById("message-" + row.messageId)
-                          ?.scrollIntoView({ block: "center" }),
-                      );
-                  }}
-                >
-                  Open request
-                </button>
-              </details>
-            ))}
-          </section>
-        </div>
+      {historyOpen && (
+        <RequestHistoryDialog
+          currentChat={active?.id ?? null}
+          currentTitle={active?.title ?? null}
+          discussionIds={new Set(sessions.map((session) => session.id))}
+          close={() => setHistoryOpen(false)}
+          openRequest={async (sessionId, messageId) => {
+            setHistoryOpen(false);
+            await select(sessionId);
+            if (activeId.current === sessionId)
+              requestAnimationFrame(() =>
+                document
+                  .getElementById("message-" + messageId)
+                  ?.scrollIntoView({ block: "center" }),
+              );
+          }}
+        />
       )}
       {catchUpOpen && (
         <div className="modal-backdrop">

@@ -28,6 +28,7 @@ fn tr(text: &str) -> String {
         "Deep questions" => "Глибокі запитання",
         "Settings…" => "Параметри…",
         "Accounts…" => "Облікові записи…",
+        "History…" => "Історія…",
         "Start with Windows" => "Запускати разом із Windows",
         "Start with Windows (used by another Trayvora folder)" => {
             "Запускати разом із Windows (використовує інша папка Trayvora)"
@@ -100,6 +101,7 @@ pub(crate) fn configure(app: &tauri::App) -> tauri::Result<()> {
     let deep = MenuItem::with_id(app, "deep", tr("Deep questions"), true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", tr("Settings…"), true, None::<&str>)?;
     let accounts = MenuItem::with_id(app, "accounts", tr("Accounts…"), true, None::<&str>)?;
+    let history = MenuItem::with_id(app, "history", tr("History…"), true, None::<&str>)?;
     let (label, checked, enabled) = startup_label(&crate::autostart::current());
     let startup = CheckMenuItem::with_id(app, "startup", label, enabled, checked, None::<&str>)?;
     let updates = MenuItem::with_id(app, "updates", tr("Updates…"), true, None::<&str>)?;
@@ -116,6 +118,7 @@ pub(crate) fn configure(app: &tauri::App) -> tauri::Result<()> {
             &floating,
             &quick,
             &deep,
+            &history,
             &separator,
             &settings,
             &accounts,
@@ -163,7 +166,7 @@ pub(crate) fn configure(app: &tauri::App) -> tauri::Result<()> {
                     }
                 });
             }
-            "quick" | "deep" | "settings" | "updates" | "accounts" => {
+            "quick" | "deep" | "history" | "settings" | "updates" | "accounts" => {
                 show_workspace(app);
                 let _ = app.emit_to("main", "tray-open", event.id().as_ref());
             }

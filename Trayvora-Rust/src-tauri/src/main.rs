@@ -18,6 +18,7 @@ mod claude_followup;
 mod claude_history;
 mod claude_permissions;
 mod codex_desktop;
+mod codex_registry;
 mod collaboration;
 mod command_runtime;
 mod decision_runtime;
@@ -38,6 +39,7 @@ mod key_phrases;
 mod legacy_appearance;
 mod legacy_catalog;
 mod legacy_import;
+mod legacy_links;
 mod legacy_preferences;
 mod legacy_preferences_runtime;
 mod legacy_shell;
@@ -62,7 +64,9 @@ mod providers;
 mod queue;
 mod queue_runtime;
 mod reconciliation;
+mod request_history;
 mod secret;
+mod shared_explorer;
 mod shell_settings;
 mod storage;
 mod terminal_commands;
@@ -2583,6 +2587,7 @@ fn main() {
                 .visible(!std::env::args_os().any(|arg| arg == "--start-hidden"))
                 .build()?;
             tray::configure(app)?;
+            codex_registry::watch(data.clone());
             diagnostics::record(&data, diagnostics::Event::Started);
             if let Ok(playback) = audio_playback::load_settings(&data) {
                 volume_wheel::set_enabled(playback.alt_wheel);
@@ -2748,6 +2753,11 @@ fn main() {
             workbench::visit_discussion,
             workbench::get_prompt_templates,
             workbench::request_history,
+            request_history::history_chats,
+            request_history::history_select_chat,
+            request_history::history_requests,
+            request_history::history_request,
+            request_history::history_delete,
             diagnostics::app_diagnostics,
             workbench::edit_prompt_template,
             answer_approval,
