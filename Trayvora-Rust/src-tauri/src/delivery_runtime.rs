@@ -66,6 +66,28 @@ fn request_approval(
     (id, receive)
 }
 
+/// A refusal when Codex reports a different folder for the chat than the discussion shows.
+/// Without a selected folder, or when Codex reports none, there is nothing to compare.
+fn workspace_mismatch(selected: Option<&str>, reported: Option<&str>) -> Option<String> {
+    let (selected, reported) = (selected?, reported?);
+    let key = |path: &str| {
+        let path = std::path::Path::new(path);
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let text = crate::explorer_runtime::display(&resolved);
+        let text = text.trim_end_matches(['\\', '/']).to_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    (key(selected) != key(reported)).then(|| {
+        format!(
+            "Not sent: this Codex Desktop chat works in “{reported}”, but the discussion's working folder is “{selected}”. Choose the chat's folder for this discussion, or start a new Codex Desktop chat."
+        )
+    })
+}
+
 fn resolved(app: &AppHandle, request_id: &str, session_id: &str) {
     let _ = app.emit(
         "provider-approval-resolved",
@@ -587,6 +609,14 @@ impl Run {
             }
             let (actual, workspace) = if let Some(thread) = thread {
                 let workspace = client.resume_with_workspace(thread).await?;
+                // The linked chat keeps its own folder. Sending while the discussion shows another one
+                // would let Codex work somewhere the user is not looking.
+                if let Some(problem) =
+                    workspace_mismatch(session.workspace.as_deref(), workspace.as_deref())
+                {
+                    lock(progress)?.not_sent = true;
+                    return Err(problem);
+                }
                 (thread.to_owned(), workspace)
             } else {
                 // Without a selected workspace, use the dated new-chat folder Codex Desktop uses itself.
@@ -596,6 +626,13 @@ impl Run {
                         .unwrap_or_else(|_| self.engine.working_directory.clone()),
                 };
                 let created = client.create_thread(&selected_workspace).await?;
+                if let Some(problem) = workspace_mismatch(
+                    Some(&selected_workspace.to_string_lossy()),
+                    created.workspace.as_deref(),
+                ) {
+                    lock(progress)?.not_sent = true;
+                    return Err(problem);
+                }
                 _writer = Some(claude_binding::reserve_codex(
                     &self.engine,
                     profile.as_deref(),
@@ -944,5 +981,36 @@ impl Run {
         }?;
         publish_session(&self.app, &snapshot);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_mismatch;
+
+    #[test]
+    fn a_linked_codex_chat_in_another_folder_is_not_sent_to() {
+        let root = tempfile::tempdir().unwrap();
+        let shown = root.path().join("shown");
+        let other = root.path().join("other");
+        std::fs::create_dir(&shown).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let shown_text = shown.to_string_lossy().into_owned();
+        let other_text = other.to_string_lossy().into_owned();
+
+        let problem = workspace_mismatch(Some(&shown_text), Some(&other_text)).unwrap();
+        assert!(problem.starts_with("Not sent"));
+        assert!(problem.contains(&other_text) && problem.contains(&shown_text));
+
+        // The same folder written differently still matches.
+        assert_eq!(workspace_mismatch(Some(&shown_text), Some(&format!("{shown_text}\\"))), None);
+        #[cfg(windows)]
+        assert_eq!(
+            workspace_mismatch(Some(&shown_text.to_uppercase()), Some(&shown_text)),
+            None
+        );
+        // Nothing selected, or nothing reported: nothing to compare.
+        assert_eq!(workspace_mismatch(None, Some(&other_text)), None);
+        assert_eq!(workspace_mismatch(Some(&shown_text), None), None);
     }
 }
