@@ -651,7 +651,7 @@ impl Run {
             let corrections = self.steering(agent)?;
             lock(progress)?.reply.source_workspace = workspace;
             self.persist_desktop_dispatch(progress, session, &actual, marker)?;
-            codex_desktop::run_turn_on_client(
+            let result = codex_desktop::run_turn_on_client(
                 client,
                 &actual,
                 &prompt,
@@ -672,7 +672,37 @@ impl Run {
                     .1
                 },
             )
-            .await
+            .await;
+            if thread.is_none() {
+                // A chat Trayvora created is added to Codex Desktop's own chat list.
+                let codex_home = claude_binding::codex_profile(profile.as_deref());
+                let data_root = self.engine.data_root.clone();
+                let created = actual.clone();
+                let listed = tauri::async_runtime::spawn_blocking(move || {
+                    crate::desktop_registration::register_codex_chat(
+                        &codex_home,
+                        &data_root,
+                        &created,
+                        crate::desktop_registration::codex_desktop_running,
+                    )
+                })
+                .await
+                .unwrap_or(true);
+                if !listed {
+                    self.receive(
+                        turn,
+                        Some(&actual),
+                        progress,
+                        providers::ProviderEvent {
+                            details: None,
+                            kind: "activity".into(),
+                            text: "Close Codex Desktop once to see this chat in it.".into(),
+                            session_id: None,
+                        },
+                    );
+                }
+            }
+            result
         } else {
             let receive = |event| self.receive(turn, None, progress, event);
             let request = providers::ProviderRequest {
@@ -752,7 +782,12 @@ impl Run {
                 };
                 lock(progress)?.claude_profile = Some(profile.clone());
                 let corrections = self.steering(agent)?;
-                claude_cli::run(
+                // A chat Trayvora started (not one linked from Claude's history) goes to Claude Desktop.
+                let new_chat_workspace = request
+                    .workspace
+                    .clone()
+                    .filter(|_| session.claude_binding.is_none());
+                let result = claude_cli::run(
                     request,
                     &profile,
                     &assigned_session,
@@ -782,7 +817,24 @@ impl Run {
                         }
                     },
                 )
-                .await
+                .await;
+                if let (Ok(done), Some(workspace)) = (&result, new_chat_workspace) {
+                    let chat = done.session_id.as_deref().unwrap_or(&assigned_session);
+                    if let (false, Ok(chat), Some(local)) = (
+                        done.cancelled,
+                        uuid::Uuid::parse_str(chat),
+                        crate::desktop_registration::local_app_data(),
+                    ) {
+                        // Best effort in the background, once Claude Code has saved the chat.
+                        let data_root = self.engine.data_root.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            crate::desktop_registration::register_claude_chat(
+                                chat, &workspace, &local, &data_root,
+                            )
+                        });
+                    }
+                }
+                result
             } else {
                 providers::run(request, stopped, receive).await
             }

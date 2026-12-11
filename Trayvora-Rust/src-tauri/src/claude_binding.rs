@@ -123,7 +123,7 @@ impl ActiveChats {
 }
 
 /// The Codex profile a Desktop connection uses when none is selected explicitly.
-fn codex_profile(profile: Option<&Path>) -> std::path::PathBuf {
+pub(crate) fn codex_profile(profile: Option<&Path>) -> std::path::PathBuf {
     profile
         .map(Path::to_path_buf)
         .or_else(|| {
