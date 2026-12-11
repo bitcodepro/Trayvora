@@ -655,20 +655,49 @@ impl Run {
                     .session_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let _lease =
-                    match claude_binding::reserve(&self.engine, &profile, &assigned_session) {
-                        Ok(lease) => lease,
-                        Err(error) => {
-                            lock(progress)?.not_sent = true;
-                            return Err(error);
-                        }
-                    };
+                let mut waiting_stop = stopped.clone();
+                let _lease = match self
+                    .engine
+                    .claude_active
+                    .reserve(&profile, &assigned_session, &mut waiting_stop, || {
+                        receive(providers::ProviderEvent {
+                            details: None,
+                            kind: "activity".into(),
+                            text: "Waiting for another discussion to finish with this Claude chat"
+                                .into(),
+                            session_id: None,
+                        })
+                    })
+                    .await
+                {
+                    Ok(Some(lease)) => lease,
+                    Ok(None) => {
+                        lock(progress)?.not_sent = true;
+                        return Err("Stopped while waiting for this Claude chat.".into());
+                    }
+                    Err(error) => {
+                        lock(progress)?.not_sent = true;
+                        return Err(error);
+                    }
+                };
+                let options = claude_cli::Options {
+                    permission_mode: session.claude_permission_mode.clone(),
+                    readable_folder: self
+                        .engine
+                        .attachments
+                        .folder(&self.id)
+                        .filter(|folder| claude_cli::mentions_folder(&request.prompt, folder))
+                        .map(|folder| {
+                            std::path::PathBuf::from(crate::explorer_runtime::display(&folder))
+                        }),
+                };
                 lock(progress)?.claude_profile = Some(profile.clone());
                 let corrections = self.steering(agent)?;
                 claude_cli::run(
                     request,
                     &profile,
                     &assigned_session,
+                    options,
                     stopped,
                     corrections,
                     receive,

@@ -76,7 +76,9 @@ fn lock<T>(value: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
         .map_err(|_| "Terminal state unavailable.".into())
 }
 fn validate(route: &TerminalRoute) -> Result<(), String> {
-    if route.session_id.is_empty() || !matches!(route.agent.as_str(), "codex" | "claude") {
+    if route.session_id.is_empty()
+        || !matches!(route.agent.as_str(), "codex" | "claude" | "powershell")
+    {
         return Err("Invalid terminal route.".into());
     }
     if !route.workspace.is_absolute() || !route.workspace.is_dir() {
@@ -92,10 +94,50 @@ fn validate(route: &TerminalRoute) -> Result<(), String> {
     if route.agent == "claude" && route.profile.is_none() {
         return Err("Select an explicit Claude profile before opening its console.".into());
     }
+    if route.agent == "powershell" && (route.profile.is_some() || route.executable.is_some()) {
+        return Err("PowerShell consoles do not take an agent profile or executable.".into());
+    }
     Ok(())
+}
+
+/// PowerShell 7 (`pwsh.exe`) from PATH, falling back to Windows PowerShell.
+fn powershell(
+    path: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("pwsh.exe"))
+        .find(|candidate| candidate.is_file())
+        .or_else(|| {
+            let fallback = system_root?
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            (fallback.is_absolute() && fallback.is_file()).then_some(fallback)
+        })
+}
+
+fn powershell_spec(route: &TerminalRoute) -> Result<TerminalSpec, String> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map(PathBuf::from);
+    let executable = powershell(std::env::var_os("PATH").as_deref(), root.as_deref())
+        .ok_or("PowerShell was not found. Install PowerShell 7 or enable Windows PowerShell.")?;
+    Ok(TerminalSpec {
+        executable,
+        cwd: route.workspace.clone(),
+        args: vec!["-NoLogo".into(), "-NoExit".into()],
+        env: BTreeMap::new(),
+    })
 }
 fn spec(route: &TerminalRoute) -> Result<TerminalSpec, String> {
     validate(route)?;
+    if route.agent == "powershell" {
+        return powershell_spec(route);
+    }
     let default = match route.agent.as_str() {
         "claude" => "claude",
         "codex" => "codex",
@@ -412,6 +454,67 @@ mod tests {
                 executable: None
             })
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    use super::*;
+
+    fn route(agent: &str, workspace: PathBuf) -> TerminalRoute {
+        TerminalRoute {
+            session_id: "s".into(),
+            binding: String::new(),
+            linked: false,
+            thread_id: None,
+            agent: agent.into(),
+            workspace,
+            profile: None,
+            executable: None,
+        }
+    }
+
+    #[test]
+    fn powershell_prefers_pwsh_on_path_and_falls_back_to_windows_powershell() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder.path().join("bin");
+        let system = folder.path().join("Windows");
+        let legacy = system.join("System32/WindowsPowerShell/v1.0");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        // Placeholder files only; nothing is started.
+        std::fs::write(legacy.join("powershell.exe"), b"").unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(
+            powershell(Some(&path), Some(&system)),
+            Some(legacy.join("powershell.exe"))
+        );
+        std::fs::write(bin.join("pwsh.exe"), b"").unwrap();
+        assert_eq!(
+            powershell(Some(&path), Some(&system)),
+            Some(bin.join("pwsh.exe"))
+        );
+        assert_eq!(powershell(None, None), None);
+    }
+
+    #[test]
+    fn powershell_route_needs_no_profile_and_rejects_agent_options() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = route("powershell", folder.path().to_owned());
+        assert!(validate(&plain).is_ok());
+        let mut with_profile = plain.clone();
+        with_profile.profile = Some(folder.path().to_owned());
+        assert!(validate(&with_profile).is_err());
+        let mut with_executable = plain.clone();
+        with_executable.executable = Some("cmd.exe".into());
+        assert!(validate(&with_executable).is_err());
+        assert!(validate(&route("cmd", folder.path().to_owned())).is_err());
+        assert!(validate(&route("powershell", PathBuf::from("relative"))).is_err());
+        if let Ok(spec) = spec(&plain) {
+            assert_eq!(spec.args, vec![OsString::from("-NoLogo"), "-NoExit".into()]);
+            assert_eq!(spec.cwd, folder.path());
+            assert!(spec.env.is_empty());
+        }
     }
 }
 

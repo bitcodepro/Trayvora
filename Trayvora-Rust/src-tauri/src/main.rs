@@ -23,6 +23,7 @@ mod delivery_runtime;
 mod diagnostics;
 mod discussion_folders;
 mod explorer_runtime;
+mod explorer_watch;
 mod external_dictation;
 mod floating_voice;
 mod folder_runtime;
@@ -71,6 +72,7 @@ mod whisper_models;
 mod windows_speech;
 mod workbench;
 mod workspace;
+mod workspace_actions;
 mod workspace_git;
 
 use serde::{Deserialize, Serialize};
@@ -157,7 +159,7 @@ struct Engine {
     store: Store,
     recovery: reconciliation::Recovery,
     route_settings: Mutex<()>,
-    claude_active: Mutex<std::collections::HashSet<(String, String)>>,
+    claude_active: claude_binding::ActiveChats,
     data_root: PathBuf,
     discussion_folders: Mutex<discussion_folders::FolderTree>,
     explorer: explorer_runtime::ExplorerCache,
@@ -312,13 +314,11 @@ fn set_workspace(
     id: String,
     workspace: Option<String>,
 ) -> Result<Session, String> {
+    let workspace = workspace
+        .map(|path| workspace::local_folder(std::path::Path::new(&path)))
+        .transpose()?
+        .map(|path| path.to_string_lossy().into_owned());
     edit_session(&engine, &id, |session| {
-        if let Some(path) = &workspace {
-            let dir = PathBuf::from(path);
-            if !dir.is_absolute() || !dir.is_dir() {
-                return Err("Choose an existing workspace folder.".into());
-            }
-        }
         if session.workspace != workspace {
             require_empty_queue(session)?;
             // A provider session belongs to the workspace where it was started.
@@ -2340,7 +2340,7 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
         store,
         recovery: reconciliation::Recovery::default(),
         route_settings: Mutex::new(()),
-        claude_active: Mutex::new(Default::default()),
+        claude_active: Default::default(),
         data_root: root,
         discussion_folders: Mutex::new(folder_layout),
         explorer: explorer_runtime::ExplorerCache::default(),
@@ -2546,6 +2546,8 @@ fn main() {
             account_runtime::agent_readiness,
             account_runtime::begin_account_login,
             account_runtime::cancel_account_login,
+            account_runtime::account_sign_out,
+            claude_binding::set_claude_permissions,
             get_shortcuts,
             get_voice_capture_settings,
             save_voice_capture_settings,
@@ -2610,8 +2612,14 @@ fn main() {
             explorer_runtime::explorer_read_file,
             explorer_runtime::explorer_read_diff,
             explorer_runtime::explorer_adjacent_change,
+            workspace_actions::open_workspace_folder,
+            workspace_actions::workspace_git_head,
+            workspace_actions::initialize_workspace_git,
+            explorer_watch::watch_explorer,
+            explorer_watch::unwatch_explorer,
             preview_runtime::open_code_preview,
             preview_runtime::ask_about_preview,
+            preview_runtime::open_local_preview,
             activity_runtime::draft_activity_question,
             start_recording,
             stop_recording,

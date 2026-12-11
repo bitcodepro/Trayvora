@@ -22,7 +22,11 @@ pub struct GitStatus {
     pub truncated: bool,
 }
 
-async fn git(directory: &Path, args: &[&std::ffi::OsStr], limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn git(
+    directory: &Path,
+    args: &[&std::ffi::OsStr],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new(git_executable()?);
     command
         .arg("--literal-pathspecs")

@@ -132,6 +132,7 @@ type Session = {
   sharedBrief?: string;
   parentRoom?: string;
   claudeRunProfile?: string | null;
+  claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
   claudeBinding?: {
     profile: string;
     workspace: string;
@@ -172,6 +173,8 @@ type FilePreview = {
   line?: number;
   snapshot?: PreviewSnapshot;
   error?: string;
+  /** A file chosen anywhere on a local drive: read-only, without agent questions. */
+  local?: boolean;
 };
 
 export default function App() {
@@ -697,6 +700,9 @@ export default function App() {
   const [accountLogin, setAccountLogin] = useState<
     { scope: string; agent: AccountAgent; routeId: string }[]
   >([]);
+  const [signingOut, setSigningOut] = useState<
+    Partial<Record<AccountAgent, boolean>>
+  >({});
   const readinessVersion = useRef(0);
   const accountLoginLocks = useRef(new Set<string>());
   const pendingAccounts: AccountRow[] = (
@@ -814,6 +820,40 @@ export default function App() {
     } finally {
       accountLoginLocks.current.delete(lockKey);
       setAccountLogin((previous) => previous.filter((item) => item !== login));
+      if (scope === readinessScopeRef.current)
+        void checkAccounts(agent, true, true);
+    }
+  }
+  async function signOutAccount(agent: AccountAgent) {
+    const scope = readinessScopeRef.current;
+    const row = accounts.find((row) => row.agent === agent);
+    const lockKey = scope + agent;
+    if (!row?.routeId || accountLoginLocks.current.has(lockKey)) return;
+    accountLoginLocks.current.add(lockKey);
+    setSigningOut((previous) => ({ ...previous, [agent]: true }));
+    setReadinessError("");
+    try {
+      const result = await invoke<AccountRow>("account_sign_out", {
+        id: activeId.current,
+        agent,
+        routeId: row.routeId,
+      });
+      if (scope === readinessScopeRef.current)
+        setReadiness((previous) =>
+          previous?.scope === scope
+            ? {
+                scope,
+                rows: previous.rows.map((item) =>
+                  item.agent === agent ? result : item,
+                ),
+              }
+            : previous,
+        );
+    } catch (error) {
+      if (scope === readinessScopeRef.current) setReadinessError(String(error));
+    } finally {
+      accountLoginLocks.current.delete(lockKey);
+      setSigningOut((previous) => ({ ...previous, [agent]: false }));
       if (scope === readinessScopeRef.current)
         void checkAccounts(agent, true, true);
     }
@@ -1004,7 +1044,10 @@ export default function App() {
     setCommandDismissed(true);
   }
 
-  async function startConsole(provider: AccountAgent, receipt?: string) {
+  async function startConsole(
+    provider: AccountAgent | "powershell",
+    receipt?: string,
+  ) {
     if (consoleLock.current) return;
     consoleLock.current = true;
     setConsoleStarting(true);
@@ -1341,7 +1384,7 @@ export default function App() {
   useEffect(() => {
     if (!preview?.line || !preview.snapshot || preview.mode !== "source")
       return;
-    const number = preview.line - 1;
+    const number = preview.line - (preview.snapshot.firstLine ?? 1);
     if (!Number.isSafeInteger(number) || number < 0) return;
     const frame = requestAnimationFrame(() => {
       document
@@ -1974,10 +2017,38 @@ export default function App() {
         rootId,
         relative: path,
         diff: type !== "source",
+        line: type === "source" && line ? line : null,
       });
       if (current()) setPreview({ ...view, snapshot });
     } catch (error) {
       if (current()) setPreview({ ...draft, error: String(error) });
+    }
+  }
+
+  async function openLocalFile(chosen?: string, line?: number) {
+    const path =
+      chosen ??
+      (await open({ multiple: false, directory: false, title: "Choose file" }));
+    if (typeof path !== "string") return;
+    const version = ++previewVersion.current;
+    const draft: FilePreview = {
+      rootId: null,
+      path,
+      mode: "source",
+      line,
+      local: true,
+    };
+    if (!chosen) setPreview(draft);
+    try {
+      const snapshot = await invoke<PreviewSnapshot>("open_local_preview", {
+        path,
+        line: line ?? null,
+      });
+      if (version === previewVersion.current)
+        setPreview({ ...draft, path: snapshot.path, snapshot });
+    } catch (error) {
+      if (version === previewVersion.current)
+        setPreview({ ...draft, error: String(error) });
     }
   }
 
@@ -3098,6 +3169,16 @@ export default function App() {
                   {consoleStarting ? "Opening…" : "Open interactive console"}
                 </button>
               )}
+              {composerMode !== "chat" && (
+                <button
+                  type="button"
+                  title="Plain PowerShell in this discussion's workspace"
+                  onClick={() => void startConsole("powershell")}
+                  disabled={consoleStarting}
+                >
+                  <Terminal size={16} /> PowerShell
+                </button>
+              )}
               {displayedConsole && !consoleVisible && (
                 <button type="button" onClick={() => setConsoleVisible(true)}>
                   Show consoles
@@ -3384,6 +3465,31 @@ export default function App() {
                   ? "Claude · " + active.claudeBinding.title
                   : "Claude chats"}
               </button>
+              <select
+                className="claude-permissions"
+                disabled={!active}
+                aria-label="Claude permissions"
+                title={
+                  "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                  "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                  "Allow everything: any command without asking. Use only for trusted tasks."
+                }
+                value={active?.claudePermissionMode ?? "default"}
+                onChange={async (event) => {
+                  if (!active) return;
+                  const updated = await run<Session>("set_claude_permissions", {
+                    id: active.id,
+                    mode: event.target.value,
+                  });
+                  if (updated) upsert(updated);
+                }}
+              >
+                <option value="default">Claude: Ask</option>
+                <option value="acceptEdits">Claude: Allow file edits</option>
+                <option value="bypassPermissions">
+                  Claude: Allow everything
+                </option>
+              </select>
               <button
                 disabled={!active}
                 title={
@@ -3617,6 +3723,7 @@ export default function App() {
             chooseFolder={() => void chooseExplorerFolder()}
             removeFolder={(rootId) => void removeExplorerFolder(rootId)}
             refreshRoots={() => void loadExplorerRoots(true)}
+            chooseFile={() => void openLocalFile()}
             onOpen={(rootId, path, showDiff) =>
               void openFile(rootId, path, showDiff ? "unified" : undefined)
             }
@@ -3759,8 +3866,14 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                title="Open any local text file read-only"
+                onClick={() => void openLocalFile()}
+              >
+                Choose file…
+              </button>
               <div className="spacer" />
-              {preview.snapshot && (
+              {preview.snapshot && !preview.local && (
                 <select
                   aria-label="Ask agent"
                   value={previewAgent}
@@ -3805,7 +3918,12 @@ export default function App() {
               <CodePreview
                 snapshot={preview.snapshot}
                 mode={preview.mode}
-                askDisabled={askingPreview}
+                askDisabled={askingPreview || Boolean(preview.local)}
+                onLoadLine={(line) =>
+                  void (preview.local
+                    ? openLocalFile(preview.path, line)
+                    : openFile(preview.rootId, preview.path, "source", line))
+                }
                 onAsk={(selection, action) =>
                   void askFromPreview(selection, action)
                 }
@@ -4724,6 +4842,8 @@ export default function App() {
                 onRefresh={(agent) => void checkAccounts(agent, true)}
                 onSignIn={(agent) => void signInAccount(agent)}
                 onCancel={(agent) => void cancelAccountLogin(agent)}
+                onSignOut={(agent) => void signOutAccount(agent)}
+                signingOut={signingOut}
                 signingIn={Object.fromEntries(
                   accountLogin
                     .filter((item) => item.scope === readinessScope)

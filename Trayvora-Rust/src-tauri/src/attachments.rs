@@ -55,6 +55,14 @@ impl AttachmentStore {
         Ok(path)
     }
 
+    /// The discussion's existing attachment folder, confined to the data folder.
+    pub fn folder(&self, session: &str) -> Option<PathBuf> {
+        let path = self.session(session).ok()?;
+        fs::canonicalize(path)
+            .ok()
+            .filter(|path| path.is_dir() && path.starts_with(&self.root))
+    }
+
     fn item(&self, session: &str, id: &str) -> Result<PathBuf, String> {
         Uuid::parse_str(id).map_err(err)?;
         let directory = self.session(session)?;

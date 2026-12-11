@@ -41,18 +41,25 @@ pub fn thread(session: &Session) -> Option<&str> {
         .or_else(|| session.provider_sessions.get("claude").map(String::as_str))
 }
 
-type ActiveChats = std::sync::Mutex<std::collections::HashSet<(String, String)>>;
+/// Provider chats in use, keyed by normalized profile and chat ID. One writer per chat across all
+/// Trayvora discussions: a second Claude writer waits for the first, a second Codex Desktop writer is refused.
+#[derive(Default)]
+pub struct ActiveChats {
+    active: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    released: tokio::sync::Notify,
+}
 
-/// One writer per provider chat across all Trayvora discussions. Released on drop.
+/// Released on drop.
 pub struct Lease<'a> {
-    active: &'a ActiveChats,
+    chats: &'a ActiveChats,
     key: (String, String),
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
+        if let Ok(mut active) = self.chats.active.lock() {
             active.remove(&self.key);
         }
+        self.chats.released.notify_waiters();
     }
 }
 
@@ -66,23 +73,53 @@ fn profile_key(namespace: &str, profile: &Path) -> String {
     format!("{namespace}{name}")
 }
 
-fn reserve_in<'a>(
-    active: &'a ActiveChats,
-    key: (String, String),
-    busy: &str,
-) -> Result<Lease<'a>, String> {
-    if !lock(active)?.insert(key.clone()) {
-        return Err(busy.into());
-    }
-    Ok(Lease { active, key })
+fn key(profile: &Path, thread: &str) -> (String, String) {
+    (profile_key("", profile), thread.to_owned())
 }
 
-pub fn reserve<'a>(engine: &'a Engine, profile: &Path, thread: &str) -> Result<Lease<'a>, String> {
-    reserve_in(
-        &engine.claude_active,
-        (profile_key("", profile), thread.to_owned()),
-        "Claude is already using this chat in another Trayvora discussion.",
-    )
+impl ActiveChats {
+    fn try_reserve(&self, key: &(String, String)) -> Result<Option<Lease<'_>>, String> {
+        Ok(lock(&self.active)?.insert(key.clone()).then(|| Lease {
+            chats: self,
+            key: key.clone(),
+        }))
+    }
+
+    /// Waits while another Trayvora discussion is writing to the same Claude chat.
+    /// Returns `Ok(None)` when `stop` is set before the chat becomes free.
+    pub async fn reserve(
+        &self,
+        profile: &Path,
+        thread: &str,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+        mut waiting: impl FnMut(),
+    ) -> Result<Option<Lease<'_>>, String> {
+        let key = key(profile, thread);
+        let mut announced = false;
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if *stop.borrow() {
+                return Ok(None);
+            }
+            if let Some(lease) = self.try_reserve(&key)? {
+                return Ok(Some(lease));
+            }
+            if !announced {
+                announced = true;
+                waiting();
+            }
+            tokio::select! {
+                _ = &mut released => {}
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The Codex profile a Desktop connection uses when none is selected explicitly.
@@ -105,42 +142,138 @@ fn codex_key(profile: Option<&Path>, thread: &str) -> (String, String) {
     )
 }
 
+fn reserve_now<'a>(
+    chats: &'a ActiveChats,
+    key: (String, String),
+    busy: &str,
+) -> Result<Lease<'a>, String> {
+    chats.try_reserve(&key)?.ok_or_else(|| busy.into())
+}
+
 /// Two discussions linked to one Codex Desktop chat must not start turns in it concurrently.
 pub fn reserve_codex<'a>(
     engine: &'a Engine,
     profile: Option<&Path>,
     thread: &str,
 ) -> Result<Lease<'a>, String> {
-    reserve_in(
+    reserve_now(
         &engine.claude_active,
         codex_key(profile, thread),
         "Codex is already answering in this Desktop chat for another Trayvora discussion.",
     )
 }
 
+#[tauri::command]
+pub(crate) fn set_claude_permissions(
+    engine: crate::AppState<'_>,
+    id: String,
+    mode: String,
+) -> Result<Session, String> {
+    if !crate::claude_cli::PERMISSION_MODES.contains(&mode.as_str()) {
+        return Err("Choose Ask, Allow file edits or Allow everything.".into());
+    }
+    // Applies to the next Claude request; a running request keeps the mode it started with.
+    engine
+        .store
+        .update_session(&id, |session| {
+            session.claude_permission_mode = (mode != "default").then_some(mode);
+            session.updated_at = crate::storage::now();
+            Ok(())
+        })
+        .map(|(session, ())| session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::sync::watch;
 
     #[test]
-    fn one_writer_per_chat_and_profile() {
+    fn one_codex_writer_per_chat_and_profile() {
         let active = ActiveChats::default();
         let folder = tempfile::tempdir().unwrap();
         let profile = folder.path().join("codex");
         std::fs::create_dir(&profile).unwrap();
-        let first = reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").unwrap();
+        let first = reserve_now(&active, codex_key(Some(&profile), "thread"), "busy").unwrap();
         assert_eq!(
-            reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").err(),
+            reserve_now(&active, codex_key(Some(&profile), "thread"), "busy").err(),
             Some("busy".to_owned())
         );
         // Another chat, or the same chat ID in another profile, is independent.
-        let other = reserve_in(&active, codex_key(Some(&profile), "other"), "busy").unwrap();
-        let elsewhere = reserve_in(&active, codex_key(Some(folder.path()), "thread"), "busy");
+        let other = reserve_now(&active, codex_key(Some(&profile), "other"), "busy").unwrap();
+        let elsewhere = reserve_now(&active, codex_key(Some(folder.path()), "thread"), "busy");
         assert!(elsewhere.is_ok());
         // Claude and Codex keys never collide.
-        assert!(reserve_in(&active, (profile_key("", &profile), "thread".into()), "busy").is_ok());
+        assert!(reserve_now(&active, key(&profile, "thread"), "busy").is_ok());
         drop(first);
-        assert!(reserve_in(&active, codex_key(Some(&profile), "thread"), "busy").is_ok());
+        assert!(reserve_now(&active, codex_key(Some(&profile), "thread"), "busy").is_ok());
         drop(other);
+    }
+
+    #[tokio::test]
+    async fn two_writers_to_one_chat_wait_and_cancelled_waiters_release_their_slot() {
+        let chats = std::sync::Arc::new(ActiveChats::default());
+        let profile = tempfile::tempdir().unwrap();
+        let (_keep, mut never) = watch::channel(false);
+        let first = chats
+            .reserve(profile.path(), "chat", &mut never, || {})
+            .await
+            .unwrap()
+            .expect("first writer");
+
+        // Another chat in the same profile is independent.
+        let other = chats
+            .reserve(profile.path(), "other", &mut never, || {})
+            .await
+            .unwrap();
+        assert!(other.is_some());
+        drop(other);
+
+        // A cancelled waiter gives up without taking the slot.
+        let (cancel, mut cancelled) = watch::channel(false);
+        let waiter = {
+            let chats = chats.clone();
+            let path = profile.path().to_owned();
+            tokio::spawn(async move {
+                chats
+                    .reserve(&path, "chat", &mut cancelled, || {})
+                    .await
+                    .map(|lease| lease.is_some())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        cancel.send_replace(true);
+        assert_eq!(waiter.await.unwrap(), Ok(false));
+
+        // The queued second writer starts as soon as the first finishes.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let second = {
+            let chats = chats.clone();
+            let path = profile.path().to_owned();
+            tokio::spawn(async move {
+                let (_keep, mut stop) = watch::channel(false);
+                let mut started = Some(started_tx);
+                let lease = chats
+                    .reserve(&path, "chat", &mut stop, || {
+                        if let Some(sender) = started.take() {
+                            let _ = sender.send(());
+                        }
+                    })
+                    .await
+                    .unwrap();
+                lease.is_some()
+            })
+        };
+        started_rx.await.unwrap();
+        assert!(!second.is_finished());
+        drop(first);
+        assert!(tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap());
+        // Every lease is released again.
+        assert!(chats.active.lock().unwrap().is_empty());
     }
 }
