@@ -3566,205 +3566,228 @@ export default function App() {
               </div>
             )}
             <div className="composer-bottom">
-              <button
-                disabled={!active}
-                title={
-                  active?.claudeBinding
-                    ? active.claudeBinding.title +
-                      "\n" +
-                      active.claudeBinding.workspace +
-                      "\nProfile: " +
-                      active.claudeBinding.profile
-                    : "Choose a Claude Code session"
-                }
-                onClick={() => void findClaude()}
-              >
-                {active?.claudeBinding
-                  ? "Claude · " + active.claudeBinding.title
-                  : "Claude chats"}
-              </button>
-              <select
-                className="claude-permissions"
-                disabled={!active}
-                aria-label="Claude permissions"
-                title={
-                  "Ask: tools that need approval ask in Trayvora or are declined.\n" +
-                  "Allow file edits: Claude creates and changes files; commands still ask.\n" +
-                  "Allow everything: any command without asking. Use only for trusted tasks."
-                }
-                value={active?.claudePermissionMode ?? "default"}
-                onChange={async (event) => {
-                  if (!active) return;
-                  const updated = await run<Session>("set_claude_permissions", {
-                    id: active.id,
-                    mode: event.target.value,
-                  });
-                  if (updated) upsert(updated);
-                }}
-              >
-                <option value="default">Claude: Ask</option>
-                <option value="acceptEdits">Claude: Allow file edits</option>
-                <option value="bypassPermissions">
-                  Claude: Allow everything
-                </option>
-              </select>
-              <select
-                className="claude-model"
-                disabled={!active}
-                aria-label="Claude model"
-                title="Claude model for this discussion's next request"
-                value={active?.claudeModel ?? "auto"}
-                onChange={async (event) => {
-                  if (!active) return;
-                  const updated = await run<Session>("set_claude_options", {
-                    id: active.id,
-                    model: event.target.value,
-                    effort: active.claudeEffort ?? "auto",
-                  });
-                  if (updated) {
-                    upsert(updated);
-                    if (activeId.current === updated.id) setActive(updated);
-                  }
-                }}
-              >
-                <option value="auto">Model: CLI default</option>
-                <option value="opus">Model: Opus</option>
-                <option value="sonnet">Model: Sonnet</option>
-                <option value="haiku">Model: Haiku</option>
-              </select>
-              <select
-                className="claude-effort"
-                disabled={!active}
-                aria-label="Claude reasoning effort"
-                title="Claude reasoning effort for this discussion's next request"
-                value={active?.claudeEffort ?? "auto"}
-                onChange={async (event) => {
-                  if (!active) return;
-                  const updated = await run<Session>("set_claude_options", {
-                    id: active.id,
-                    model: active.claudeModel ?? "auto",
-                    effort: event.target.value,
-                  });
-                  if (updated) {
-                    upsert(updated);
-                    if (activeId.current === updated.id) setActive(updated);
-                  }
-                }}
-              >
-                <option value="auto">Effort: CLI default</option>
-                <option value="low">Effort: Low</option>
-                <option value="medium">Effort: Medium</option>
-                <option value="high">Effort: High</option>
-                <option value="xhigh">Effort: Extra high</option>
-                <option value="max">Effort: Max</option>
-              </select>
-              <button
-                disabled={!active}
-                title={
-                  active?.desktopDraft
-                    ? "Your first message creates the Codex Desktop chat in the selected workspace."
-                    : "Choose a Codex chat"
-                }
-                onClick={() => void findDesktop()}
-              >
-                {active?.desktopDraft
-                  ? "Codex Desktop · New chat"
-                  : active?.providerSessions?.["codex-desktop"]
-                    ? "Codex Desktop · Linked chat"
-                    : "Codex chats"}
-              </button>
-              {(active?.desktopDraft ||
-                active?.providerSessions?.["codex-desktop"]) && (
-                <button onClick={() => void linkDesktop(null)}>
-                  Use local Codex
+              <span className="subtle">Send to</span>
+              {["codex", "claude", "both"].map((a) => (
+                <button
+                  key={a}
+                  className={agent === a ? "selected" : ""}
+                  onClick={() => {
+                    setAgent(a);
+                    saveDraft(draft, { recipient: a });
+                  }}
+                >
+                  {a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Both"}
                 </button>
-              )}
-              <select
-                className="codex-model"
-                disabled={!active}
-                aria-label="Codex model"
-                title={
-                  "Codex model for this discussion's next request.\n" +
-                  "With the default, a linked Codex Desktop chat keeps its own model."
-                }
-                value={active?.codexModel ?? "auto"}
-                onFocus={() => {
-                  if (!codexModels) loadCodexModels();
-                }}
-                onChange={async (event) => {
-                  if (!active) return;
-                  const model = event.target.value;
-                  const offered = codexModels?.find((item) => item.id === model);
-                  const effort =
-                    active.codexEffort &&
-                    offered?.efforts.length &&
-                    !offered.efforts.includes(active.codexEffort)
-                      ? "auto"
-                      : (active.codexEffort ?? "auto");
-                  const updated = await run<Session>("set_codex_options", {
-                    id: active.id,
-                    model,
-                    effort,
-                  });
-                  if (updated) {
-                    upsert(updated);
-                    if (activeId.current === updated.id) setActive(updated);
+              ))}
+              {/* Only the settings of the agents this message reaches: Claude also answers after a
+                  relay or a shared discussion. */}
+              {(agent !== "codex" || nextRecipient !== "reply") && (
+                <>
+                <button
+                  disabled={!active}
+                  title={
+                    active?.claudeBinding
+                      ? active.claudeBinding.title +
+                        "\n" +
+                        active.claudeBinding.workspace +
+                        "\nProfile: " +
+                        active.claudeBinding.profile
+                      : "Choose a Claude Code session"
                   }
-                }}
-              >
-                <option value="auto">Codex: default model</option>
-                {(codexModels ?? []).map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {"Codex: " + model.label}
+                  onClick={() => void findClaude()}
+                >
+                  {active?.claudeBinding
+                    ? "Claude · " + active.claudeBinding.title
+                    : "Claude chats"}
+                </button>
+                <select
+                  className="claude-permissions"
+                  disabled={!active}
+                  aria-label="Claude permissions"
+                  title={
+                    "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                    "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                    "Allow everything: any command without asking. Use only for trusted tasks."
+                  }
+                  value={active?.claudePermissionMode ?? "default"}
+                  onChange={async (event) => {
+                    if (!active) return;
+                    const updated = await run<Session>("set_claude_permissions", {
+                      id: active.id,
+                      mode: event.target.value,
+                    });
+                    if (updated) upsert(updated);
+                  }}
+                >
+                  <option value="default">Claude: Ask</option>
+                  <option value="acceptEdits">Claude: Allow file edits</option>
+                  <option value="bypassPermissions">
+                    Claude: Allow everything
                   </option>
-                ))}
-                {active?.codexModel &&
-                  !codexModels?.some((model) => model.id === active.codexModel) && (
-                    <option value={active.codexModel}>
-                      {"Codex: " + active.codexModel}
-                    </option>
-                  )}
-              </select>
-              <select
-                className="codex-effort"
-                disabled={!active}
-                aria-label="Codex reasoning effort"
-                title="Codex reasoning effort for this discussion's next request"
-                value={active?.codexEffort ?? "auto"}
-                onChange={async (event) => {
-                  if (!active) return;
-                  const updated = await run<Session>("set_codex_options", {
-                    id: active.id,
-                    model: active.codexModel ?? "auto",
-                    effort: event.target.value,
-                  });
-                  if (updated) {
-                    upsert(updated);
-                    if (activeId.current === updated.id) setActive(updated);
+                </select>
+                <select
+                  className="claude-model"
+                  disabled={!active}
+                  aria-label="Claude model"
+                  title="Claude model for this discussion's next request"
+                  value={active?.claudeModel ?? "auto"}
+                  onChange={async (event) => {
+                    if (!active) return;
+                    const updated = await run<Session>("set_claude_options", {
+                      id: active.id,
+                      model: event.target.value,
+                      effort: active.claudeEffort ?? "auto",
+                    });
+                    if (updated) {
+                      upsert(updated);
+                      if (activeId.current === updated.id) setActive(updated);
+                    }
+                  }}
+                >
+                  <option value="auto">Model: CLI default</option>
+                  <option value="opus">Model: Opus</option>
+                  <option value="sonnet">Model: Sonnet</option>
+                  <option value="haiku">Model: Haiku</option>
+                </select>
+                <select
+                  className="claude-effort"
+                  disabled={!active}
+                  aria-label="Claude reasoning effort"
+                  title="Claude reasoning effort for this discussion's next request"
+                  value={active?.claudeEffort ?? "auto"}
+                  onChange={async (event) => {
+                    if (!active) return;
+                    const updated = await run<Session>("set_claude_options", {
+                      id: active.id,
+                      model: active.claudeModel ?? "auto",
+                      effort: event.target.value,
+                    });
+                    if (updated) {
+                      upsert(updated);
+                      if (activeId.current === updated.id) setActive(updated);
+                    }
+                  }}
+                >
+                  <option value="auto">Effort: CLI default</option>
+                  <option value="low">Effort: Low</option>
+                  <option value="medium">Effort: Medium</option>
+                  <option value="high">Effort: High</option>
+                  <option value="xhigh">Effort: Extra high</option>
+                  <option value="max">Effort: Max</option>
+                </select>
+                </>
+              )}
+              {(agent !== "claude" || nextRecipient !== "reply") && (
+                <>
+                <button
+                  disabled={!active}
+                  title={
+                    active?.desktopDraft
+                      ? "Your first message creates the Codex Desktop chat in the selected workspace."
+                      : "Choose a Codex chat"
                   }
-                }}
-              >
-                <option value="auto">Effort: model default</option>
-                {(() => {
-                  const offered = codexModels?.find(
-                    (model) =>
-                      model.id === active?.codexModel ||
-                      (!active?.codexModel && model.isDefault),
-                  );
-                  const efforts = offered?.efforts.length
-                    ? offered.efforts
-                    : CODEX_EFFORTS;
-                  const shown =
-                    active?.codexEffort && !efforts.includes(active.codexEffort)
-                      ? [...efforts, active.codexEffort]
-                      : efforts;
-                  return shown.map((effort) => (
-                    <option key={effort} value={effort}>
-                      {EFFORT_LABELS[effort] ?? effort}
+                  onClick={() => void findDesktop()}
+                >
+                  {active?.desktopDraft
+                    ? "Codex Desktop · New chat"
+                    : active?.providerSessions?.["codex-desktop"]
+                      ? "Codex Desktop · Linked chat"
+                      : "Codex chats"}
+                </button>
+                {(active?.desktopDraft ||
+                  active?.providerSessions?.["codex-desktop"]) && (
+                  <button onClick={() => void linkDesktop(null)}>
+                    Use local Codex
+                  </button>
+                )}
+                <select
+                  className="codex-model"
+                  disabled={!active}
+                  aria-label="Codex model"
+                  title={
+                    "Codex model for this discussion's next request.\n" +
+                    "With the default, a linked Codex Desktop chat keeps its own model."
+                  }
+                  value={active?.codexModel ?? "auto"}
+                  onFocus={() => {
+                    if (!codexModels) loadCodexModels();
+                  }}
+                  onChange={async (event) => {
+                    if (!active) return;
+                    const model = event.target.value;
+                    const offered = codexModels?.find((item) => item.id === model);
+                    const effort =
+                      active.codexEffort &&
+                      offered?.efforts.length &&
+                      !offered.efforts.includes(active.codexEffort)
+                        ? "auto"
+                        : (active.codexEffort ?? "auto");
+                    const updated = await run<Session>("set_codex_options", {
+                      id: active.id,
+                      model,
+                      effort,
+                    });
+                    if (updated) {
+                      upsert(updated);
+                      if (activeId.current === updated.id) setActive(updated);
+                    }
+                  }}
+                >
+                  <option value="auto">Codex: default model</option>
+                  {(codexModels ?? []).map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {"Codex: " + model.label}
                     </option>
-                  ));
-                })()}
-              </select>
+                  ))}
+                  {active?.codexModel &&
+                    !codexModels?.some((model) => model.id === active.codexModel) && (
+                      <option value={active.codexModel}>
+                        {"Codex: " + active.codexModel}
+                      </option>
+                    )}
+                </select>
+                <select
+                  className="codex-effort"
+                  disabled={!active}
+                  aria-label="Codex reasoning effort"
+                  title="Codex reasoning effort for this discussion's next request"
+                  value={active?.codexEffort ?? "auto"}
+                  onChange={async (event) => {
+                    if (!active) return;
+                    const updated = await run<Session>("set_codex_options", {
+                      id: active.id,
+                      model: active.codexModel ?? "auto",
+                      effort: event.target.value,
+                    });
+                    if (updated) {
+                      upsert(updated);
+                      if (activeId.current === updated.id) setActive(updated);
+                    }
+                  }}
+                >
+                  <option value="auto">Effort: model default</option>
+                  {(() => {
+                    const offered = codexModels?.find(
+                      (model) =>
+                        model.id === active?.codexModel ||
+                        (!active?.codexModel && model.isDefault),
+                    );
+                    const efforts = offered?.efforts.length
+                      ? offered.efforts
+                      : CODEX_EFFORTS;
+                    const shown =
+                      active?.codexEffort && !efforts.includes(active.codexEffort)
+                        ? [...efforts, active.codexEffort]
+                        : efforts;
+                    return shown.map((effort) => (
+                      <option key={effort} value={effort}>
+                        {EFFORT_LABELS[effort] ?? effort}
+                      </option>
+                    ));
+                  })()}
+                </select>
+                </>
+              )}
               {canSteer && (
                 <button
                   disabled={!draft.trim() || steering || sending}
@@ -3830,19 +3853,6 @@ export default function App() {
                 !active?.providerSessions?.["codex-desktop"] && (
                   <CodexRouteSelect value={codexRoute} onChange={setCodexRoute} />
                 )}
-              <span className="subtle">Send to</span>
-              {["codex", "claude", "both"].map((a) => (
-                <button
-                  key={a}
-                  className={agent === a ? "selected" : ""}
-                  onClick={() => {
-                    setAgent(a);
-                    saveDraft(draft, { recipient: a });
-                  }}
-                >
-                  {a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Both"}
-                </button>
-              ))}
               <div className="spacer" />
               {composerMode === "chat" && (
                 <button
