@@ -907,9 +907,14 @@ impl Run {
                     ) {
                         // Best effort in the background, once Claude Code has saved the chat.
                         let data_root = self.engine.data_root.clone();
+                        let claude_profile = profile.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             crate::desktop_registration::register_claude_chat(
-                                chat, &workspace, &local, &data_root,
+                                chat,
+                                &workspace,
+                                &claude_profile,
+                                &local,
+                                &data_root,
                             )
                         });
                     }

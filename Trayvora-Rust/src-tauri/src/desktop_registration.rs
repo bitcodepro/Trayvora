@@ -412,30 +412,76 @@ fn has_records(folder: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Claude Desktop keeps one session folder per profile, account and organization. Records are
-/// added only when exactly one of them holds sessions: with several, Trayvora cannot tell which
-/// account the chat belongs to, and writing into another account's folder would show the chat
-/// (and its project path) there.
+/// The Claude account a Claude Code profile is signed in to, from `<profile>\.claude.json`
+/// (Trayvora runs Claude Code with `CLAUDE_CONFIG_DIR` set to the profile, so that is where it
+/// keeps its account). None for an API-key or gateway sign-in, which has no Claude account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClaudeAccount {
+    account: uuid::Uuid,
+    organization: Option<uuid::Uuid>,
+}
+
+const CLAUDE_CONFIG_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn claude_account(profile: &Path) -> Result<Option<ClaudeAccount>, String> {
+    let file = profile.join(".claude.json");
+    let Ok(metadata) = fs::metadata(&file) else {
+        return Ok(None);
+    };
+    if !metadata.is_file() || metadata.len() > CLAUDE_CONFIG_LIMIT {
+        return Ok(None);
+    }
+    let bytes = fs::read(&file).map_err(io)?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let config: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("The Claude Code profile settings are not valid JSON: {error}"))?;
+    let id = |key: &str| {
+        config
+            .pointer(&format!("/oauthAccount/{key}"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| uuid::Uuid::parse_str(text).ok())
+            .filter(|id| !id.is_nil())
+    };
+    Ok(id("accountUuid").map(|account| ClaudeAccount {
+        account,
+        organization: id("organizationUuid"),
+    }))
+}
+
+fn same_id(folder: &Path, id: uuid::Uuid) -> bool {
+    folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| uuid::Uuid::parse_str(name).ok())
+        == Some(id)
+}
+
+/// Claude Desktop keeps session folders as `<profile>\claude-code-sessions\<account>\<org>`. A
+/// record is added only to the folder of the account (and organization) the chat's Claude Code
+/// profile is signed in to, and only when exactly one such folder holds sessions. Writing into
+/// another account's folder would show the chat and its project path there.
 enum SessionFolder {
     None,
     One(PathBuf),
     Several(usize),
 }
 
-fn claude_session_folder(local_app_data: &Path) -> Result<SessionFolder, String> {
-    let data = local_app_data.join("Claude-Data");
-    if !data.is_dir() {
-        return Ok(SessionFolder::None);
-    }
+fn claude_session_folder(data: &Path, signed_in: ClaudeAccount) -> Result<SessionFolder, String> {
     let mut folders = Vec::new();
-    for profile in directories(&data)? {
+    for profile in directories(data)? {
         let sessions = profile.join("claude-code-sessions");
         if !sessions.is_dir() {
             continue;
         }
         for account in directories(&sessions)? {
+            if !same_id(&account, signed_in.account) {
+                continue;
+            }
             for folder in directories(&account)? {
-                if has_records(&folder)? {
+                let organization = signed_in
+                    .organization
+                    .is_none_or(|organization| same_id(&folder, organization));
+                if organization && has_records(&folder)? {
                     folders.push(folder);
                 }
             }
@@ -448,14 +494,18 @@ fn claude_session_folder(local_app_data: &Path) -> Result<SessionFolder, String>
     })
 }
 
-static CLAUDE_AMBIGUOUS_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Adds the Claude Code chat `chat_id` that runs in `workspace` to Claude Desktop's Code tab unless
-/// it is already listed. Returns true if it is listed. Nothing is created without Claude Desktop's
-/// session folder and an existing record to copy.
+/// Reasons that stay the same for the whole run are logged once.
+static CLAUDE_SKIP_LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const CLAUDE_SKIPPED: &str = "Not added to Claude Desktop";
+
+/// Adds the Claude Code chat `chat_id` that runs in `workspace` under the Claude Code profile
+/// `claude_profile` to Claude Desktop's Code tab unless it is already listed. Returns true if it is
+/// listed. Nothing is created without a session folder of the same Claude account and an existing
+/// record to copy.
 pub(crate) fn register_claude_chat(
     chat_id: uuid::Uuid,
     workspace: &str,
+    claude_profile: &Path,
     local_app_data: &Path,
     log_root: &Path,
 ) -> bool {
@@ -466,18 +516,20 @@ pub(crate) fn register_claude_chat(
     if registered.contains(&chat_id) {
         return true;
     }
-    match try_register_claude_chat(chat_id, workspace, local_app_data) {
+    match try_register_claude_chat(chat_id, workspace, claude_profile, local_app_data) {
         Ok(true) => {
             registered.insert(chat_id);
             true
         }
         Ok(false) => false,
         Err(error) => {
-            // The account stays ambiguous for the whole run; log that once, other errors each time.
-            let ambiguous = error.starts_with("Not added to Claude Desktop");
-            if !ambiguous
-                || !CLAUDE_AMBIGUOUS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
+            let repeat = error.starts_with(CLAUDE_SKIPPED) && {
+                let mut logged = CLAUDE_SKIP_LOGGED
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                !logged.get_or_insert_with(HashSet::new).insert(error.clone())
+            };
+            if !repeat {
                 crate::error_log::write(log_root, CLAUDE_PLACE, None, &error);
             }
             false
@@ -488,18 +540,27 @@ pub(crate) fn register_claude_chat(
 fn try_register_claude_chat(
     chat_id: uuid::Uuid,
     workspace: &str,
+    claude_profile: &Path,
     local_app_data: &Path,
 ) -> Result<bool, String> {
-    let folder = match claude_session_folder(local_app_data)? {
+    let data = local_app_data.join("Claude-Data");
+    if !data.is_dir() {
+        return Ok(false);
+    }
+    let Some(signed_in) = claude_account(claude_profile)? else {
+        return Err(format!(
+            "{CLAUDE_SKIPPED}: the Claude Code profile is not signed in to a Claude account, so Trayvora cannot tell which Claude Desktop account the chat belongs to."
+        ));
+    };
+    let folder = match claude_session_folder(&data, signed_in)? {
         SessionFolder::None => return Ok(false),
         SessionFolder::One(folder) => folder,
         SessionFolder::Several(count) => {
             return Err(format!(
-                "Not added to Claude Desktop: it has sessions for {count} accounts or profiles, and Trayvora cannot tell which one this chat belongs to."
+                "{CLAUDE_SKIPPED}: {count} Claude Desktop profiles have sessions for this Claude account, and Trayvora cannot tell which one to use."
             ))
         }
-    };
-    let mut records = Vec::new();
+    };    let mut records = Vec::new();
     for entry in fs::read_dir(&folder).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -795,17 +856,51 @@ mod tests {
         assert!(!is_codex_desktop("CodexHelper.exe", desktop));
     }
 
-    fn claude_folder(root: &Path) -> PathBuf {
+    const ACCOUNT: &str = "6f1c2a7e-0b3d-4c55-9a10-1d2e3f405162";
+    const ORG: &str = "0a9b8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d";
+
+    /// A Claude Code profile signed in to `account` (and `org`), as Trayvora runs it.
+    fn cli_profile(root: &Path, name: &str, account: Option<&str>, org: &str) -> PathBuf {
+        let profile = root.join(name);
+        fs::create_dir_all(&profile).unwrap();
+        let config = match account {
+            Some(account) => serde_json::json!({
+                "numStartups": 3,
+                "oauthAccount": {"accountUuid": account, "organizationUuid": org}
+            }),
+            None => serde_json::json!({"numStartups": 3}),
+        };
+        fs::write(profile.join(".claude.json"), config.to_string()).unwrap();
+        profile
+    }
+
+    fn signed_in(root: &Path) -> PathBuf {
+        cli_profile(root, "cli", Some(ACCOUNT), ORG)
+    }
+
+    fn desktop_folder(root: &Path, desktop_profile: &str, account: &str, org: &str) -> PathBuf {
         let folder = root
             .join("Claude-Data")
-            .join("claude_x")
+            .join(desktop_profile)
             .join("claude-code-sessions")
-            .join("acc")
-            .join("org");
+            .join(account)
+            .join(org);
         fs::create_dir_all(&folder).unwrap();
         folder
     }
 
+    fn claude_folder(root: &Path) -> PathBuf {
+        desktop_folder(root, "claude_x", ACCOUNT, ORG)
+    }
+
+    fn with_record(folder: PathBuf) -> PathBuf {
+        fs::write(
+            folder.join("local_old.json"),
+            r#"{"sessionId":"local_old","cwd":"C:\\old"}"#,
+        )
+        .unwrap();
+        folder
+    }
     fn local_records(folder: &Path) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(folder)
             .unwrap()
@@ -818,6 +913,7 @@ mod tests {
     #[test]
     fn claude_desktop_record_is_copied_from_an_existing_session() {
         let root = temp("trayvora-claudedesktop-");
+        let profile = signed_in(root.path());
         let folder = claude_folder(root.path());
         let old = folder.join("local_old.json");
         let old_text = format!(
@@ -827,18 +923,8 @@ mod tests {
         fs::write(&old, &old_text).unwrap();
         let chat = uuid::Uuid::new_v4();
         let workspace = r"D:\CodexData\workspaces\2026-11-16\new-chat";
-        assert!(register_claude_chat(
-            chat,
-            workspace,
-            root.path(),
-            root.path()
-        ));
-        assert!(register_claude_chat(
-            chat,
-            workspace,
-            root.path(),
-            root.path()
-        ));
+        assert!(register_claude_chat(chat, workspace, &profile, root.path(), root.path()));
+        assert!(register_claude_chat(chat, workspace, &profile, root.path(), root.path()));
         let files = local_records(&folder);
         assert_eq!(files.len(), 2, "{files:?}");
         assert_eq!(fs::read_to_string(&old).unwrap(), old_text);
@@ -875,6 +961,7 @@ mod tests {
     #[test]
     fn claude_chat_already_listed_after_a_restart_is_not_added_again() {
         let root = temp("trayvora-claudedesktop-");
+        let profile = signed_in(root.path());
         let folder = claude_folder(root.path());
         let chat = uuid::Uuid::new_v4();
         fs::write(
@@ -885,81 +972,89 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(register_claude_chat(
-            chat,
-            r"C:\work",
-            root.path(),
-            root.path()
-        ));
+        assert!(register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
         assert_eq!(local_records(&folder).len(), 1);
     }
 
     #[test]
     fn claude_registration_is_skipped_without_claude_desktop_sessions() {
         let root = temp("trayvora-claudedesktop-");
+        let profile = signed_in(root.path());
         let chat = uuid::Uuid::new_v4();
         // No Claude-Data folder at all.
-        assert!(!register_claude_chat(
-            chat,
-            r"C:\work",
-            root.path(),
-            root.path()
-        ));
+        assert!(!register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
         assert!(!root.path().join("Claude-Data").exists());
         // A session folder without a record to copy.
         let folder = claude_folder(root.path());
         fs::write(folder.join("other.json"), "{}").unwrap();
-        assert!(!register_claude_chat(
-            chat,
-            r"C:\work",
-            root.path(),
-            root.path()
-        ));
+        assert!(!register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
         assert_eq!(local_records(&folder).len(), 1);
         assert!(!crate::error_log::file(root.path()).exists());
         // An unreadable record is logged and nothing is written.
         fs::write(folder.join("local_bad.json"), "{broken").unwrap();
-        assert!(!register_claude_chat(
-            chat,
-            r"C:\work",
-            root.path(),
-            root.path()
-        ));
+        assert!(!register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
         assert_eq!(local_records(&folder).len(), 2);
         assert!(crate::error_log::file(root.path()).exists());
     }
 
     #[test]
-    fn claude_registration_is_skipped_when_the_account_is_ambiguous() {
+    fn claude_chat_goes_only_to_the_folder_of_the_signed_in_account() {
         let root = temp("trayvora-claudedesktop-");
-        let sessions = root.path().join("Claude-Data").join("claude_x").join("claude-code-sessions");
-        let first = sessions.join("account-a").join("org");
-        let second = sessions.join("account-b").join("org");
-        for folder in [&first, &second] {
-            fs::create_dir_all(folder).unwrap();
-            fs::write(
-                folder.join("local_old.json"),
-                r#"{"sessionId":"local_old","cwd":"C:\\old"}"#,
-            )
-            .unwrap();
-        }
-        // An empty folder of a third account does not count.
-        fs::create_dir_all(sessions.join("account-c").join("org")).unwrap();
+        let profile = signed_in(root.path());
+        let other_account = "11111111-2222-4333-8444-555555555555";
+        let other_org = "99999999-8888-4777-8666-555555555555";
+        // The newest folders belong to another account and to another organization of this
+        // account; only the matching account and organization may be used.
+        let mine = with_record(desktop_folder(root.path(), "claude_a", ACCOUNT, ORG));
+        let theirs = with_record(desktop_folder(root.path(), "claude_b", other_account, ORG));
+        let other_org = with_record(desktop_folder(root.path(), "claude_a", ACCOUNT, other_org));
         let chat = uuid::Uuid::new_v4();
-        assert!(!register_claude_chat(chat, r"C:\work", root.path(), root.path()));
-        assert!(!register_claude_chat(chat, r"C:\work", root.path(), root.path()));
-        assert_eq!(local_records(&first).len(), 1);
-        assert_eq!(local_records(&second).len(), 1);
-        let log = fs::read_to_string(crate::error_log::file(root.path())).unwrap();
-        assert!(log.contains("cannot tell which one"), "{log}");
+        assert!(register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
+        assert_eq!(local_records(&mine).len(), 2);
+        assert_eq!(local_records(&theirs).len(), 1);
+        assert_eq!(local_records(&other_org).len(), 1);
 
-        // With the other account's sessions gone, the chat is added to the remaining one.
-        fs::remove_file(second.join("local_old.json")).unwrap();
-        assert!(register_claude_chat(chat, r"C:\work", root.path(), root.path()));
-        assert_eq!(local_records(&first).len(), 2);
-        assert!(local_records(&second).is_empty());
+        // Signed in to an account Claude Desktop has no sessions for: nothing is written.
+        let stranger = cli_profile(
+            root.path(),
+            "stranger",
+            Some("abababab-abab-4bab-8bab-abababababab"),
+            ORG,
+        );
+        let next = uuid::Uuid::new_v4();
+        assert!(!register_claude_chat(next, r"C:\work", &stranger, root.path(), root.path()));
+        assert_eq!(local_records(&mine).len(), 2);
+        assert_eq!(local_records(&theirs).len(), 1);
     }
 
+    #[test]
+    fn claude_registration_is_skipped_without_a_claude_account_or_when_ambiguous() {
+        let root = temp("trayvora-claudedesktop-");
+        let only = with_record(desktop_folder(root.path(), "claude_a", ACCOUNT, ORG));
+        let chat = uuid::Uuid::new_v4();
+        // An API-key profile has no Claude account, even with a single Desktop folder.
+        let api_key = cli_profile(root.path(), "api-key", None, ORG);
+        assert!(!register_claude_chat(chat, r"C:\work", &api_key, root.path(), root.path()));
+        assert!(!register_claude_chat(chat, r"C:\work", &api_key, root.path(), root.path()));
+        assert_eq!(local_records(&only).len(), 1);
+        let log = fs::read_to_string(crate::error_log::file(root.path())).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("not signed in to a Claude account"))
+                .count(),
+            1,
+            "{log}"
+        );
+
+        // The same account in two Claude Desktop profiles: not told which, so skipped.
+        let second = with_record(desktop_folder(root.path(), "claude_b", ACCOUNT, ORG));
+        let profile = signed_in(root.path());
+        assert!(!register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
+        assert_eq!(local_records(&only).len(), 1);
+        assert_eq!(local_records(&second).len(), 1);
+        let log = fs::read_to_string(crate::error_log::file(root.path())).unwrap();
+        assert!(log.contains("cannot tell which one to use"), "{log}");
+    }
     #[test]
     fn claude_record_uses_the_chat_title_or_the_workspace_folder() {
         let template = Json::parse(br#"{"title":"Old","spawnSeed":1}"#).unwrap();
