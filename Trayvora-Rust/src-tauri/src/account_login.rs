@@ -77,8 +77,9 @@ pub async fn sign_out(
         .spawn()
         .map_err(|error| format!("Could not start {agent} sign out: {error}"))?;
     #[cfg(windows)]
-    let _job = crate::providers::ProcessJob::attach(child.id().ok_or("Sign out process ID unavailable.")?)
-        .map_err(|error| format!("Could not isolate sign out process: {error}"))?;
+    let _job =
+        crate::providers::ProcessJob::attach(child.id().ok_or("Sign out process ID unavailable.")?)
+            .map_err(|error| format!("Could not isolate sign out process: {error}"))?;
     let mut stdout = child.stdout.take().ok_or("Sign out output unavailable.")?;
     let mut stderr = child.stderr.take().ok_or("Sign out output unavailable.")?;
     let finished = tokio::time::timeout(Duration::from_secs(60), async {
@@ -107,7 +108,9 @@ pub async fn sign_out(
         .chars()
         .take(300)
         .collect::<String>();
-    Err(format!("Sign out exited with {status}. {detail}").trim().to_owned())
+    Err(format!("Sign out exited with {status}. {detail}")
+        .trim()
+        .to_owned())
 }
 
 /// Must only be invoked by an explicit user Sign in action.
@@ -233,7 +236,13 @@ mod tests {
         check("claude", &claude, &["auth", "logout"], "CLAUDE_CONFIG_DIR");
         check("codex", &codex, &["logout"], "CODEX_HOME");
         assert!(sign_out_command("claude --all", None, None, folder.path()).is_err());
-        assert!(sign_out_command("codex", Some(codex.to_str().unwrap()), None, Path::new("relative")).is_err());
+        assert!(sign_out_command(
+            "codex",
+            Some(codex.to_str().unwrap()),
+            None,
+            Path::new("relative")
+        )
+        .is_err());
         assert!(sign_out_command(
             "codex",
             Some(codex.to_str().unwrap()),

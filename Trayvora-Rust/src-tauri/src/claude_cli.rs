@@ -149,7 +149,11 @@ fn arguments(
         args.extend(["--effort".into(), effort.into()]);
     }
     // Attachments are stored outside the chat folder; let Claude read that folder too.
-    if let Some(folder) = options.readable_folder.as_ref().filter(|path| path.is_dir()) {
+    if let Some(folder) = options
+        .readable_folder
+        .as_ref()
+        .filter(|path| path.is_dir())
+    {
         args.extend(["--add-dir".into(), folder.as_os_str().to_owned()]);
     }
     args
@@ -182,9 +186,16 @@ pub fn failure_message(reported: Option<&str>, stderr: &str) -> String {
         }
     };
     let lower = text.to_lowercase();
-    if ["authenticat", "oauth", "not logged in", "/login", "log in again", "sign in again"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    if [
+        "authenticat",
+        "oauth",
+        "not logged in",
+        "/login",
+        "log in again",
+        "sign in again",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         // The sign-in is shared with Claude Desktop and other Claude Code windows.
         text + "\nSign in again: open a terminal, run claude, then /login (or use Sign in under Accounts). Then send the message again."
@@ -589,7 +600,9 @@ mod tests {
             let args = text(&arguments(false, "chat", None, None, &options));
             assert_eq!(after(&args, "--permission-mode"), Some(expected));
             assert_eq!(
-                args.iter().filter(|arg| *arg == "--permission-mode").count(),
+                args.iter()
+                    .filter(|arg| *arg == "--permission-mode")
+                    .count(),
                 1
             );
         }
@@ -602,7 +615,13 @@ mod tests {
             permission_mode: Some("acceptEdits".into()),
             readable_folder: Some(folder.path().to_owned()),
         };
-        let args = text(&arguments(true, "abc", Some(" opus "), Some("high"), &options));
+        let args = text(&arguments(
+            true,
+            "abc",
+            Some(" opus "),
+            Some("high"),
+            &options,
+        ));
         assert_eq!(after(&args, "--resume"), Some("abc"));
         assert!(!args.contains(&"--session-id".to_owned()));
         assert_eq!(after(&args, "--model"), Some("opus"));
@@ -611,7 +630,13 @@ mod tests {
             after(&args, "--add-dir"),
             Some(folder.path().to_string_lossy().as_ref())
         );
-        let fresh = text(&arguments(false, "abc", Some(" "), None, &Options::default()));
+        let fresh = text(&arguments(
+            false,
+            "abc",
+            Some(" "),
+            None,
+            &Options::default(),
+        ));
         assert_eq!(after(&fresh, "--session-id"), Some("abc"));
         assert!(!fresh.contains(&"--model".to_owned()));
         assert!(!fresh.contains(&"--add-dir".to_owned()));
@@ -619,7 +644,9 @@ mod tests {
             permission_mode: None,
             readable_folder: Some(folder.path().join("missing")),
         };
-        assert!(!text(&arguments(false, "abc", None, None, &missing)).contains(&"--add-dir".to_owned()));
+        assert!(
+            !text(&arguments(false, "abc", None, None, &missing)).contains(&"--add-dir".to_owned())
+        );
     }
 
     #[test]
@@ -627,7 +654,10 @@ mod tests {
         let folder = std::path::Path::new(r"C:\Data\attachments\room");
         let json = serde_json::json!(folder.join("file.txt")).to_string();
         assert!(mentions_folder(&format!("See {json}"), folder));
-        assert!(mentions_folder(r"See C:\Data\attachments\room\file.txt", folder));
+        assert!(mentions_folder(
+            r"See C:\Data\attachments\room\file.txt",
+            folder
+        ));
         assert!(!mentions_folder("No attachments here", folder));
     }
 
