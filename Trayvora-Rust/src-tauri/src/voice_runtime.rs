@@ -292,6 +292,10 @@ pub(crate) async fn toggle(
     mode: Mode,
 ) -> Result<(), String> {
     let result = toggle_capture(app, engine, mode).await;
+    if let Err(error) = &result {
+        crate::error_log::write(&engine.data_root, "Voice shortcut", Some(&format!("{mode:?}")), error);
+        crate::activity_log::add("Error", error.clone());
+    }
     if result.is_err() {
         crate::diagnostics::record(
             &engine.data_root,
@@ -357,6 +361,14 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
             if !is_active(engine, &capture_id) {
                 return Ok(());
             }
+            crate::activity_log::add(
+                "Recording",
+                if source == Source::SystemLoopback {
+                    "Listening to the computer sound."
+                } else {
+                    "Listening to the microphone."
+                },
+            );
             set_tray_status(app, "Trayvora · Recording");
             if mode == Mode::AutoSend {
                 crate::floating_voice::update(app, engine, "recording", None);
@@ -381,7 +393,16 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
                 return Ok(());
             }
             let text = match finished {
-                Ok(text) => text,
+                Ok(text) => {
+                    crate::activity_log::add(
+                        "Recognized",
+                        match text.trim().chars().count() {
+                            0 => "No speech detected.".to_owned(),
+                            count => format!("{count} characters."),
+                        },
+                    );
+                    text
+                }
                 Err(error) => {
                     lock(&engine.voice_runtime.routes)?.cancel(&capture_id);
                     return Err(error);
@@ -447,7 +468,22 @@ async fn question(
     mode: openai_questions::Mode,
     text: String,
 ) -> Result<(), String> {
+    let kind = if matches!(mode, openai_questions::Mode::Short) {
+        "quick"
+    } else {
+        "deep"
+    };
+    crate::activity_log::add(
+        "OpenAI",
+        format!("Request sent ({kind} question, {} characters).", text.chars().count()),
+    );
     let history = crate::ask_question(app, engine, mode, &text).await?;
+    if let Some(last) = history.exchanges.last() {
+        crate::activity_log::add(
+            "OpenAI",
+            format!("Answer received ({} characters).", last.answer.chars().count()),
+        );
+    }
     let _ = app.emit(
         "voice-question-finished",
         serde_json::json!({"mode":mode,"history":history}),

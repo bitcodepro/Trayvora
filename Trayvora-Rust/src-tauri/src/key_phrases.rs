@@ -228,6 +228,72 @@ pub(crate) fn save_key_phrases(
     save(&engine.data_root, options)
 }
 
+/// Imports Trayvora Classic phrase lists. Each Classic phrase names the agent it targets, so it goes to
+/// that agent's list. A list the Classic file did not set keeps the current phrases. Routing turns on,
+/// as Classic always applied its phrases. Returns warnings for phrases that could not be placed.
+pub(crate) fn import_legacy(
+    root: &Path,
+    forward: Option<Vec<String>>,
+    discuss: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    fn target(phrase: &str) -> Option<&'static str> {
+        let lower = phrase.to_lowercase();
+        let codex = ["codex", "кодекс"].iter().any(|name| lower.contains(name));
+        let claude = ["claude", "клод"].iter().any(|name| lower.contains(name));
+        match (codex, claude) {
+            (true, false) => Some("codex"),
+            (false, true) => Some("claude"),
+            _ => None,
+        }
+    }
+    fn split(
+        phrases: Vec<String>,
+        list: &str,
+        warnings: &mut Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let (mut codex, mut claude) = (Vec::new(), Vec::new());
+        let mut skipped = 0;
+        for phrase in phrases {
+            let phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+            let bucket = match target(&phrase) {
+                Some("codex") => &mut codex,
+                Some(_) => &mut claude,
+                None => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if phrase.chars().count() > MAX_PHRASE_CHARS
+                || bucket.len() >= MAX_PHRASES
+                || bucket.iter().any(|known: &String| known.eq_ignore_ascii_case(&phrase))
+            {
+                skipped += 1;
+                continue;
+            }
+            bucket.push(phrase);
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "key-phrases.json: {skipped} {list} phrase(s) were skipped because they name no single agent, repeat, are longer than 120 characters or exceed 50 per agent."
+            ));
+        }
+        (codex, claude)
+    }
+    let mut options = load(root).unwrap_or_default();
+    let mut warnings = Vec::new();
+    if let Some(forward) = forward {
+        (options.forward_to_codex, options.forward_to_claude) =
+            split(forward, "forwarding", &mut warnings);
+    }
+    if let Some(discuss) = discuss {
+        (options.discuss_with_codex, options.discuss_with_claude) =
+            split(discuss, "discussion", &mut warnings);
+    }
+    options.enabled = true;
+    save(root, options)?;
+    Ok(warnings)
+}
+
 fn save(root: &Path, options: Options) -> Result<Options, String> {
     let options = options.normalized()?;
     let bytes = serde_json::to_vec(&options).map_err(|error| error.to_string())?;
@@ -247,6 +313,27 @@ fn save(root: &Path, options: Options) -> Result<Options, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_phrases_go_to_the_agent_they_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let warnings = import_legacy(
+            folder.path(),
+            Some(vec![
+                "перешли   Клоду".into(),
+                "send to Codex".into(),
+                "pass it on".into(),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 1);
+        let options = load(folder.path()).unwrap();
+        assert!(options.enabled);
+        assert_eq!(options.forward_to_claude, ["перешли Клоду"]);
+        assert_eq!(options.forward_to_codex, ["send to Codex"]);
+        assert_eq!(options.discuss_with_codex, Options::default().discuss_with_codex);
+    }
 
     #[test]
     fn requires_enabled_rules_and_the_other_agent() {

@@ -8,7 +8,7 @@ use std::{
 use tauri::{AppHandle, Emitter, WebviewWindow};
 use tokio::sync::watch;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = crate::package_check::VERSION;
 const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
