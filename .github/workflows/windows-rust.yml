@@ -1,7 +1,8 @@
 name: Windows Rust
 on:
   pull_request:
-    branches: [main]
+    # Also check PRs into the migration branch before it reaches main.
+    branches: [main, feat/trayvora-rust-migration]
     paths:
       - 'Trayvora-Rust/**'
       - '.github/workflows/windows-rust.yml'
