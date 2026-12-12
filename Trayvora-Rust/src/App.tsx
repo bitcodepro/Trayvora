@@ -150,6 +150,12 @@ type Session = {
     threadId: string;
   } | null;
 };
+type AgentOptions = {
+  claudeModel?: string | null;
+  claudeEffort?: string | null;
+  codexModel?: string | null;
+  codexEffort?: string | null;
+};
 type CodexModel = {
   id: string;
   label: string;
@@ -488,6 +494,8 @@ export default function App() {
   }>({});
   // Message box height while its divider is dragged; saved as composerHeight when released.
   const [composerHeight, setComposerHeight] = useState<number>();
+  // Model and effort picked before the first message; applied to the discussion it creates.
+  const [pendingOptions, setPendingOptions] = useState<AgentOptions>({});
   const audioVersion = useRef(0);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [newTitle, setNewTitle] = useState("");
@@ -1800,10 +1808,44 @@ export default function App() {
     setSteerStatus("");
     try {
       await flushDraft();
+      let roomId = room?.id;
+      if (!room && intent !== "update" && Object.values(pendingOptions).some(Boolean)) {
+        // Create the discussion first so its first request already uses the picked model.
+        const created = await run<Session>("create_session", { parent: null });
+        if (!created) return;
+        roomId = created.id;
+        const options = pendingOptions;
+        const applied =
+          (!options.codexModel && !options.codexEffort) ||
+          (await run<Session>("set_codex_options", {
+            id: created.id,
+            model: options.codexModel ?? "auto",
+            effort: options.codexEffort ?? "auto",
+          }));
+        const appliedClaude =
+          applied &&
+          ((!options.claudeModel && !options.claudeEffort) ||
+            (await run<Session>("set_claude_options", {
+              id: created.id,
+              model: options.claudeModel ?? "auto",
+              effort: options.claudeEffort ?? "auto",
+            })));
+        if (!appliedClaude) {
+          // The error is shown; open the new discussion so the message can be resent there.
+          const current = await run<Session>("get_session", { id: created.id });
+          if (current && selectVersion.current === selectedVersion) {
+            upsert(current);
+            activeId.current = current.id;
+            setActive(current);
+          }
+          return;
+        }
+        setPendingOptions({});
+      }
       const result = await run<
         { kind: "queued"; session: Session } | { kind: "updated"; agent: string }
       >("submit_message", {
-        id: room?.id,
+        id: roomId,
         agent,
         text,
         attachmentIds,
@@ -2542,13 +2584,22 @@ export default function App() {
     command: "set_claude_options" | "set_codex_options",
     values: { model: string; effort: string },
   ) {
-    if (!active) return;
+    if (!active) {
+      const chosen = (value: string) => (value === "auto" ? undefined : value);
+      setPendingOptions((old) =>
+        command === "set_codex_options"
+          ? { ...old, codexModel: chosen(values.model), codexEffort: chosen(values.effort) }
+          : { ...old, claudeModel: chosen(values.model), claudeEffort: chosen(values.effort) },
+      );
+      return;
+    }
     const updated = await run<Session>(command, { id: active.id, ...values });
     if (updated) {
       upsert(updated);
       if (activeId.current === updated.id) setActive(updated);
     }
   }
+  const chosen: AgentOptions = active ?? pendingOptions;
   // Claude also answers after a relay or a shared discussion, so its settings matter then too.
   const usesCodex = agent !== "claude" || nextRecipient !== "reply";
   const usesClaude = agent !== "codex" || nextRecipient !== "reply";
@@ -2561,26 +2612,24 @@ export default function App() {
   ].filter(Boolean).length;
   const codexModelSelect = (
     <select
-      disabled={!active}
       aria-label="Codex model"
       title={
         "Codex model for this discussion's next request.\n" +
         "With the default, a linked Codex Desktop chat keeps its own model."
       }
-      value={active?.codexModel ?? "auto"}
+      value={chosen.codexModel ?? "auto"}
       onFocus={() => {
         if (!codexModels) loadCodexModels();
       }}
       onChange={(event) => {
-        if (!active) return;
         const model = event.target.value;
         const offered = codexModels?.find((item) => item.id === model);
         const effort =
-          active.codexEffort &&
+          chosen.codexEffort &&
           offered?.efforts.length &&
-          !offered.efforts.includes(active.codexEffort)
+          !offered.efforts.includes(chosen.codexEffort)
             ? "auto"
-            : (active.codexEffort ?? "auto");
+            : (chosen.codexEffort ?? "auto");
         void saveAgentOptions("set_codex_options", { model, effort });
       }}
     >
@@ -2590,31 +2639,30 @@ export default function App() {
           {"Codex: " + model.label}
         </option>
       ))}
-      {active?.codexModel &&
-        !codexModels?.some((model) => model.id === active.codexModel) && (
-          <option value={active.codexModel}>{"Codex: " + active.codexModel}</option>
+      {chosen.codexModel &&
+        !codexModels?.some((model) => model.id === chosen.codexModel) && (
+          <option value={chosen.codexModel}>{"Codex: " + chosen.codexModel}</option>
         )}
     </select>
   );
   const codexEfforts = (() => {
     const offered = codexModels?.find(
       (model) =>
-        model.id === active?.codexModel || (!active?.codexModel && model.isDefault),
+        model.id === chosen.codexModel || (!chosen.codexModel && model.isDefault),
     );
     const efforts = offered?.efforts.length ? offered.efforts : CODEX_EFFORTS;
-    return active?.codexEffort && !efforts.includes(active.codexEffort)
-      ? [...efforts, active.codexEffort]
+    return chosen.codexEffort && !efforts.includes(chosen.codexEffort)
+      ? [...efforts, chosen.codexEffort]
       : efforts;
   })();
   const codexEffortSelect = (
     <select
-      disabled={!active}
       aria-label="Codex reasoning effort"
       title="Codex reasoning effort for this discussion's next request"
-      value={active?.codexEffort ?? "auto"}
+      value={chosen.codexEffort ?? "auto"}
       onChange={(event) =>
         void saveAgentOptions("set_codex_options", {
-          model: active?.codexModel ?? "auto",
+          model: chosen.codexModel ?? "auto",
           effort: event.target.value,
         })
       }
@@ -2629,14 +2677,13 @@ export default function App() {
   );
   const claudeModelSelect = (
     <select
-      disabled={!active}
       aria-label="Claude model"
       title="Claude model for this discussion's next request"
-      value={active?.claudeModel ?? "auto"}
+      value={chosen.claudeModel ?? "auto"}
       onChange={(event) =>
         void saveAgentOptions("set_claude_options", {
           model: event.target.value,
-          effort: active?.claudeEffort ?? "auto",
+          effort: chosen.claudeEffort ?? "auto",
         })
       }
     >
@@ -2648,13 +2695,12 @@ export default function App() {
   );
   const claudeEffortSelect = (
     <select
-      disabled={!active}
       aria-label="Claude reasoning effort"
       title="Claude reasoning effort for this discussion's next request"
-      value={active?.claudeEffort ?? "auto"}
+      value={chosen.claudeEffort ?? "auto"}
       onChange={(event) =>
         void saveAgentOptions("set_claude_options", {
-          model: active?.claudeModel ?? "auto",
+          model: chosen.claudeModel ?? "auto",
           effort: event.target.value,
         })
       }
