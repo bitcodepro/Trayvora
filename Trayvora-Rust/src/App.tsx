@@ -2553,7 +2553,6 @@ export default function App() {
   const usesCodex = agent !== "claude" || nextRecipient !== "reply";
   const usesClaude = agent !== "codex" || nextRecipient !== "reply";
   const optionsChanged = [
-    agent !== "both" && nextRecipient !== "reply",
     usesClaude && !!active?.claudePermissionMode && active.claudePermissionMode !== "default",
     usesClaude && !!active?.claudeBinding,
     usesCodex && !!(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]),
@@ -3699,50 +3698,6 @@ export default function App() {
             )}
             {optionsOpen && (
               <div className="composer-options" role="group" aria-label="Message options">
-                {agent !== "both" && (
-                  <div className="composer-field">
-                    <span>After the reply</span>
-                    <div className="composer-field-row">
-                      <select
-                        aria-label="Response routing"
-                        value={nextRecipient}
-                        onChange={(event) => {
-                          const next = event.target.value as typeof nextRecipient;
-                          setNextRecipient(next);
-                          saveDraft(draft, {
-                            delivery: { next, rounds: discussionRounds },
-                          });
-                        }}
-                      >
-                        <option value="reply">Reply to me</option>
-                        <option value="relay">
-                          Ask {agent === "codex" ? "Claude" : "Codex"}
-                        </option>
-                        <option value="discuss">Discuss together</option>
-                      </select>
-                      {nextRecipient === "discuss" && (
-                        <input
-                          aria-label="Discussion rounds"
-                          title="Discussion rounds"
-                          className="rounds-input"
-                          type="number"
-                          min={1}
-                          max={10}
-                          value={discussionRounds}
-                          onChange={(event) => {
-                            const value = event.currentTarget.valueAsNumber;
-                            if (Number.isInteger(value) && value >= 1 && value <= 10) {
-                              setDiscussionRounds(value);
-                              saveDraft(draft, {
-                                delivery: { next: nextRecipient, rounds: value },
-                              });
-                            }
-                          }}
-                        />
-                      )}
-                    </div>
-                  </div>
-                )}
                 {usesCodex && (
                   <div className="composer-field">
                     <span>Codex chat</span>
@@ -3925,18 +3880,47 @@ export default function App() {
                 {agent === "codex" && codexEffortSelect}
                 {agent !== "codex" && claudeModelSelect}
                 {agent === "claude" && claudeEffortSelect}
-                {agent !== "both" && nextRecipient !== "reply" && (
-                  <button
-                    className="composer-chip"
-                    title="Change in Options"
-                    onClick={() => setOptionsOpen(true)}
+                {agent !== "both" && (
+                  <select
+                    disabled={!active}
+                    aria-label="Response routing"
+                    title="Who answers after this reply"
+                    value={nextRecipient}
+                    onChange={(event) => {
+                      const next = event.target.value as typeof nextRecipient;
+                      setNextRecipient(next);
+                      saveDraft(draft, {
+                        delivery: { next, rounds: discussionRounds },
+                      });
+                    }}
                   >
-                    {nextRecipient === "relay"
-                      ? agent === "codex"
-                        ? "Then Claude answers"
-                        : "Then Codex answers"
-                      : "Discuss together"}
-                  </button>
+                    <option value="reply">Reply to me</option>
+                    <option value="relay">
+                      {agent === "codex" ? "Then Claude answers" : "Then Codex answers"}
+                    </option>
+                    <option value="discuss">Discuss together</option>
+                  </select>
+                )}
+                {agent !== "both" && nextRecipient === "discuss" && (
+                  <input
+                    disabled={!active}
+                    aria-label="Discussion rounds"
+                    title="Discussion rounds"
+                    className="rounds-input"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={discussionRounds}
+                    onChange={(event) => {
+                      const value = event.currentTarget.valueAsNumber;
+                      if (Number.isInteger(value) && value >= 1 && value <= 10) {
+                        setDiscussionRounds(value);
+                        saveDraft(draft, {
+                          delivery: { next: nextRecipient, rounds: value },
+                        });
+                      }
+                    }}
+                  />
                 )}
                 <button
                   className={"options-toggle" + (optionsOpen ? " selected" : "")}

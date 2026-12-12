@@ -403,14 +403,6 @@ textarea {
   line-height: 18px;
   text-align: center;
 }
-.composer-chip {
-  padding: 4px 10px;
-  border: 1px solid var(--accent);
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  font-size: var(--fs-sm);
-}
 /* Options panel above the bottom row: labelled groups that wrap as the window narrows. */
 .composer-options {
   display: flex;
