@@ -247,7 +247,11 @@ impl Store {
         title: String,
         workspace: Option<String>,
     ) -> Result<Session, String> {
-        self.create_session_configured(title, workspace, |_| {})
+        // A new discussion lets Claude run without asking (the user's default); Ask and Allow
+        // file edits are chosen per discussion. Imported discussions keep starting with Ask.
+        self.create_session_configured(title, workspace, |session| {
+            session.claude_permission_mode = Some("bypassPermissions".into());
+        })
     }
     pub(crate) fn create_session_configured(
         &self,
@@ -925,6 +929,17 @@ fn import_legacy_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_discussion_lets_claude_run_without_asking() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().join("new")).unwrap();
+        let created = store.create_session("New".into(), None).unwrap();
+        assert_eq!(created.claude_permission_mode.as_deref(), Some("bypassPermissions"));
+        let configured = store
+            .create_session_configured("Linked".into(), None, |_| {})
+            .unwrap();
+        assert_eq!(configured.claude_permission_mode, None);
+    }
     #[test]
     fn import_discards_retired_local_route_but_keeps_desktop_threads() {
         let folder = tempfile::tempdir().unwrap();

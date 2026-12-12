@@ -1,4 +1,6 @@
 {
+  "Hide": "Сховати",
+  "Hide chat settings; the arrow in the toolbar shows them again": "Сховати параметри чату; стрілка на панелі інструментів показує їх знову",
   "A settings change was not saved, so the message was not sent. Save it again, or send with the previous settings.": "Зміну параметрів не збережено, тому повідомлення не надіслано. Збережіть її ще раз або надішліть із попередніми параметрами.",
   "Send with the previous settings": "Надіслати з попередніми параметрами",
   "Models and tools": "Моделі та інструменти",
@@ -1230,7 +1232,6 @@
   "Choose Codex Desktop chat…": "Вибрати чат Codex Desktop…",
   "Use Trayvora's own Codex": "Використовувати власний Codex Trayvora",
   "Codex answers in the linked Codex Desktop chat.": "Codex відповідає в пов’язаному чаті Codex Desktop.",
-  "Trayvora runs Codex itself; the chat is not shown in Codex Desktop.": "Trayvora сама запускає Codex; чат не видно в Codex Desktop.",
   "Choose Claude chat…": "Вибрати чат Claude…",
   "Claude continues the chosen Claude Code chat.": "Claude продовжує вибраний чат Claude Code.",
   "The first message to Claude starts a new Claude Code chat.": "Перше повідомлення для Claude починає новий чат Claude Code."

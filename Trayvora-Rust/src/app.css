@@ -211,6 +211,25 @@ select {
 .agent-header-editor .subtle {
   font-size: var(--fs-sm);
 }
+.agent-header-editor select {
+  flex: 0 0 auto;
+  width: auto;
+  max-width: 100%;
+}
+.agent-header-hide {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 3px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-dim);
+}
+.agent-header-hide:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
 .conversation {
   flex: 1;
   min-height: 0;

@@ -3252,6 +3252,18 @@ export default function App() {
                   </span>
                   <ChevronDown size={13} />
                 </button>
+                <button
+                  className="agent-header-hide"
+                  title="Hide chat settings; the arrow in the toolbar shows them again"
+                  aria-label="Hide chat settings"
+                  onClick={() => {
+                    setHeaderEditor(null);
+                    setHeaderCollapsed(true);
+                  }}
+                >
+                  <ChevronUp size={13} />
+                  Hide
+                </button>
               </div>
               {headerEditor === "codex" && (
                 <div className="agent-header-editor">
@@ -3276,13 +3288,13 @@ export default function App() {
                       Open in Codex
                     </button>
                   )}
-                  <span className="subtle">
-                    {active?.desktopDraft
-                      ? "Your first message creates the Codex Desktop chat in the selected workspace."
-                      : active?.providerSessions?.["codex-desktop"]
-                        ? "Codex answers in the linked Codex Desktop chat."
-                        : "Trayvora runs Codex itself; the chat is not shown in Codex Desktop."}
-                  </span>
+                  {(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]) && (
+                    <span className="subtle">
+                      {active?.desktopDraft
+                        ? "Your first message creates the Codex Desktop chat in the selected workspace."
+                        : "Codex answers in the linked Codex Desktop chat."}
+                    </span>
+                  )}
                 </div>
               )}
               {headerEditor === "claude" && (
@@ -3302,7 +3314,8 @@ export default function App() {
                       "Allow file edits: Claude creates and changes files; commands still ask.\n" +
                       "Allow everything: any command without asking. Use only for trusted tasks."
                     }
-                    value={active?.claudePermissionMode ?? "default"}
+                    // A discussion made from here starts with Allow everything.
+                    value={active ? (active.claudePermissionMode ?? "default") : "bypassPermissions"}
                     onChange={(event) => void setClaudePermissions(event.target.value)}
                   >
                     <option value="default">Claude: Ask</option>
