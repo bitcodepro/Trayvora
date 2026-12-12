@@ -324,11 +324,23 @@ select {
 .composer textarea {
   resize: none;
 }
+/* When the window is short, the message box gives up its height first (down to a few lines)
+   so the tabs, queue, options and send buttons around it stay on screen. */
 .composer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   margin: 0;
   border: 0;
   background: var(--bg-elev);
   overflow: hidden;
+}
+.composer > * {
+  flex-shrink: 0;
+}
+.composer > textarea {
+  flex-shrink: 1;
+  min-height: 60px;
 }
 .composer-tabs {
   display: flex;
@@ -784,7 +796,8 @@ textarea {
   min-width: 260px;
 }
 @media (max-width: 760px) {
-  .pane-divider[aria-label="Resize Files"] {
+  /* By class: the interface language translates the aria-label. */
+  .pane-divider-files {
     display: none;
   }
 }

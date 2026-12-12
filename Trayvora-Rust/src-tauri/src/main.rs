@@ -649,10 +649,33 @@ async fn list_desktop_threads(
 
 /// The models the default Codex profile offers, for the composer's Codex model picker.
 #[tauri::command]
-async fn codex_models(engine: AppState<'_>) -> Result<Vec<codex_desktop::CodexModel>, String> {
+async fn codex_models(
+    engine: AppState<'_>,
+    id: Option<String>,
+) -> Result<Vec<codex_desktop::CodexModel>, String> {
     let settings = current_settings(&engine)?;
-    let executable = providers::native_codex(settings.codex_path.as_deref())?;
-    let mut connection = codex_desktop::Client::connect(&executable, None).await?;
+    // Ask the Codex profile and executable this discussion's next request will use, as
+    // captured for a delivery, so a linked Desktop chat is offered only its own models.
+    let route = match id {
+        Some(id) => {
+            let session = engine.store.get_session(&id)?;
+            decision_runtime::capture(&session, &settings, &["codex".to_owned()])
+                .routes
+                .into_iter()
+                .next()
+        }
+        None => None,
+    };
+    let configured = match &route {
+        Some(route) => route.executable.clone(),
+        None => settings.codex_path.clone(),
+    };
+    let profile = route
+        .as_ref()
+        .and_then(|route| route.profile.as_deref())
+        .map(std::path::Path::new);
+    let executable = providers::native_codex(configured.as_deref())?;
+    let mut connection = codex_desktop::Client::connect(&executable, profile).await?;
     let result = connection.list_models().await;
     connection.close().await;
     result
@@ -907,18 +930,6 @@ fn publish_session(app: &AppHandle, session: &Session) {
 }
 
 #[tauri::command]
-fn set_shared_brief(engine: AppState<'_>, id: String, brief: String) -> Result<Session, String> {
-    let brief = brief.trim();
-    if brief.chars().count() > 8_000 {
-        return Err("Keep the shared brief within 8,000 characters.".into());
-    }
-    edit_session(&engine, &id, |session| {
-        session.shared_brief = (!brief.is_empty()).then(|| brief.to_owned());
-        Ok(())
-    })
-}
-
-#[tauri::command]
 async fn search_discussions(engine: AppState<'_>, query: String) -> Result<Vec<String>, String> {
     let query = discussion_folders::search_query(&query)?;
     if query.is_empty() {
@@ -992,36 +1003,6 @@ async fn export_discussion_markdown(
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-fn pin_message_to_brief(
-    engine: AppState<'_>,
-    id: String,
-    message_id: String,
-) -> Result<Session, String> {
-    edit_session(&engine, &id, |session| {
-        let message = session
-            .messages
-            .iter()
-            .find(|message| message.id == message_id && message.status == "complete")
-            .ok_or("The selected message is no longer complete or available.")?;
-        let item = message.content.trim();
-        if item.is_empty() {
-            return Err("This message has no text to pin.".into());
-        }
-        let existing = session.shared_brief.as_deref().unwrap_or_default();
-        let combined = [existing, item]
-            .into_iter()
-            .filter(|item| !item.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if combined.chars().count() > 8_000 {
-            return Err("This message would exceed the 8,000-character shared brief limit.".into());
-        }
-        session.shared_brief = Some(combined);
-        Ok(())
-    })
 }
 
 #[tauri::command]
@@ -2808,8 +2789,6 @@ fn main() {
             check_reply,
             set_recovery_session,
             stop_agent,
-            set_shared_brief,
-            pin_message_to_brief,
             search_discussions,
             export_discussion_markdown,
             workbench::draft_peer_review,

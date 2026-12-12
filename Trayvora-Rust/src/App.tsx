@@ -2,8 +2,10 @@ import {
   Children,
   isValidElement,
   lazy,
+  memo,
   Suspense,
   type ReactNode,
+  type RefObject,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -137,7 +139,6 @@ type Session = {
   updatedAt: number;
   providerSessions?: Record<string, string>;
   desktopDraft?: boolean;
-  sharedBrief?: string;
   parentRoom?: string;
   claudeRunProfile?: string | null;
   claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
@@ -212,6 +213,121 @@ type FilePreview = {
   /** A file chosen anywhere on a local drive: read-only, without agent questions. */
   local?: boolean;
 };
+
+type ReplyActions = {
+  previewHtml: (sessionId: string, source: string) => void | Promise<void>;
+  openLink: (sessionId: string, href: string, messageId?: string) => void | Promise<void>;
+  openImage: (sessionId: string, target: ImageTarget) => void | Promise<void>;
+};
+
+// A reply's Markdown, parsed again only when its own text changes, so a streaming reply in a
+// long discussion does not re-render every earlier reply. Actions come through a ref that the
+// discussion keeps current.
+const ReplyMarkdown = memo(function ReplyMarkdown({
+  content,
+  sessionId,
+  messageId,
+  agent,
+  media,
+  actions,
+}: {
+  content: string;
+  sessionId: string;
+  messageId: string;
+  agent: string;
+  media: boolean;
+  actions: RefObject<ReplyActions>;
+}) {
+  return (
+    <ReactMarkdown
+      skipHtml
+      remarkPlugins={[remarkGfm]}
+      urlTransform={(value) => value}
+      components={{
+        pre: ({ children }) => {
+          const [element] = Children.toArray(children);
+          const code = isValidElement<{
+            className?: string;
+            children?: ReactNode;
+          }>(element)
+            ? element.props
+            : null;
+          const source =
+            code?.className === "language-html" &&
+            typeof code.children === "string"
+              ? code.children
+              : null;
+          return source ? (
+            <div className="message-html-card">
+              <button
+                type="button"
+                onClick={() =>
+                  void actions.current.previewHtml(sessionId, source)
+                }
+              >
+                Preview HTML
+              </button>
+              <pre>{children}</pre>
+            </div>
+          ) : (
+            <pre>{children}</pre>
+          );
+        },
+        img: ({ alt, src }) =>
+          src && /^https?:\/\//i.test(src) ? (
+            <button
+              type="button"
+              className="markdown-link"
+              onClick={() =>
+                void actions.current.openLink(sessionId, src)
+              }
+            >
+              {alt
+                ? "Open image: " + alt
+                : "Open image in browser"}
+            </button>
+          ) : src && media ? (
+            <MediaThumbnail
+              sessionId={sessionId}
+              target={{
+                kind: "link",
+                reference: src,
+                messageId,
+              }}
+              label={alt || "Image from " + agent}
+              onOpen={() =>
+                void actions.current.openImage(sessionId, {
+                  kind: "link",
+                  reference: src,
+                  messageId,
+                })
+              }
+            />
+          ) : (
+            <span className="subtle">{alt || "Image"}</span>
+          ),
+        a: ({ children, href }) =>
+          href ? (
+            <button
+              type="button"
+              className="markdown-link"
+              title={href}
+              onClick={() =>
+                void actions.current.openLink(sessionId, href, messageId)
+              }
+            >
+              {children}
+            </button>
+          ) : (
+            <span>{children}</span>
+          ),
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+const PlainReply = memo(ReadableReply);
 
 export default function App() {
   const [attachments, setAttachments] = useState<
@@ -305,9 +421,10 @@ export default function App() {
   >("reply");
   const [discussionRounds, setDiscussionRounds] = useState(5);
   const [codexRoute, setCodexRoute] = useState<CodexRoute>("auto");
-  // Models the Codex profile offers; null until Codex answers (or when it is unavailable).
+  // Models the Codex profile of the open discussion offers; null until Codex answers (or when
+  // it is unavailable). Reloaded per discussion, since a linked Desktop chat may use its own.
   const [codexModels, setCodexModels] = useState<CodexModel[] | null>(null);
-  const codexModelsLoading = useRef(false);
+  const codexModelsKey = useRef<string | null>(null);
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
     { messageId: string; label: string }[]
@@ -328,20 +445,24 @@ export default function App() {
   >([]);
   const [settings, setSettings] = useState<Preferences>({ theme: "dark" });
   function loadCodexModels() {
-    if (codexModelsLoading.current) return;
-    codexModelsLoading.current = true;
+    const id = activeId.current;
+    const key = (id ?? "") + "|" + (settings.codexPath ?? "");
+    if (codexModelsKey.current === key) return;
+    codexModelsKey.current = key;
+    setCodexModels(null);
     // Quietly: without Codex the picker keeps only the default model.
-    void invoke<CodexModel[]>("codex_models")
-      .then(setCodexModels)
-      .catch(() => undefined)
-      .finally(() => {
-        codexModelsLoading.current = false;
+    void invoke<CodexModel[]>("codex_models", { id })
+      .then((models) => {
+        if (codexModelsKey.current === key) setCodexModels(models);
+      })
+      .catch(() => {
+        if (codexModelsKey.current === key) codexModelsKey.current = null;
       });
   }
   useEffect(() => {
-    if (agent === "codex" && !codexModels) loadCodexModels();
+    if (agent !== "claude" || nextRecipient !== "reply") loadCodexModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, settings.codexPath]);
+  }, [agent, nextRecipient, settings.codexPath, active?.id]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>();
   const [legacyPreferencesRevision, setLegacyPreferencesRevision] = useState(0);
@@ -504,6 +625,14 @@ export default function App() {
   }>({});
   // Message box height while its divider is dragged; saved as composerHeight when released.
   const [composerHeight, setComposerHeight] = useState<number>();
+  // The window height: a message box sized in pixels shrinks with it, so the buttons under the
+  // box stay on screen when the window gets shorter.
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
+  useEffect(() => {
+    const resized = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", resized);
+    return () => window.removeEventListener("resize", resized);
+  }, []);
   // Model and effort picked before the first message; applied to the discussion it creates.
   const [pendingOptions, setPendingOptions] = useState<AgentOptions>({});
   const audioVersion = useRef(0);
@@ -520,6 +649,11 @@ export default function App() {
   const deleted = useRef(new Set<string>());
   const scroll = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const replyActions = useRef<ReplyActions>({
+    previewHtml: () => undefined,
+    openLink: () => undefined,
+    openImage: () => undefined,
+  });
 
   async function run<T>(
     name: string,
@@ -1874,15 +2008,13 @@ export default function App() {
         const made = await createDiscussion();
         if (!made) return;
         roomId = made.session.id;
-        if (!made.applied) {
-          // The error is shown; open the new discussion so the message can be resent there.
-          if (selectVersion.current === selectedVersion) {
-            upsert(made.session);
-            activeId.current = made.session.id;
-            setActive(made.session);
-          }
-          return;
-        }
+        // Open it before sending: if saving the picks or the message is refused, the
+        // discussion keeps the picked model and the message can be resent there.
+        upsert(made.session);
+        if (selectVersion.current !== selectedVersion) return;
+        activeId.current = made.session.id;
+        setActive(made.session);
+        if (!made.applied) return;
       }
       const result = await run<
         { kind: "queued"; session: Session } | { kind: "updated"; agent: string }
@@ -2340,9 +2472,10 @@ export default function App() {
     window.addEventListener("pointerup", finish, { once: true });
   }
 
-  /** Limits the message box so the conversation keeps at least a few lines on screen. */
+  /** Limits the message box so the conversation keeps at least a few lines on screen. In a
+   * short window the box also shrinks in the layout, so the buttons under it stay visible. */
   function composerLimit(height: number) {
-    const most = Math.max(120, Math.round(window.innerHeight * 0.6));
+    const most = Math.max(120, Math.round(viewportHeight * 0.6));
     return Math.max(60, Math.min(most, Math.round(height)));
   }
 
@@ -2622,25 +2755,38 @@ export default function App() {
   const busy = active?.messages.some((message) =>
     ["running", "streaming", "pending", "queued"].includes(message.status),
   );
+  // Each picker sends only its own value, so quick model and effort changes cannot overwrite
+  // each other; the backend keeps whatever is not sent.
   async function saveAgentOptions(
     command: "set_claude_options" | "set_codex_options",
-    values: { model: string; effort: string },
+    values: { model?: string; effort?: string },
   ) {
+    const codex = command === "set_codex_options";
+    const picked = (value: string) => (value === "auto" ? null : value);
+    const change: AgentOptions = {};
+    if (values.model !== undefined)
+      change[codex ? "codexModel" : "claudeModel"] = picked(values.model);
+    if (values.effort !== undefined)
+      change[codex ? "codexEffort" : "claudeEffort"] = picked(values.effort);
     if (!active) {
-      const chosen = (value: string) => (value === "auto" ? undefined : value);
-      setPendingOptions((old) =>
-        command === "set_codex_options"
-          ? { ...old, codexModel: chosen(values.model), codexEffort: chosen(values.effort) }
-          : { ...old, claudeModel: chosen(values.model), claudeEffort: chosen(values.effort) },
-      );
+      setPendingOptions((old) => ({ ...old, ...change }));
       return;
     }
-    const updated = await run<Session>(command, { id: active.id, ...values });
-    if (updated) {
-      upsert(updated);
-      if (activeId.current === updated.id) setActive(updated);
+    const id = active.id;
+    // Show the pick at once; the saved session replaces it when the backend answers.
+    setActive((old) => (old && old.id === id ? { ...old, ...change } : old));
+    const updated = await run<Session>(command, { id, ...values });
+    const current = updated ?? (await run<Session>("get_session", { id }));
+    if (current) {
+      upsert(current);
+      if (activeId.current === current.id) setActive(current);
     }
   }
+  replyActions.current = {
+    previewHtml: previewHtmlSnippet,
+    openLink: openMessageLink,
+    openImage: (id, target) => openImage(id, target),
+  };
   const chosen: AgentOptions = active ?? pendingOptions;
   // Claude also answers after a relay or a shared discussion, so its settings matter then too.
   const usesCodex = agent !== "claude" || nextRecipient !== "reply";
@@ -2657,19 +2803,19 @@ export default function App() {
         "With the default, a linked Codex Desktop chat keeps its own model."
       }
       value={chosen.codexModel ?? "auto"}
-      onFocus={() => {
-        if (!codexModels) loadCodexModels();
-      }}
+      onFocus={() => loadCodexModels()}
       onChange={(event) => {
         const model = event.target.value;
         const offered = codexModels?.find((item) => item.id === model);
-        const effort =
-          chosen.codexEffort &&
-          offered?.efforts.length &&
-          !offered.efforts.includes(chosen.codexEffort)
-            ? "auto"
-            : (chosen.codexEffort ?? "auto");
-        void saveAgentOptions("set_codex_options", { model, effort });
+        // An effort the new model does not offer goes back to the model's default.
+        const unsupported =
+          !!chosen.codexEffort &&
+          !!offered?.efforts.length &&
+          !offered.efforts.includes(chosen.codexEffort);
+        void saveAgentOptions(
+          "set_codex_options",
+          unsupported ? { model, effort: "auto" } : { model },
+        );
       }}
     >
       <option value="auto">Codex: default</option>
@@ -2700,10 +2846,7 @@ export default function App() {
       title="Codex reasoning effort for this discussion's next request"
       value={chosen.codexEffort ?? "auto"}
       onChange={(event) =>
-        void saveAgentOptions("set_codex_options", {
-          model: chosen.codexModel ?? "auto",
-          effort: event.target.value,
-        })
+        void saveAgentOptions("set_codex_options", { effort: event.target.value })
       }
     >
       <option value="auto">Effort: default</option>
@@ -2720,10 +2863,7 @@ export default function App() {
       title="Claude model for this discussion's next request"
       value={chosen.claudeModel ?? "auto"}
       onChange={(event) =>
-        void saveAgentOptions("set_claude_options", {
-          model: event.target.value,
-          effort: chosen.claudeEffort ?? "auto",
-        })
+        void saveAgentOptions("set_claude_options", { model: event.target.value })
       }
     >
       <option value="auto">Claude: default</option>
@@ -2738,10 +2878,7 @@ export default function App() {
       title="Claude reasoning effort for this discussion's next request"
       value={chosen.claudeEffort ?? "auto"}
       onChange={(event) =>
-        void saveAgentOptions("set_claude_options", {
-          model: chosen.claudeModel ?? "auto",
-          effort: event.target.value,
-        })
+        void saveAgentOptions("set_claude_options", { effort: event.target.value })
       }
     >
       <option value="auto">Effort: default</option>
@@ -3195,28 +3332,6 @@ export default function App() {
                         Check reply
                       </button>
                     )}
-                  {(m.role === "assistant" || m.role === "user") &&
-                    m.status === "complete" &&
-                    m.content.trim() && (
-                      <button
-                        type="button"
-                        title="Pin to shared brief"
-                        aria-label="Pin to shared brief"
-                        onClick={async () => {
-                          const session = await run<Session>(
-                            "pin_message_to_brief",
-                            { id: active.id, messageId: m.id },
-                          );
-                          if (session) {
-                            upsert(session);
-                            if (activeId.current === session.id)
-                              setActive(session);
-                          }
-                        }}
-                      >
-                        Pin to brief
-                      </button>
-                    )}
                   {m.role === "assistant" &&
                     m.status === "complete" &&
                     m.content.trim() && (
@@ -3335,94 +3450,16 @@ export default function App() {
                   {!m.decision && (
                     <div className="message-text">
                       {m.role === "assistant" && settings.plainReplies ? (
-                        <ReadableReply content={m.content} />
+                        <PlainReply content={m.content} />
                       ) : m.role === "assistant" ? (
-                        <ReactMarkdown
-                          skipHtml
-                          remarkPlugins={[remarkGfm]}
-                          urlTransform={(value) => value}
-                          components={{
-                            pre: ({ children }) => {
-                              const [element] = Children.toArray(children);
-                              const code = isValidElement<{
-                                className?: string;
-                                children?: ReactNode;
-                              }>(element)
-                                ? element.props
-                                : null;
-                              const source =
-                                code?.className === "language-html" &&
-                                typeof code.children === "string"
-                                  ? code.children
-                                  : null;
-                              return source ? (
-                                <div className="message-html-card">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void previewHtmlSnippet(active.id, source)
-                                    }
-                                  >
-                                    Preview HTML
-                                  </button>
-                                  <pre>{children}</pre>
-                                </div>
-                              ) : (
-                                <pre>{children}</pre>
-                              );
-                            },
-                            img: ({ alt, src }) =>
-                              src && /^https?:\/\//i.test(src) ? (
-                                <button
-                                  type="button"
-                                  className="markdown-link"
-                                  onClick={() =>
-                                    void openMessageLink(active.id, src)
-                                  }
-                                >
-                                  {alt
-                                    ? "Open image: " + alt
-                                    : "Open image in browser"}
-                                </button>
-                              ) : src && explorerData ? (
-                                <MediaThumbnail
-                                  sessionId={active.id}
-                                  target={{
-                                    kind: "link",
-                                    reference: src,
-                                    messageId: m.id,
-                                  }}
-                                  label={alt || "Image from " + m.agent}
-                                  onOpen={() =>
-                                    void openImage(active.id, {
-                                      kind: "link",
-                                      reference: src,
-                                      messageId: m.id,
-                                    })
-                                  }
-                                />
-                              ) : (
-                                <span className="subtle">{alt || "Image"}</span>
-                              ),
-                            a: ({ children, href }) =>
-                              href ? (
-                                <button
-                                  type="button"
-                                  className="markdown-link"
-                                  title={href}
-                                  onClick={() =>
-                                    void openMessageLink(active.id, href, m.id)
-                                  }
-                                >
-                                  {children}
-                                </button>
-                              ) : (
-                                <span>{children}</span>
-                              ),
-                          }}
-                        >
-                          {m.content}
-                        </ReactMarkdown>
+                        <ReplyMarkdown
+                          content={m.content}
+                          sessionId={active.id}
+                          messageId={m.id}
+                          agent={m.agent}
+                          media={!!explorerData}
+                          actions={replyActions}
+                        />
                       ) : (
                         m.content
                       )}
@@ -4101,7 +4138,7 @@ export default function App() {
         </main>
         {right && (
           <div
-            className="pane-divider"
+            className="pane-divider pane-divider-files"
             role="separator"
             aria-label="Resize Files"
             aria-orientation="vertical"

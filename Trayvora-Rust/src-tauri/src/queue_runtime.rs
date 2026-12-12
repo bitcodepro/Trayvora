@@ -172,7 +172,6 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
             next.prompt,
             id.to_owned(),
             next.entry_id,
-            snapshot.shared_brief.clone(),
             receivers,
         )
         .with_codex_files(next.codex_files);

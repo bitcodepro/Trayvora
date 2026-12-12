@@ -184,7 +184,8 @@ pub(crate) fn set_claude_permissions(
 }
 
 /// The Claude model and reasoning effort for this discussion's next request, chosen in the composer.
-/// "auto" (or none) leaves the choice to the Claude Code CLI, like `/model auto`.
+/// "auto" leaves the choice to the Claude Code CLI, like `/model auto`; a value that is not sent
+/// is kept, so the model and effort pickers never overwrite each other's newer choice.
 #[tauri::command]
 pub(crate) fn set_claude_options(
     engine: crate::AppState<'_>,
@@ -196,8 +197,12 @@ pub(crate) fn set_claude_options(
     engine
         .store
         .update_session(&id, |session| {
-            session.claude_model = model;
-            session.claude_effort = effort;
+            if let Some(model) = model {
+                session.claude_model = model;
+            }
+            if let Some(effort) = effort {
+                session.claude_effort = effort;
+            }
             session.updated_at = crate::storage::now();
             Ok(())
         })
@@ -205,7 +210,8 @@ pub(crate) fn set_claude_options(
 }
 
 /// The Codex model and reasoning effort for this discussion's next request, chosen in the composer.
-/// "auto" (or none) keeps the Codex profile's default model and the model's default effort.
+/// "auto" keeps the Codex profile's default model and the model's default effort; a value that is
+/// not sent is kept.
 #[tauri::command]
 pub(crate) fn set_codex_options(
     engine: crate::AppState<'_>,
@@ -217,29 +223,35 @@ pub(crate) fn set_codex_options(
     engine
         .store
         .update_session(&id, |session| {
-            session.codex_model = model;
-            session.codex_effort = effort;
+            if let Some(model) = model {
+                session.codex_model = model;
+            }
+            if let Some(effort) = effort {
+                session.codex_effort = effort;
+            }
             session.updated_at = crate::storage::now();
             Ok(())
         })
         .map(|(session, ())| session)
 }
 
-fn codex_options(
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<(Option<String>, Option<String>), String> {
-    let chosen = |value: Option<String>| value.filter(|value| value != "auto" && !value.is_empty());
-    let model = chosen(model);
+/// A picker's value: None when not sent (keep), Some(None) for "auto", Some(Some(value)) otherwise.
+type Choice = Option<Option<String>>;
+
+fn codex_options(model: Option<String>, effort: Option<String>) -> Result<(Choice, Choice), String> {
+    let chosen = |value: String| (value != "auto" && !value.is_empty()).then_some(value);
+    let model = model.map(chosen);
     if model
-        .as_deref()
+        .as_ref()
+        .and_then(Option::as_deref)
         .is_some_and(|model| !crate::codex_desktop::valid_model(model))
     {
         return Err("Choose a Codex model from the list.".into());
     }
-    let effort = chosen(effort).map(|effort| effort.to_ascii_lowercase());
+    let effort = effort.map(|effort| chosen(effort.to_ascii_lowercase()));
     if effort
-        .as_deref()
+        .as_ref()
+        .and_then(Option::as_deref)
         .is_some_and(|effort| !crate::codex_desktop::CODEX_EFFORTS.contains(&effort))
     {
         return Err("Choose a supported reasoning effort.".into());
@@ -247,16 +259,16 @@ fn codex_options(
     Ok((model, effort))
 }
 
-fn claude_options(
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<(Option<String>, Option<String>), String> {
-    let pick = |value: Option<String>, allowed: &[&str], error: &str| {
-        let value = value.unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
+fn claude_options(model: Option<String>, effort: Option<String>) -> Result<(Choice, Choice), String> {
+    let pick = |value: Option<String>, allowed: &[&str], error: &str| -> Result<Choice, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let value = value.to_ascii_lowercase();
         if !allowed.contains(&value.as_str()) {
             return Err(error.to_owned());
         }
-        Ok((value != "auto").then_some(value))
+        Ok(Some((value != "auto").then_some(value)))
     };
     Ok((
         pick(
@@ -282,12 +294,14 @@ mod tests {
     fn claude_options_accept_only_offered_values() {
         assert_eq!(
             claude_options(Some("Opus".into()), Some("high".into())).unwrap(),
-            (Some("opus".into()), Some("high".into()))
+            (Some(Some("opus".into())), Some(Some("high".into())))
         );
+        // "auto" clears the choice; a value that is not sent is kept.
         assert_eq!(
             claude_options(Some("auto".into()), None).unwrap(),
-            (None, None)
+            (Some(None), None)
         );
+        assert_eq!(claude_options(None, None).unwrap(), (None, None));
         assert!(claude_options(Some("gpt-5".into()), None).is_err());
         assert!(claude_options(None, Some("extreme".into())).is_err());
     }
@@ -296,11 +310,15 @@ mod tests {
     fn codex_options_accept_listed_names_and_known_efforts() {
         assert_eq!(
             codex_options(Some("gpt-5.1-codex".into()), Some("XHigh".into())).unwrap(),
-            (Some("gpt-5.1-codex".into()), Some("xhigh".into()))
+            (Some(Some("gpt-5.1-codex".into())), Some(Some("xhigh".into())))
         );
         assert_eq!(
             codex_options(Some("auto".into()), Some("auto".into())).unwrap(),
-            (None, None)
+            (Some(None), Some(None))
+        );
+        assert_eq!(
+            codex_options(None, Some("low".into())).unwrap(),
+            (None, Some(Some("low".into())))
         );
         assert!(codex_options(Some("gpt 5".into()), None).is_err());
         assert!(codex_options(None, Some("max".into())).is_err());

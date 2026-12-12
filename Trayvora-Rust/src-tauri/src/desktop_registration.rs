@@ -457,31 +457,33 @@ fn same_id(folder: &Path, id: uuid::Uuid) -> bool {
 }
 
 /// Claude Desktop keeps session folders as `<profile>\claude-code-sessions\<account>\<org>`. A
-/// record is added only to the folder of the account (and organization) the chat's Claude Code
+/// record is added only to the folder of the account and organization the chat's Claude Code
 /// profile is signed in to, and only when exactly one such folder holds sessions. Writing into
-/// another account's folder would show the chat and its project path there.
+/// another account's or organization's folder would show the chat and its project path there,
+/// so a profile that does not name a valid organization is never matched to any folder.
 enum SessionFolder {
     None,
     One(PathBuf),
     Several(usize),
 }
 
-fn claude_session_folder(data: &Path, signed_in: ClaudeAccount) -> Result<SessionFolder, String> {
+fn claude_session_folder(
+    data: &Path,
+    account: uuid::Uuid,
+    organization: uuid::Uuid,
+) -> Result<SessionFolder, String> {
     let mut folders = Vec::new();
     for profile in directories(data)? {
         let sessions = profile.join("claude-code-sessions");
         if !sessions.is_dir() {
             continue;
         }
-        for account in directories(&sessions)? {
-            if !same_id(&account, signed_in.account) {
+        for account_folder in directories(&sessions)? {
+            if !same_id(&account_folder, account) {
                 continue;
             }
-            for folder in directories(&account)? {
-                let organization = signed_in
-                    .organization
-                    .is_none_or(|organization| same_id(&folder, organization));
-                if organization && has_records(&folder)? {
+            for folder in directories(&account_folder)? {
+                if same_id(&folder, organization) && has_records(&folder)? {
                     folders.push(folder);
                 }
             }
@@ -552,7 +554,12 @@ fn try_register_claude_chat(
             "{CLAUDE_SKIPPED}: the Claude Code profile is not signed in to a Claude account, so Trayvora cannot tell which Claude Desktop account the chat belongs to."
         ));
     };
-    let folder = match claude_session_folder(&data, signed_in)? {
+    let Some(organization) = signed_in.organization else {
+        return Err(format!(
+            "{CLAUDE_SKIPPED}: the Claude Code profile does not name a valid Claude organization, so Trayvora cannot tell which Claude Desktop organization the chat belongs to."
+        ));
+    };
+    let folder = match claude_session_folder(&data, signed_in.account, organization)? {
         SessionFolder::None => return Ok(false),
         SessionFolder::One(folder) => folder,
         SessionFolder::Several(count) => {
@@ -1054,6 +1061,28 @@ mod tests {
         assert_eq!(local_records(&second).len(), 1);
         let log = fs::read_to_string(crate::error_log::file(root.path())).unwrap();
         assert!(log.contains("cannot tell which one to use"), "{log}");
+    }
+
+    #[test]
+    fn claude_registration_is_skipped_when_the_organization_is_unknown() {
+        let root = temp("trayvora-claudedesktop-");
+        // The only Desktop folder of this account belongs to another organization.
+        let other_org = "99999999-8888-4777-8666-555555555555";
+        let only = with_record(desktop_folder(root.path(), "claude_a", ACCOUNT, other_org));
+        let chat = uuid::Uuid::new_v4();
+        for (name, org) in [("no-org", ""), ("bad-org", "not-an-organization-id")] {
+            let profile = cli_profile(root.path(), name, Some(ACCOUNT), org);
+            assert!(!register_claude_chat(chat, r"C:\work", &profile, root.path(), root.path()));
+            assert_eq!(local_records(&only).len(), 1, "{name}");
+        }
+        let log = fs::read_to_string(crate::error_log::file(root.path())).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("does not name a valid Claude organization"))
+                .count(),
+            1,
+            "{log}"
+        );
     }
     #[test]
     fn claude_record_uses_the_chat_title_or_the_workspace_folder() {

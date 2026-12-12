@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// Least time between two writes of a streaming reply.
+const STREAM_WRITE_INTERVAL: Duration = Duration::from_millis(200);
+
 pub struct PendingApproval {
     session_id: String,
     agent: String,
@@ -186,7 +189,6 @@ pub struct Run {
     entry: String,
     settings: Settings,
     original: String,
-    brief: Option<String>,
     stops: std::collections::HashMap<String, watch::Receiver<bool>>,
     /// The message with an attachment listing but no inlined text, and the attached files.
     /// Codex receives them as turn inputs instead of text in the prompt.
@@ -227,7 +229,6 @@ impl Run {
         original: String,
         id: String,
         entry: String,
-        brief: Option<String>,
         stops: std::collections::HashMap<String, watch::Receiver<bool>>,
     ) -> Self {
         Self {
@@ -237,7 +238,6 @@ impl Run {
             entry,
             settings,
             original,
-            brief,
             stops,
             codex_files: None,
         }
@@ -628,11 +628,7 @@ impl Run {
             Some((listing, _)) => listing,
             None => &self.original,
         };
-        let prompt = decisions::with_instructions(&turn.step.prompt(
-            original,
-            self.brief.as_deref(),
-            previous,
-        ));
+        let prompt = decisions::with_instructions(&turn.step.prompt(original, previous));
         let prompt = match &route {
             request_routing::Resolved::Revqora(_) => {
                 format!("{}{prompt}", crate::revqora::REQUEST_PREFIX)
@@ -1096,7 +1092,9 @@ impl Run {
             }
             _ => return,
         }
-        if (persist_immediately || progress.last_write.elapsed() >= Duration::from_millis(50))
+        // Each write saves and publishes the whole discussion, so ordinary streaming text is
+        // written at most five times a second; status changes are written at once.
+        if (persist_immediately || progress.last_write.elapsed() >= STREAM_WRITE_INTERVAL)
             && self.persist(turn.step.agent, &progress, steering).is_ok()
         {
             progress.last_write = Instant::now();
