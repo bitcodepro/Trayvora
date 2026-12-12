@@ -180,6 +180,8 @@ struct Progress {
     not_sent: bool,
     remote_terminal: bool,
     last_write: Instant,
+    /// A change received inside the write interval and not written yet.
+    unwritten: bool,
 }
 
 pub struct Run {
@@ -413,6 +415,7 @@ impl Run {
             not_sent: false,
             remote_terminal: false,
             last_write: Instant::now() - Duration::from_millis(100),
+            unwritten: false,
         });
         if let Some(route) = session
             .queue
@@ -445,8 +448,12 @@ impl Run {
                 cancelled: true,
             })
         } else {
-            self.execute(turn, &session, linked.as_deref(), previous, &progress)
-                .await
+            // Changes held back by the write interval are written once it passes, even when the
+            // agent then stays quiet (a long tool call), until the turn ends.
+            tokio::select! {
+                result = self.execute(turn, &session, linked.as_deref(), previous, &progress) => result,
+                _ = self.write_held_back(turn.step.agent, &progress) => unreachable!(),
+            }
         };
         if desktop || turn.step.agent == collaboration::Agent::Claude {
             if let Ok(mut jobs) = self.engine.jobs.lock() {
@@ -1046,24 +1053,11 @@ impl Run {
         let Ok(mut progress) = progress.lock() else {
             return;
         };
+        let persist_immediately = written_at_once(&event, &progress.reply);
         if let Some(provider_id) = event.session_id.filter(|_| thread.is_none()) {
             progress.provider_id = Some(provider_id);
         }
         let mut steering = None;
-        let persist_immediately = match event.kind.as_str() {
-            "turn-id"
-            | "steering"
-            | "turn-terminal"
-            | "activity"
-            | "error"
-            | "session"
-            | "steering-confirmed"
-            | "steering-unanswered"
-            | "final-partial" => true,
-            "activity-detail" => event.details.as_ref().is_some_and(|step| !step.append),
-            "delta" | "replace" => progress.reply.content.is_empty() && !event.text.is_empty(),
-            _ => false,
-        };
         match event.kind.as_str() {
             "turn-id" if thread.is_some() => {
                 progress.reply.remote_thread_id = thread.map(str::to_owned);
@@ -1098,6 +1092,27 @@ impl Run {
             && self.persist(turn.step.agent, &progress, steering).is_ok()
         {
             progress.last_write = Instant::now();
+            progress.unwritten = false;
+        } else {
+            progress.unwritten = true;
+        }
+    }
+
+    /// Writes what `receive` held back once the write interval has passed. Never returns; the
+    /// caller drops it when the turn ends.
+    async fn write_held_back(&self, agent: collaboration::Agent, progress: &Mutex<Progress>) {
+        loop {
+            tokio::time::sleep(STREAM_WRITE_INTERVAL).await;
+            let Ok(mut progress) = progress.lock() else {
+                continue;
+            };
+            if progress.unwritten
+                && progress.last_write.elapsed() >= STREAM_WRITE_INTERVAL
+                && self.persist(agent, &progress, None).is_ok()
+            {
+                progress.last_write = Instant::now();
+                progress.unwritten = false;
+            }
         }
     }
 
@@ -1172,9 +1187,66 @@ impl Run {
     }
 }
 
+/// Whether a provider event is saved and published at once rather than with the streaming
+/// interval. Each write saves and publishes the whole discussion.
+fn written_at_once(event: &providers::ProviderEvent, reply: &crate::storage::Message) -> bool {
+    match event.kind.as_str() {
+        "turn-id"
+        | "steering"
+        | "turn-terminal"
+        | "error"
+        | "session"
+        | "steering-confirmed"
+        | "steering-unanswered"
+        | "final-partial" => true,
+        // Tool activity can arrive many times a second; only the first line is written at
+        // once, the rest go with the streaming interval like the reply text.
+        "activity" => reply.activity.is_empty(),
+        "activity-detail" => {
+            reply.activity_details.is_empty()
+                && event.details.as_ref().is_some_and(|step| !step.append)
+        }
+        "delta" | "replace" => reply.content.is_empty() && !event.text.is_empty(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::workspace_mismatch;
+
+    #[test]
+    fn only_the_first_tool_activity_is_written_at_once() {
+        let event = |kind: &str, details: Option<serde_json::Value>| crate::providers::ProviderEvent {
+            kind: kind.into(),
+            text: "Running a synthetic command".into(),
+            session_id: None,
+            details: details.map(|value| serde_json::from_value(value).unwrap()),
+        };
+        let step = serde_json::json!({
+            "id": "step-1", "kind": "command", "label": "Run", "status": "running",
+            "command": null, "output": null, "error": null, "exitCode": null, "summary": null
+        });
+        let mut reply: crate::storage::Message = serde_json::from_value(serde_json::json!({
+            "id": "reply-1", "role": "assistant", "agent": "codex", "content": "",
+            "status": "running", "createdAt": 1
+        }))
+        .unwrap();
+
+        assert!(super::written_at_once(&event("activity", None), &reply));
+        assert!(super::written_at_once(&event("activity-detail", Some(step.clone())), &reply));
+        assert!(super::written_at_once(&event("delta", None), &reply));
+
+        reply.activity.push("Running a synthetic command".into());
+        reply.activity_details.push(serde_json::from_value(step.clone()).unwrap());
+        reply.content.push_str("Partial text");
+        assert!(!super::written_at_once(&event("activity", None), &reply));
+        assert!(!super::written_at_once(&event("activity-detail", Some(step)), &reply));
+        assert!(!super::written_at_once(&event("delta", None), &reply));
+        // Status changes still go out at once.
+        assert!(super::written_at_once(&event("error", None), &reply));
+        assert!(super::written_at_once(&event("turn-terminal", None), &reply));
+    }
 
     #[test]
     fn a_linked_codex_chat_in_another_folder_is_not_sent_to() {

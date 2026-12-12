@@ -139,6 +139,7 @@ type Session = {
   updatedAt: number;
   providerSessions?: Record<string, string>;
   desktopDraft?: boolean;
+  routeBindings?: Record<string, string>;
   parentRoom?: string;
   claudeRunProfile?: string | null;
   claudePermissionMode?: "default" | "acceptEdits" | "bypassPermissions" | null;
@@ -213,6 +214,11 @@ type FilePreview = {
   /** A file chosen anywhere on a local drive: read-only, without agent questions. */
   local?: boolean;
 };
+
+// A settings save: the discussion it was for, and whether the backend kept it.
+type SaveResult = { id: string; ok: boolean } | undefined;
+const SETTINGS_NOT_SAVED =
+  "A settings change was not saved, so the message was not sent. Check the discussion's settings and send again.";
 
 type ReplyActions = {
   previewHtml: (sessionId: string, source: string) => void | Promise<void>;
@@ -446,7 +452,15 @@ export default function App() {
   const [settings, setSettings] = useState<Preferences>({ theme: "dark" });
   function loadCodexModels() {
     const id = activeId.current;
-    const key = (id ?? "") + "|" + (settings.codexPath ?? "");
+    // The list depends on the Codex route this discussion's next request takes, so relinking
+    // its Codex Desktop chat (or making a new one) asks Codex again.
+    const key = [
+      id ?? "",
+      settings.codexPath ?? "",
+      active?.desktopDraft ? "draft" : "",
+      active?.providerSessions?.["codex-desktop"] ?? "",
+      active?.routeBindings?.codex ?? "",
+    ].join("|");
     if (codexModelsKey.current === key) return;
     codexModelsKey.current = key;
     setCodexModels(null);
@@ -462,7 +476,15 @@ export default function App() {
   useEffect(() => {
     if (agent !== "claude" || nextRecipient !== "reply") loadCodexModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, nextRecipient, settings.codexPath, active?.id]);
+  }, [
+    agent,
+    nextRecipient,
+    settings.codexPath,
+    active?.id,
+    active?.desktopDraft,
+    active?.providerSessions?.["codex-desktop"],
+    active?.routeBindings?.codex,
+  ]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>();
   const [legacyPreferencesRevision, setLegacyPreferencesRevision] = useState(0);
@@ -651,6 +673,7 @@ export default function App() {
   const following = useRef(true);
   const creating = useRef<Promise<{ session: Session; applied: boolean } | null> | null>(null);
   const savingSettings = useRef(new Set<Promise<unknown>>());
+  const unsavedSettings = useRef(new Map<string, Set<string>>());
   const replyActions = useRef<ReplyActions>({
     previewHtml: () => undefined,
     openLink: () => undefined,
@@ -1623,9 +1646,9 @@ export default function App() {
   }
 
   function linkClaude(chatId: string | null) {
-    return trackSave(linkClaudeNow(chatId));
+    return trackSave("claude-chat", linkClaudeNow(chatId));
   }
-  async function linkClaudeNow(chatId: string | null) {
+  async function linkClaudeNow(chatId: string | null): Promise<SaveResult> {
     const picker = claudePicker;
     if (!picker || claudeChoiceLock.current || activeId.current !== picker.id)
       return;
@@ -1637,15 +1660,17 @@ export default function App() {
         chatId,
         profile: picker.profile,
       });
-      if (!result || deleted.current.has(picker.id)) return;
+      if (!result) return { id: picker.id, ok: false };
+      if (deleted.current.has(picker.id)) return;
       if (
         result.revision !== undefined &&
         result.revision < (revisions.current.get(result.id) ?? -1)
       )
-        return;
+        return { id: picker.id, ok: true };
       upsert(result);
       if (activeId.current === picker.id) setActive(result);
       setClaudePicker((open) => (open?.id === picker.id ? null : open));
+      return { id: picker.id, ok: true };
     } finally {
       claudeChoiceLock.current = false;
       setClaudeChoosing(false);
@@ -1665,9 +1690,9 @@ export default function App() {
     }
   }
   function createDesktop() {
-    return trackSave(createDesktopNow());
+    return trackSave("codex-chat", createDesktopNow());
   }
-  async function createDesktopNow() {
+  async function createDesktopNow(): Promise<SaveResult> {
     const id = activeId.current;
     if (!id || desktopCreateLock.current) return;
     const selectedVersion = selectVersion.current;
@@ -1676,12 +1701,13 @@ export default function App() {
     try {
       await flushDraft();
       const value = await run<Session>("create_desktop_thread", { id });
-      if (!value || deleted.current.has(id)) return;
+      if (!value) return { id, ok: false };
+      if (deleted.current.has(id)) return;
       if (
         value.revision !== undefined &&
         value.revision < (revisions.current.get(id) ?? -1)
       )
-        return;
+        return { id, ok: true };
       upsert(value);
       if (
         activeId.current === id &&
@@ -1690,15 +1716,16 @@ export default function App() {
         setActive(value);
         setDesktopThreads(null);
       }
+      return { id, ok: true };
     } finally {
       desktopCreateLock.current = false;
       setCreatingDesktop(false);
     }
   }
   function linkDesktop(threadId: string | null) {
-    return trackSave(linkDesktopNow(threadId));
+    return trackSave("codex-chat", linkDesktopNow(threadId));
   }
-  async function linkDesktopNow(threadId: string | null) {
+  async function linkDesktopNow(threadId: string | null): Promise<SaveResult> {
     if (!active) return;
     const id = active.id;
     const value = await run<Session>("link_desktop_thread", { id, threadId });
@@ -1707,6 +1734,7 @@ export default function App() {
       if (activeId.current === id) setActive(value);
       setDesktopThreads(null);
     }
+    return { id, ok: Boolean(value) };
   }
   async function addAttachments() {
     const id = activeId.current;
@@ -1956,10 +1984,27 @@ export default function App() {
   }
   // Settings saves still running (permissions, models, linked chats); a send waits for them so
   // its request uses what the user picked just before.
-  function trackSave<T>(save: Promise<T>): Promise<T> {
-    savingSettings.current.add(save);
-    void save.finally(() => savingSettings.current.delete(save));
-    return save;
+  // Each save reports its discussion and whether the backend kept it; a refused save is
+  // remembered until the same setting is saved, and stops the next send there.
+  function trackSave(kind: string, save: Promise<SaveResult>): Promise<SaveResult> {
+    const tracked = save
+      .catch((reason) => {
+        setError(String(reason));
+        return { id: activeId.current ?? "", ok: false };
+      })
+      .then((result) => {
+        if (result) {
+          const kinds = unsavedSettings.current.get(result.id) ?? new Set<string>();
+          if (result.ok) kinds.delete(kind);
+          else kinds.add(kind);
+          if (kinds.size) unsavedSettings.current.set(result.id, kinds);
+          else unsavedSettings.current.delete(result.id);
+        }
+        return result;
+      });
+    savingSettings.current.add(tracked);
+    void tracked.finally(() => savingSettings.current.delete(tracked));
+    return tracked;
   }
   async function settingsSaved() {
     while (creating.current || savingSettings.current.size) {
@@ -2010,14 +2055,17 @@ export default function App() {
   }
   function setClaudePermissions(mode: string) {
     return trackSave(
+      "claude-permissions",
       (async () => {
         const id = await ensureDiscussion();
-        if (!id) return;
+        // No discussion to save them in: a send that has to create one stops too.
+        if (!id) return { id: "", ok: false };
         const updated = await run<Session>("set_claude_permissions", { id, mode });
         if (updated) {
           upsert(updated);
           if (activeId.current === updated.id) setActive(updated);
         }
+        return { id, ok: Boolean(updated) };
       })(),
     );
   }
@@ -2045,6 +2093,16 @@ export default function App() {
       await settingsSaved();
       if (selectVersion.current !== selectedVersion) return;
       let roomId = room?.id ?? activeId.current ?? undefined;
+      if (intent !== "update") {
+        // A refused settings change (Claude's permissions, a linked chat, a model) would
+        // otherwise send with the old setting; stop once, keep the draft and say why.
+        const targets = [roomId ?? "", ...(room ? [] : [""])];
+        if (targets.some((target) => unsavedSettings.current.has(target))) {
+          for (const target of targets) unsavedSettings.current.delete(target);
+          setError(SETTINGS_NOT_SAVED);
+          return;
+        }
+      }
       if (!roomId && intent !== "update") {
         // Create the discussion first (through the shared creation) so its first request
         // already uses the picked model.
@@ -2804,12 +2862,12 @@ export default function App() {
     command: "set_claude_options" | "set_codex_options",
     values: { model?: string; effort?: string },
   ) {
-    return trackSave(saveAgentOptionsNow(command, values));
+    return trackSave(command, saveAgentOptionsNow(command, values));
   }
   async function saveAgentOptionsNow(
     command: "set_claude_options" | "set_codex_options",
     values: { model?: string; effort?: string },
-  ) {
+  ): Promise<SaveResult> {
     const codex = command === "set_codex_options";
     const picked = (value: string) => (value === "auto" ? null : value);
     const change: AgentOptions = {};
@@ -2830,6 +2888,7 @@ export default function App() {
       upsert(current);
       if (activeId.current === current.id) setActive(current);
     }
+    return { id, ok: Boolean(updated) };
   }
   replyActions.current = {
     previewHtml: previewHtmlSnippet,

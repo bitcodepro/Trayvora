@@ -1,4 +1,5 @@
 {
+  "A settings change was not saved, so the message was not sent. Check the discussion's settings and send again.": "Зміну параметрів не збережено, тому повідомлення не надіслано. Перевірте параметри обговорення й надішліть ще раз.",
   "New folder": "Нова папка",
   "Retry unsent decision": "Повторити надсилання рішення",
   "Wait for the queue to finish removing this decision before retrying.": "Зачекайте, поки рішення буде вилучено з черги, і повторіть спробу.",
