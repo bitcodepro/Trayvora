@@ -171,7 +171,7 @@ select {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 24px 20px;
+  padding: 24px 10px;
 }
 .welcome {
   max-width: 700px;
@@ -264,7 +264,7 @@ select {
 }
 .composer-divider {
   height: 8px;
-  margin: 0 12px -6px;
+  margin: 0 6px -6px;
   flex-shrink: 0;
   cursor: row-resize;
   touch-action: none;
@@ -280,7 +280,7 @@ select {
   resize: none;
 }
 .composer {
-  margin: 8px 12px 12px;
+  margin: 8px 6px 12px;
   border: 1px solid var(--border-strong);
   background: var(--bg-elev);
   border-radius: 10px;
@@ -466,7 +466,7 @@ textarea {
   border-radius: 6px;
 }
 .notice {
-  margin: 5px 12px;
+  margin: 5px 6px;
   display: flex;
   justify-content: space-between;
 }
