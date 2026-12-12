@@ -321,14 +321,120 @@ textarea {
   outline: 0 !important;
   line-height: 1.6;
 }
+/* Bottom row: recipient and model on the left, Send always at the right end. */
 .composer-bottom {
-  padding: 8px 12px;
+  padding: 8px 10px;
   display: flex;
-  gap: 6px;
-  align-items: center;
+  gap: 8px;
+  align-items: flex-end;
 }
-.composer-bottom .selected {
+.composer-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.composer-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.composer-actions .primary {
+  min-width: 92px;
+}
+.composer-bottom select,
+.composer-options select {
+  width: auto;
+  max-width: 190px;
+  padding: 5px 6px;
+}
+.icon-only {
+  padding: 6px;
+}
+.icon-only.selected,
+.field-button.selected {
   border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.segmented button {
+  padding: 4px 11px;
+  border: 0;
+}
+.segmented button.selected {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.options-toggle {
+  color: var(--text-dim);
+}
+.options-toggle.selected {
+  color: var(--text);
+  background: var(--bg-elev3);
+}
+.options-badge {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent-fill);
+  color: var(--accent-fg);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  text-align: center;
+}
+.composer-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: var(--fs-sm);
+}
+/* Options panel above the bottom row: labelled groups that wrap as the window narrows. */
+.composer-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev2);
+}
+.composer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.composer-field > span {
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.composer-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.field-button {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-color: var(--border-strong);
+  padding: 5px 9px;
 }
 .message {
   margin: 0 auto 25px;
@@ -681,17 +787,9 @@ textarea {
   padding: 6px;
 }
 /* Composer pickers size to their text instead of taking a whole row each. */
-.composer-bottom select {
-  width: auto;
-  max-width: 220px;
-  padding: 6px;
-}
 .rounds-input {
   width: 58px;
   padding: 6px;
-}
-.composer-bottom {
-  flex-wrap: wrap;
 }
 .approval-details {
   max-height: 45vh;
@@ -762,11 +860,6 @@ textarea {
 .claude-chat-row .subtle {
   max-width: 100%;
   overflow-wrap: anywhere;
-}
-.composer-bottom > button {
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .command-suggestions {
   display: flex;

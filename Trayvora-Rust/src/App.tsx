@@ -72,6 +72,7 @@ import {
   Download,
   Volume2,
   Mic,
+  SlidersHorizontal,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
@@ -470,6 +471,13 @@ export default function App() {
   const [batchIndex, setBatchIndex] = useState<number | null>(null);
   const batchProcessing = useRef(false);
   const [voiceMode, setVoiceMode] = useState(false);
+  // The composer's Options panel: replies, linked chats, permissions and tools.
+  const [optionsOpen, setOptionsOpen] = useState(
+    () => localStorage.getItem("trayvora.composerOptions") === "open",
+  );
+  useEffect(() => {
+    localStorage.setItem("trayvora.composerOptions", optionsOpen ? "open" : "closed");
+  }, [optionsOpen]);
   const [discussionMic, setDiscussionMic] = useState(false);
   const [discussionMicBusy, setDiscussionMicBusy] = useState(false);
   const [audioText, setAudioText] = useState("");
@@ -2532,6 +2540,137 @@ export default function App() {
   const busy = active?.messages.some((message) =>
     ["running", "streaming", "pending", "queued"].includes(message.status),
   );
+  async function saveAgentOptions(
+    command: "set_claude_options" | "set_codex_options",
+    values: { model: string; effort: string },
+  ) {
+    if (!active) return;
+    const updated = await run<Session>(command, { id: active.id, ...values });
+    if (updated) {
+      upsert(updated);
+      if (activeId.current === updated.id) setActive(updated);
+    }
+  }
+  // Claude also answers after a relay or a shared discussion, so its settings matter then too.
+  const usesCodex = agent !== "claude" || nextRecipient !== "reply";
+  const usesClaude = agent !== "codex" || nextRecipient !== "reply";
+  const optionsChanged = [
+    agent !== "both" && nextRecipient !== "reply",
+    usesClaude && !!active?.claudePermissionMode && active.claudePermissionMode !== "default",
+    usesClaude && !!active?.claudeBinding,
+    usesCodex && !!(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]),
+    agent === "codex" && codexRoute !== "auto",
+    voiceMode,
+  ].filter(Boolean).length;
+  const codexModelSelect = (
+    <select
+      disabled={!active}
+      aria-label="Codex model"
+      title={
+        "Codex model for this discussion's next request.\n" +
+        "With the default, a linked Codex Desktop chat keeps its own model."
+      }
+      value={active?.codexModel ?? "auto"}
+      onFocus={() => {
+        if (!codexModels) loadCodexModels();
+      }}
+      onChange={(event) => {
+        if (!active) return;
+        const model = event.target.value;
+        const offered = codexModels?.find((item) => item.id === model);
+        const effort =
+          active.codexEffort &&
+          offered?.efforts.length &&
+          !offered.efforts.includes(active.codexEffort)
+            ? "auto"
+            : (active.codexEffort ?? "auto");
+        void saveAgentOptions("set_codex_options", { model, effort });
+      }}
+    >
+      <option value="auto">Codex: default</option>
+      {(codexModels ?? []).map((model) => (
+        <option key={model.id} value={model.id}>
+          {"Codex: " + model.label}
+        </option>
+      ))}
+      {active?.codexModel &&
+        !codexModels?.some((model) => model.id === active.codexModel) && (
+          <option value={active.codexModel}>{"Codex: " + active.codexModel}</option>
+        )}
+    </select>
+  );
+  const codexEfforts = (() => {
+    const offered = codexModels?.find(
+      (model) =>
+        model.id === active?.codexModel || (!active?.codexModel && model.isDefault),
+    );
+    const efforts = offered?.efforts.length ? offered.efforts : CODEX_EFFORTS;
+    return active?.codexEffort && !efforts.includes(active.codexEffort)
+      ? [...efforts, active.codexEffort]
+      : efforts;
+  })();
+  const codexEffortSelect = (
+    <select
+      disabled={!active}
+      aria-label="Codex reasoning effort"
+      title="Codex reasoning effort for this discussion's next request"
+      value={active?.codexEffort ?? "auto"}
+      onChange={(event) =>
+        void saveAgentOptions("set_codex_options", {
+          model: active?.codexModel ?? "auto",
+          effort: event.target.value,
+        })
+      }
+    >
+      <option value="auto">Effort: default</option>
+      {codexEfforts.map((effort) => (
+        <option key={effort} value={effort}>
+          {EFFORT_LABELS[effort] ?? effort}
+        </option>
+      ))}
+    </select>
+  );
+  const claudeModelSelect = (
+    <select
+      disabled={!active}
+      aria-label="Claude model"
+      title="Claude model for this discussion's next request"
+      value={active?.claudeModel ?? "auto"}
+      onChange={(event) =>
+        void saveAgentOptions("set_claude_options", {
+          model: event.target.value,
+          effort: active?.claudeEffort ?? "auto",
+        })
+      }
+    >
+      <option value="auto">Claude: default</option>
+      <option value="opus">Claude: Opus</option>
+      <option value="sonnet">Claude: Sonnet</option>
+      <option value="haiku">Claude: Haiku</option>
+    </select>
+  );
+  const claudeEffortSelect = (
+    <select
+      disabled={!active}
+      aria-label="Claude reasoning effort"
+      title="Claude reasoning effort for this discussion's next request"
+      value={active?.claudeEffort ?? "auto"}
+      onChange={(event) =>
+        void saveAgentOptions("set_claude_options", {
+          model: active?.claudeModel ?? "auto",
+          effort: event.target.value,
+        })
+      }
+    >
+      <option value="auto">Effort: default</option>
+      <option value="low">Effort: Low</option>
+      <option value="medium">Effort: Medium</option>
+      <option value="high">Effort: High</option>
+      <option value="xhigh">Effort: Extra high</option>
+      <option value="max">Effort: Max</option>
+    </select>
+  );
+
   return (
     <div className="app">
       <header className="top">
@@ -3565,378 +3704,313 @@ export default function App() {
                 ))}
               </div>
             )}
-            <div className="composer-bottom">
-              <span className="subtle">Send to</span>
-              {["codex", "claude", "both"].map((a) => (
-                <button
-                  key={a}
-                  className={agent === a ? "selected" : ""}
-                  onClick={() => {
-                    setAgent(a);
-                    saveDraft(draft, { recipient: a });
-                  }}
-                >
-                  {a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Both"}
-                </button>
-              ))}
-              {/* Only the settings of the agents this message reaches: Claude also answers after a
-                  relay or a shared discussion. */}
-              {(agent !== "codex" || nextRecipient !== "reply") && (
-                <>
-                <button
-                  disabled={!active}
-                  title={
-                    active?.claudeBinding
-                      ? active.claudeBinding.title +
-                        "\n" +
-                        active.claudeBinding.workspace +
-                        "\nProfile: " +
-                        active.claudeBinding.profile
-                      : "Choose a Claude Code session"
-                  }
-                  onClick={() => void findClaude()}
-                >
-                  {active?.claudeBinding
-                    ? "Claude · " + active.claudeBinding.title
-                    : "Claude chats"}
-                </button>
-                <select
-                  className="claude-permissions"
-                  disabled={!active}
-                  aria-label="Claude permissions"
-                  title={
-                    "Ask: tools that need approval ask in Trayvora or are declined.\n" +
-                    "Allow file edits: Claude creates and changes files; commands still ask.\n" +
-                    "Allow everything: any command without asking. Use only for trusted tasks."
-                  }
-                  value={active?.claudePermissionMode ?? "default"}
-                  onChange={async (event) => {
-                    if (!active) return;
-                    const updated = await run<Session>("set_claude_permissions", {
-                      id: active.id,
-                      mode: event.target.value,
-                    });
-                    if (updated) upsert(updated);
-                  }}
-                >
-                  <option value="default">Claude: Ask</option>
-                  <option value="acceptEdits">Claude: Allow file edits</option>
-                  <option value="bypassPermissions">
-                    Claude: Allow everything
-                  </option>
-                </select>
-                <select
-                  className="claude-model"
-                  disabled={!active}
-                  aria-label="Claude model"
-                  title="Claude model for this discussion's next request"
-                  value={active?.claudeModel ?? "auto"}
-                  onChange={async (event) => {
-                    if (!active) return;
-                    const updated = await run<Session>("set_claude_options", {
-                      id: active.id,
-                      model: event.target.value,
-                      effort: active.claudeEffort ?? "auto",
-                    });
-                    if (updated) {
-                      upsert(updated);
-                      if (activeId.current === updated.id) setActive(updated);
-                    }
-                  }}
-                >
-                  <option value="auto">Model: CLI default</option>
-                  <option value="opus">Model: Opus</option>
-                  <option value="sonnet">Model: Sonnet</option>
-                  <option value="haiku">Model: Haiku</option>
-                </select>
-                <select
-                  className="claude-effort"
-                  disabled={!active}
-                  aria-label="Claude reasoning effort"
-                  title="Claude reasoning effort for this discussion's next request"
-                  value={active?.claudeEffort ?? "auto"}
-                  onChange={async (event) => {
-                    if (!active) return;
-                    const updated = await run<Session>("set_claude_options", {
-                      id: active.id,
-                      model: active.claudeModel ?? "auto",
-                      effort: event.target.value,
-                    });
-                    if (updated) {
-                      upsert(updated);
-                      if (activeId.current === updated.id) setActive(updated);
-                    }
-                  }}
-                >
-                  <option value="auto">Effort: CLI default</option>
-                  <option value="low">Effort: Low</option>
-                  <option value="medium">Effort: Medium</option>
-                  <option value="high">Effort: High</option>
-                  <option value="xhigh">Effort: Extra high</option>
-                  <option value="max">Effort: Max</option>
-                </select>
-                </>
-              )}
-              {(agent !== "claude" || nextRecipient !== "reply") && (
-                <>
-                <button
-                  disabled={!active}
-                  title={
-                    active?.desktopDraft
-                      ? "Your first message creates the Codex Desktop chat in the selected workspace."
-                      : "Choose a Codex chat"
-                  }
-                  onClick={() => void findDesktop()}
-                >
-                  {active?.desktopDraft
-                    ? "Codex Desktop · New chat"
-                    : active?.providerSessions?.["codex-desktop"]
-                      ? "Codex Desktop · Linked chat"
-                      : "Codex chats"}
-                </button>
-                {(active?.desktopDraft ||
-                  active?.providerSessions?.["codex-desktop"]) && (
-                  <button onClick={() => void linkDesktop(null)}>
-                    Use local Codex
-                  </button>
-                )}
-                <select
-                  className="codex-model"
-                  disabled={!active}
-                  aria-label="Codex model"
-                  title={
-                    "Codex model for this discussion's next request.\n" +
-                    "With the default, a linked Codex Desktop chat keeps its own model."
-                  }
-                  value={active?.codexModel ?? "auto"}
-                  onFocus={() => {
-                    if (!codexModels) loadCodexModels();
-                  }}
-                  onChange={async (event) => {
-                    if (!active) return;
-                    const model = event.target.value;
-                    const offered = codexModels?.find((item) => item.id === model);
-                    const effort =
-                      active.codexEffort &&
-                      offered?.efforts.length &&
-                      !offered.efforts.includes(active.codexEffort)
-                        ? "auto"
-                        : (active.codexEffort ?? "auto");
-                    const updated = await run<Session>("set_codex_options", {
-                      id: active.id,
-                      model,
-                      effort,
-                    });
-                    if (updated) {
-                      upsert(updated);
-                      if (activeId.current === updated.id) setActive(updated);
-                    }
-                  }}
-                >
-                  <option value="auto">Codex: default model</option>
-                  {(codexModels ?? []).map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {"Codex: " + model.label}
-                    </option>
-                  ))}
-                  {active?.codexModel &&
-                    !codexModels?.some((model) => model.id === active.codexModel) && (
-                      <option value={active.codexModel}>
-                        {"Codex: " + active.codexModel}
-                      </option>
-                    )}
-                </select>
-                <select
-                  className="codex-effort"
-                  disabled={!active}
-                  aria-label="Codex reasoning effort"
-                  title="Codex reasoning effort for this discussion's next request"
-                  value={active?.codexEffort ?? "auto"}
-                  onChange={async (event) => {
-                    if (!active) return;
-                    const updated = await run<Session>("set_codex_options", {
-                      id: active.id,
-                      model: active.codexModel ?? "auto",
-                      effort: event.target.value,
-                    });
-                    if (updated) {
-                      upsert(updated);
-                      if (activeId.current === updated.id) setActive(updated);
-                    }
-                  }}
-                >
-                  <option value="auto">Effort: model default</option>
-                  {(() => {
-                    const offered = codexModels?.find(
-                      (model) =>
-                        model.id === active?.codexModel ||
-                        (!active?.codexModel && model.isDefault),
-                    );
-                    const efforts = offered?.efforts.length
-                      ? offered.efforts
-                      : CODEX_EFFORTS;
-                    const shown =
-                      active?.codexEffort && !efforts.includes(active.codexEffort)
-                        ? [...efforts, active.codexEffort]
-                        : efforts;
-                    return shown.map((effort) => (
-                      <option key={effort} value={effort}>
-                        {EFFORT_LABELS[effort] ?? effort}
-                      </option>
-                    ));
-                  })()}
-                </select>
-                </>
-              )}
-              {canSteer && (
-                <button
-                  disabled={!draft.trim() || steering || sending}
-                  onClick={() => void submit("update")}
-                >
-                  {steering ? "Sending update…" : "Update current task"}
-                </button>
-              )}{" "}
-              <button
-                disabled={!active}
-                title="Attach files"
-                onClick={() => void addAttachments()}
-              >
-                <Plus size={15} />
-              </button>
-              {agent !== "both" && (
-                <>
-                  <select
-                    aria-label="Response routing"
-                    className="delivery-select"
-                    value={nextRecipient}
-                    onChange={(event) => {
-                      const next = event.target.value as typeof nextRecipient;
-                      setNextRecipient(next);
-                      saveDraft(draft, {
-                        delivery: { next, rounds: discussionRounds },
-                      });
-                    }}
-                  >
-                    <option value="reply">Reply to me</option>
-                    <option value="relay">
-                      Ask {agent === "codex" ? "Claude" : "Codex"}
-                    </option>
-                    <option value="discuss">Discuss together</option>
-                  </select>
-                  {nextRecipient === "discuss" && (
-                    <input
-                      aria-label="Discussion rounds"
-                      className="rounds-input"
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={discussionRounds}
-                      onChange={(event) => {
-                        const value = event.currentTarget.valueAsNumber;
-                        if (
-                          Number.isInteger(value) &&
-                          value >= 1 &&
-                          value <= 10
-                        ) {
-                          setDiscussionRounds(value);
+            {optionsOpen && (
+              <div className="composer-options" role="group" aria-label="Message options">
+                {agent !== "both" && (
+                  <div className="composer-field">
+                    <span>After the reply</span>
+                    <div className="composer-field-row">
+                      <select
+                        aria-label="Response routing"
+                        value={nextRecipient}
+                        onChange={(event) => {
+                          const next = event.target.value as typeof nextRecipient;
+                          setNextRecipient(next);
                           saveDraft(draft, {
-                            delivery: { next: nextRecipient, rounds: value },
+                            delivery: { next, rounds: discussionRounds },
                           });
-                        }
-                      }}
-                    />
-                  )}
-                </>
-              )}
-              {agent === "codex" &&
-                !active?.desktopDraft &&
-                !active?.providerSessions?.["codex-desktop"] && (
-                  <CodexRouteSelect value={codexRoute} onChange={setCodexRoute} />
+                        }}
+                      >
+                        <option value="reply">Reply to me</option>
+                        <option value="relay">
+                          Ask {agent === "codex" ? "Claude" : "Codex"}
+                        </option>
+                        <option value="discuss">Discuss together</option>
+                      </select>
+                      {nextRecipient === "discuss" && (
+                        <input
+                          aria-label="Discussion rounds"
+                          title="Discussion rounds"
+                          className="rounds-input"
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={discussionRounds}
+                          onChange={(event) => {
+                            const value = event.currentTarget.valueAsNumber;
+                            if (Number.isInteger(value) && value >= 1 && value <= 10) {
+                              setDiscussionRounds(value);
+                              saveDraft(draft, {
+                                delivery: { next: nextRecipient, rounds: value },
+                              });
+                            }
+                          }}
+                        />
+                      )}
+                    </div>
+                  </div>
                 )}
-              <div className="spacer" />
-              {composerMode === "chat" && (
+                {usesCodex && (
+                  <div className="composer-field">
+                    <span>Codex chat</span>
+                    <div className="composer-field-row">
+                      <button
+                        className="field-button"
+                        disabled={!active}
+                        title={
+                          active?.desktopDraft
+                            ? "Your first message creates the Codex Desktop chat in the selected workspace."
+                            : "Choose a Codex chat"
+                        }
+                        onClick={() => void findDesktop()}
+                      >
+                        {active?.desktopDraft
+                          ? "Codex Desktop · New chat"
+                          : active?.providerSessions?.["codex-desktop"]
+                            ? "Codex Desktop · Linked chat"
+                            : "Trayvora's own Codex"}
+                      </button>
+                      {(active?.desktopDraft ||
+                        active?.providerSessions?.["codex-desktop"]) && (
+                        <button className="field-button" onClick={() => void linkDesktop(null)}>
+                          Use local Codex
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {agent === "codex" &&
+                  !active?.desktopDraft &&
+                  !active?.providerSessions?.["codex-desktop"] && (
+                    <div className="composer-field">
+                      <span>Git questions</span>
+                      <CodexRouteSelect value={codexRoute} onChange={setCodexRoute} />
+                    </div>
+                  )}
+                {usesCodex && agent !== "codex" && (
+                  <div className="composer-field">
+                    <span>{agent === "both" ? "Codex effort" : "Codex model"}</span>
+                    <div className="composer-field-row">
+                      {agent === "claude" && codexModelSelect}
+                      {codexEffortSelect}
+                    </div>
+                  </div>
+                )}
+                {usesClaude && (
+                  <div className="composer-field">
+                    <span>Claude chat</span>
+                    <div className="composer-field-row">
+                      <button
+                        className="field-button"
+                        disabled={!active}
+                        title={
+                          active?.claudeBinding
+                            ? active.claudeBinding.title +
+                              "\n" +
+                              active.claudeBinding.workspace +
+                              "\nProfile: " +
+                              active.claudeBinding.profile
+                            : "Choose a Claude Code session"
+                        }
+                        onClick={() => void findClaude()}
+                      >
+                        {active?.claudeBinding
+                          ? "Claude · " + active.claudeBinding.title
+                          : "New Claude chat"}
+                      </button>
+                      <select
+                        disabled={!active}
+                        aria-label="Claude permissions"
+                        title={
+                          "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                          "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                          "Allow everything: any command without asking. Use only for trusted tasks."
+                        }
+                        value={active?.claudePermissionMode ?? "default"}
+                        onChange={async (event) => {
+                          if (!active) return;
+                          const updated = await run<Session>("set_claude_permissions", {
+                            id: active.id,
+                            mode: event.target.value,
+                          });
+                          if (updated) {
+                            upsert(updated);
+                            if (activeId.current === updated.id) setActive(updated);
+                          }
+                        }}
+                      >
+                        <option value="default">Claude: Ask</option>
+                        <option value="acceptEdits">Claude: Allow file edits</option>
+                        <option value="bypassPermissions">Claude: Allow everything</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+                {usesClaude && agent !== "claude" && (
+                  <div className="composer-field">
+                    <span>{agent === "both" ? "Claude effort" : "Claude model"}</span>
+                    <div className="composer-field-row">
+                      {agent === "codex" && claudeModelSelect}
+                      {claudeEffortSelect}
+                    </div>
+                  </div>
+                )}
+                <div className="composer-field">
+                  <span>Tools</span>
+                  <div className="composer-field-row">
+                    {composerMode === "chat" && (
+                      <button
+                        type="button"
+                        className="field-button"
+                        onClick={async () => {
+                          const value = await run<string[]>("get_prompt_templates");
+                          if (value) setTemplates(value);
+                        }}
+                      >
+                        Templates
+                      </button>
+                    )}
+                    {composerMode === "chat" && (
+                      <button
+                        type="button"
+                        title="Send dictated messages and read completed replies aloud"
+                        className={"field-button" + (voiceMode ? " selected" : "")}
+                        aria-pressed={voiceMode}
+                        disabled={discussionMic || discussionMicBusy}
+                        onClick={() => setVoiceMode(!voiceMode)}
+                      >
+                        Voice mode
+                      </button>
+                    )}
+                    <button
+                      className="field-button"
+                      onClick={() => {
+                        setAudioText(
+                          draft ||
+                            active?.messages
+                              .filter((message) => message.role === "assistant")
+                              .at(-1)?.content ||
+                            "",
+                        );
+                        setAudioOpen(true);
+                      }}
+                    >
+                      <Volume2 size={15} />
+                      Audio tools
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            <div className="composer-bottom">
+              <div className="composer-main">
                 <button
-                  type="button"
-                  onClick={async () => {
-                    const value = await run<string[]>("get_prompt_templates");
-                    if (value) setTemplates(value);
-                  }}
+                  className="icon-only"
+                  disabled={!active}
+                  title="Attach files"
+                  aria-label="Attach files"
+                  onClick={() => void addAttachments()}
                 >
-                  Templates
+                  <Plus size={16} />
                 </button>
-              )}
-              {composerMode === "chat" && (
-                <>
+                <div className="segmented" role="group" aria-label="Send to">
+                  {["codex", "claude", "both"].map((a) => (
+                    <button
+                      key={a}
+                      className={agent === a ? "selected" : ""}
+                      aria-pressed={agent === a}
+                      onClick={() => {
+                        setAgent(a);
+                        saveDraft(draft, { recipient: a });
+                      }}
+                    >
+                      {a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Both"}
+                    </button>
+                  ))}
+                </div>
+                {agent !== "claude" && codexModelSelect}
+                {agent === "codex" && codexEffortSelect}
+                {agent !== "codex" && claudeModelSelect}
+                {agent === "claude" && claudeEffortSelect}
+                {agent !== "both" && nextRecipient !== "reply" && (
                   <button
-                    type="button"
-                    title={
-                      discussionMic ? "Stop recording" : "Dictate a message"
-                    }
-                    aria-label={
-                      discussionMic ? "Stop recording" : "Dictate a message"
-                    }
-                    className={discussionMic ? "selected" : ""}
-                    disabled={discussionMicBusy}
-                    onClick={() => void toggleDiscussionMic()}
+                    className="composer-chip"
+                    title="Change in Options"
+                    onClick={() => setOptionsOpen(true)}
                   >
-                    {discussionMic ? <Square size={15} /> : <Mic size={15} />}
+                    {nextRecipient === "relay"
+                      ? agent === "codex"
+                        ? "Then Claude answers"
+                        : "Then Codex answers"
+                      : "Discuss together"}
                   </button>
-                  {discussionMic && <RecordingLevel active />}
-                  <button
-                    type="button"
-                    title="Send dictated messages and read completed replies aloud"
-                    className={voiceMode ? "selected" : ""}
-                    aria-pressed={voiceMode}
-                    disabled={discussionMic || discussionMicBusy}
-                    onClick={() => setVoiceMode(!voiceMode)}
-                  >
-                    Voice mode
-                  </button>
-                </>
-              )}
-              <button
-                onClick={() => {
-                  setAudioText(
-                    draft ||
-                      active?.messages
-                        .filter((message) => message.role === "assistant")
-                        .at(-1)?.content ||
-                      "",
-                  );
-                  setAudioOpen(true);
-                }}
-              >
-                <Volume2 size={15} />
-                Audio tools
-              </button>
-              {busy && (
+                )}
                 <button
+                  className={"options-toggle" + (optionsOpen ? " selected" : "")}
+                  aria-expanded={optionsOpen}
+                  title="Replies, linked chats, permissions and tools"
+                  onClick={() => setOptionsOpen(!optionsOpen)}
+                >
+                  <SlidersHorizontal size={15} />
+                  Options
+                  {optionsChanged > 0 && (
+                    <span className="options-badge">{optionsChanged}</span>
+                  )}
+                </button>
+              </div>
+              <div className="composer-actions">
+                {composerMode === "chat" && (
+                  <>
+                    {discussionMic && <RecordingLevel active />}
+                    <button
+                      type="button"
+                      className={"icon-only" + (discussionMic ? " selected" : "")}
+                      title={discussionMic ? "Stop recording" : "Dictate a message"}
+                      aria-label={discussionMic ? "Stop recording" : "Dictate a message"}
+                      disabled={discussionMicBusy}
+                      onClick={() => void toggleDiscussionMic()}
+                    >
+                      {discussionMic ? <Square size={15} /> : <Mic size={16} />}
+                    </button>
+                  </>
+                )}
+                {canSteer && (
+                  <button
+                    disabled={!draft.trim() || steering || sending}
+                    onClick={() => void submit("update")}
+                  >
+                    {steering ? "Sending update…" : "Update current task"}
+                  </button>
+                )}
+                {busy && (
+                  <button
+                    onClick={() =>
+                      active && void run("stop_message", { id: active.id })
+                    }
+                  >
+                    <Square size={14} />
+                    Stop session
+                  </button>
+                )}
+                <button
+                  className="primary"
+                  disabled={
+                    composerMode === "chat"
+                      ? !draft.trim() || sending || steering
+                      : !commandInput.trim() || commandBusy
+                  }
                   onClick={() =>
-                    active && void run("stop_message", { id: active.id })
+                    composerMode === "chat" ? void submit("queue") : void runCommand()
                   }
                 >
-                  <Square size={14} />
-                  Stop session
+                  <Send size={16} />
+                  {composerMode !== "chat"
+                    ? "Run command"
+                    : busy
+                      ? "Queue message"
+                      : "Send"}
                 </button>
-              )}
-              <button
-                className="primary"
-                disabled={
-                  composerMode === "chat"
-                    ? !draft.trim() || sending || steering
-                    : !commandInput.trim() || commandBusy
-                }
-                onClick={() =>
-                  composerMode === "chat" ? void submit("queue") : void runCommand()
-                }
-              >
-                <Send size={16} />
-                {composerMode !== "chat"
-                  ? "Run command"
-                  : busy
-                    ? "Queue message"
-                    : "Send"}
-              </button>
+              </div>
             </div>
           </div>
         </main>
