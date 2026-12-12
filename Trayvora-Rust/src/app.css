@@ -322,23 +322,36 @@ textarea {
 .composer-bottom {
   padding: 8px 10px;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: flex-end;
 }
 .composer-main {
-  flex: 1;
+  flex: 1 1 260px;
   min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
+/* In a narrow window the actions move to their own line and wrap there, right-aligned, so
+   "Queue message" and the other buttons are never clipped; Send stays the last, rightmost one. */
 .composer-actions {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 6px;
+}
+.composer-actions > button {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .composer-actions .primary {
   min-width: 92px;
