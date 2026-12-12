@@ -649,6 +649,8 @@ export default function App() {
   const deleted = useRef(new Set<string>());
   const scroll = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const creating = useRef<Promise<{ session: Session; applied: boolean } | null> | null>(null);
+  const savingSettings = useRef(new Set<Promise<unknown>>());
   const replyActions = useRef<ReplyActions>({
     previewHtml: () => undefined,
     openLink: () => undefined,
@@ -1620,7 +1622,10 @@ export default function App() {
     }
   }
 
-  async function linkClaude(chatId: string | null) {
+  function linkClaude(chatId: string | null) {
+    return trackSave(linkClaudeNow(chatId));
+  }
+  async function linkClaudeNow(chatId: string | null) {
     const picker = claudePicker;
     if (!picker || claudeChoiceLock.current || activeId.current !== picker.id)
       return;
@@ -1659,7 +1664,10 @@ export default function App() {
       setDesktopCursor(value.nextCursor ?? null);
     }
   }
-  async function createDesktop() {
+  function createDesktop() {
+    return trackSave(createDesktopNow());
+  }
+  async function createDesktopNow() {
     const id = activeId.current;
     if (!id || desktopCreateLock.current) return;
     const selectedVersion = selectVersion.current;
@@ -1687,7 +1695,10 @@ export default function App() {
       setCreatingDesktop(false);
     }
   }
-  async function linkDesktop(threadId: string | null) {
+  function linkDesktop(threadId: string | null) {
+    return trackSave(linkDesktopNow(threadId));
+  }
+  async function linkDesktopNow(threadId: string | null) {
     if (!active) return;
     const id = active.id;
     const value = await run<Session>("link_desktop_thread", { id, threadId });
@@ -1935,7 +1946,27 @@ export default function App() {
   );
 
   // A new discussion carrying the model and effort picked before it existed.
-  async function createDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
+  // One creation at a time: the chat pickers, Claude's permissions and the first send all wait
+  // for the same new discussion instead of each making their own.
+  function createDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
+    creating.current ??= makeDiscussion().finally(() => {
+      creating.current = null;
+    });
+    return creating.current;
+  }
+  // Settings saves still running (permissions, models, linked chats); a send waits for them so
+  // its request uses what the user picked just before.
+  function trackSave<T>(save: Promise<T>): Promise<T> {
+    savingSettings.current.add(save);
+    void save.finally(() => savingSettings.current.delete(save));
+    return save;
+  }
+  async function settingsSaved() {
+    while (creating.current || savingSettings.current.size) {
+      await Promise.allSettled([creating.current, ...savingSettings.current]);
+    }
+  }
+  async function makeDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
     const created = await run<Session>("create_session", { parent: null });
     if (!created) return null;
     const options = pendingOptions;
@@ -1965,23 +1996,30 @@ export default function App() {
   // Chat pickers need a discussion; make one without clearing the composer.
   async function ensureDiscussion(): Promise<string | null> {
     if (activeId.current) return activeId.current;
-    const version = ++selectVersion.current;
+    // Joining a creation already under way (a send) must not cancel that send's view update.
+    const version = creating.current ? selectVersion.current : ++selectVersion.current;
     const made = await createDiscussion();
     if (!made) return null;
     upsert(made.session);
     if (version !== selectVersion.current) return null;
-    activeId.current = made.session.id;
-    setActive(made.session);
+    if (activeId.current !== made.session.id) {
+      activeId.current = made.session.id;
+      setActive(made.session);
+    }
     return made.applied ? made.session.id : null;
   }
-  async function setClaudePermissions(mode: string) {
-    const id = await ensureDiscussion();
-    if (!id) return;
-    const updated = await run<Session>("set_claude_permissions", { id, mode });
-    if (updated) {
-      upsert(updated);
-      if (activeId.current === updated.id) setActive(updated);
-    }
+  function setClaudePermissions(mode: string) {
+    return trackSave(
+      (async () => {
+        const id = await ensureDiscussion();
+        if (!id) return;
+        const updated = await run<Session>("set_claude_permissions", { id, mode });
+        if (updated) {
+          upsert(updated);
+          if (activeId.current === updated.id) setActive(updated);
+        }
+      })(),
+    );
   }
 
   async function submit(intent: "automatic" | "queue" | "update") {
@@ -2002,9 +2040,14 @@ export default function App() {
     setSteerStatus("");
     try {
       await flushDraft();
-      let roomId = room?.id;
-      if (!room && intent !== "update" && Object.values(pendingOptions).some(Boolean)) {
-        // Create the discussion first so its first request already uses the picked model.
+      // A discussion being created or settings being saved (Claude's permissions picked just
+      // before Send, for example) finish first, so the message goes where they were saved.
+      await settingsSaved();
+      if (selectVersion.current !== selectedVersion) return;
+      let roomId = room?.id ?? activeId.current ?? undefined;
+      if (!roomId && intent !== "update") {
+        // Create the discussion first (through the shared creation) so its first request
+        // already uses the picked model.
         const made = await createDiscussion();
         if (!made) return;
         roomId = made.session.id;
@@ -2757,7 +2800,13 @@ export default function App() {
   );
   // Each picker sends only its own value, so quick model and effort changes cannot overwrite
   // each other; the backend keeps whatever is not sent.
-  async function saveAgentOptions(
+  function saveAgentOptions(
+    command: "set_claude_options" | "set_codex_options",
+    values: { model?: string; effort?: string },
+  ) {
+    return trackSave(saveAgentOptionsNow(command, values));
+  }
+  async function saveAgentOptionsNow(
     command: "set_claude_options" | "set_codex_options",
     values: { model?: string; effort?: string },
   ) {
