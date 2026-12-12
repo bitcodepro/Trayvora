@@ -3882,7 +3882,6 @@ export default function App() {
                 {agent === "claude" && claudeEffortSelect}
                 {agent !== "both" && (
                   <select
-                    disabled={!active}
                     aria-label="Response routing"
                     title="Who answers after this reply"
                     value={nextRecipient}
@@ -3903,7 +3902,6 @@ export default function App() {
                 )}
                 {agent !== "both" && nextRecipient === "discuss" && (
                   <input
-                    disabled={!active}
                     aria-label="Discussion rounds"
                     title="Discussion rounds"
                     className="rounds-input"
