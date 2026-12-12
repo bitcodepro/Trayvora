@@ -18,9 +18,6 @@ pub struct ProviderRequest {
     /// Image files passed to `codex exec --image`. Not sent over IPC.
     #[serde(skip)]
     pub images: Vec<std::path::PathBuf>,
-    /// The configured `revqora.exe` for a Git request routed to the Revqora MCP server. Not sent over IPC.
-    #[serde(skip)]
-    pub revqora: Option<std::path::PathBuf>,
 }
 
 /// Config overrides for Trayvora's own `codex exec` runs (C# CodexSession and AppServerConnection).
@@ -70,12 +67,6 @@ fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
     {
         args.push("-c".into());
         args.push(format!("model_reasoning_effort=\"{effort}\"").into());
-    }
-    if let Some(revqora) = &request.revqora {
-        for value in crate::revqora::config_overrides(revqora) {
-            args.push("-c".into());
-            args.push(value.into());
-        }
     }
     for image in &request.images {
         // `--image` accepts several comma-separated values; the `=` form binds exactly one path.
@@ -552,7 +543,6 @@ mod tests {
                 model: None,
                 effort: None,
                 images: vec![],
-                revqora: None,
             },
             receiver,
             |_| panic!("No event expected before dispatch"),
@@ -573,7 +563,6 @@ mod tests {
             model: Some("gpt-test".into()),
             effort: None,
             images,
-            revqora: None,
         }
     }
 
@@ -670,27 +659,6 @@ mod tests {
             let last_disable = args.iter().rposition(|arg| arg == "--disable").unwrap();
             assert!(resume.is_none_or(|resume| last_disable < resume));
         }
-    }
-
-    #[test]
-    fn exec_starts_revqora_only_when_a_request_is_routed_to_it() {
-        let plain = strings(exec_args(&request(None, vec![])));
-        assert!(!plain.iter().any(|arg| arg.contains("revqora")));
-        let mut routed = request(Some("thread-1"), vec![]);
-        routed.revqora = Some(std::path::PathBuf::from(r"E:\tools\revqora.exe"));
-        let args = strings(exec_args(&routed));
-        let overrides: Vec<_> = args
-            .windows(2)
-            .filter(|pair| pair[0] == "-c" && pair[1].starts_with("mcp_servers.revqora."))
-            .map(|pair| pair[1].clone())
-            .collect();
-        assert_eq!(
-            overrides,
-            crate::revqora::config_overrides(std::path::Path::new(r"E:\tools\revqora.exe"))
-        );
-        let resume = args.iter().position(|arg| arg == "resume").unwrap();
-        let last_override = args.iter().rposition(|arg| arg.starts_with("mcp_servers.")).unwrap();
-        assert!(last_override < resume);
     }
 
     #[test]

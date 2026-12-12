@@ -41,7 +41,6 @@ import ShellPreferences, { LegacyStartupNotice } from "./ShellPreferences";
 import WorkLog, { type AgentActivity } from "./WorkLog";
 import VoiceCaptureSettings from "./VoiceCaptureSettings";
 import RoutingPhraseSettings from "./RoutingPhraseSettings";
-import CodexRouteSelect, { type CodexRoute } from "./CodexRouteSelect";
 import PlaybackSettings from "./PlaybackSettings";
 import PortableUpdateDialog from "./PortableUpdateDialog";
 import AppearanceSettings, {
@@ -218,7 +217,7 @@ type FilePreview = {
 // A settings save: the discussion it was for, and whether the backend kept it.
 type SaveResult = { id: string; ok: boolean } | undefined;
 const SETTINGS_NOT_SAVED =
-  "A settings change was not saved, so the message was not sent. Check the discussion's settings and send again.";
+  "A settings change was not saved, so the message was not sent. Save it again, or send with the previous settings.";
 
 type ReplyActions = {
   previewHtml: (sessionId: string, source: string) => void | Promise<void>;
@@ -426,7 +425,6 @@ export default function App() {
     "reply" | "relay" | "discuss"
   >("reply");
   const [discussionRounds, setDiscussionRounds] = useState(5);
-  const [codexRoute, setCodexRoute] = useState<CodexRoute>("auto");
   // Models the Codex profile of the open discussion offers; null until Codex answers (or when
   // it is unavailable). Reloaded per discussion, since a linked Desktop chat may use its own.
   const [codexModels, setCodexModels] = useState<CodexModel[] | null>(null);
@@ -473,6 +471,8 @@ export default function App() {
         if (codexModelsKey.current === key) codexModelsKey.current = null;
       });
   }
+  // A stopped send belongs to its discussion; Send there shows it again while it still applies.
+  useEffect(() => setBlockedSend(null), [active?.id]);
   useEffect(() => {
     if (agent !== "claude" || nextRecipient !== "reply") loadCodexModels();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -620,7 +620,7 @@ export default function App() {
   const [batchIndex, setBatchIndex] = useState<number | null>(null);
   const batchProcessing = useRef(false);
   const [voiceMode, setVoiceMode] = useState(false);
-  // The composer's Options panel: other agent's model, Git questions and tools.
+  // The composer's Options panel: other agent's model and tools.
   const [optionsOpen, setOptionsOpen] = useState(
     () => localStorage.getItem("trayvora.composerOptions") === "open",
   );
@@ -674,6 +674,12 @@ export default function App() {
   const creating = useRef<Promise<{ session: Session; applied: boolean } | null> | null>(null);
   const savingSettings = useRef(new Set<Promise<unknown>>());
   const unsavedSettings = useRef(new Map<string, Set<string>>());
+  // A send stopped by a refused settings change: shown until that setting is saved, or the user
+  // chooses to send with the previous settings.
+  const [blockedSend, setBlockedSend] = useState<{
+    targets: string[];
+    intent: "automatic" | "queue";
+  } | null>(null);
   const replyActions = useRef<ReplyActions>({
     previewHtml: () => undefined,
     openLink: () => undefined,
@@ -1999,6 +2005,11 @@ export default function App() {
           else kinds.add(kind);
           if (kinds.size) unsavedSettings.current.set(result.id, kinds);
           else unsavedSettings.current.delete(result.id);
+          setBlockedSend((blocked) =>
+            blocked?.targets.some((target) => unsavedSettings.current.has(target))
+              ? blocked
+              : null,
+          );
         }
         return result;
       });
@@ -2070,6 +2081,14 @@ export default function App() {
     );
   }
 
+  function sendWithPreviousSettings() {
+    const blocked = blockedSend;
+    if (!blocked) return;
+    for (const target of blocked.targets) unsavedSettings.current.delete(target);
+    setBlockedSend(null);
+    void submit(blocked.intent);
+  }
+
   async function submit(intent: "automatic" | "queue" | "update") {
     const text = draft.trim();
     if (!text || sending || steering) return;
@@ -2079,7 +2098,6 @@ export default function App() {
     const delivery = {
       next: nextRecipient,
       rounds: discussionRounds,
-      ...(agent === "codex" ? { route: codexRoute } : {}),
     };
     const expectedDelivery = activeLane?.deliveryId;
     const eventVersion = room ? (eventVersions.current.get(room.id) ?? 0) : 0;
@@ -2097,9 +2115,9 @@ export default function App() {
         // A refused settings change (Claude's permissions, a linked chat, a model) would
         // otherwise send with the old setting; stop once, keep the draft and say why.
         const targets = [roomId ?? "", ...(room ? [] : [""])];
+        // The block stays until the setting is saved or the user sends with the previous ones.
         if (targets.some((target) => unsavedSettings.current.has(target))) {
-          for (const target of targets) unsavedSettings.current.delete(target);
-          setError(SETTINGS_NOT_SAVED);
+          setBlockedSend({ targets, intent });
           return;
         }
       }
@@ -2899,10 +2917,7 @@ export default function App() {
   // Claude also answers after a relay or a shared discussion, so its settings matter then too.
   const usesCodex = agent !== "claude" || nextRecipient !== "reply";
   const usesClaude = agent !== "codex" || nextRecipient !== "reply";
-  const optionsChanged = [
-    agent === "codex" && codexRoute !== "auto",
-    voiceMode,
-  ].filter(Boolean).length;
+  const optionsChanged = [voiceMode].filter(Boolean).length;
   const codexModelSelect = (
     <select
       aria-label="Codex model"
@@ -3888,6 +3903,14 @@ export default function App() {
                 {steerStatus}
               </p>
             )}
+            {blockedSend && (
+              <div role="alert" className="settings-blocked">
+                <span>{SETTINGS_NOT_SAVED}</span>
+                <button type="button" onClick={() => sendWithPreviousSettings()}>
+                  Send with the previous settings
+                </button>
+              </div>
+            )}
             {active && (
               <div className="queue-controls">
                 <button
@@ -4032,14 +4055,6 @@ export default function App() {
             )}
             {optionsOpen && (
               <div className="composer-options" role="group" aria-label="Message options">
-                {agent === "codex" &&
-                  !active?.desktopDraft &&
-                  !active?.providerSessions?.["codex-desktop"] && (
-                    <div className="composer-field">
-                      <span>Git questions</span>
-                      <CodexRouteSelect value={codexRoute} onChange={setCodexRoute} />
-                    </div>
-                  )}
                 {usesCodex && agent !== "codex" && (
                   <div className="composer-field">
                     <span>{agent === "both" ? "Codex effort" : "Codex model"}</span>
@@ -4178,7 +4193,7 @@ export default function App() {
                 <button
                   className={"options-toggle" + (optionsOpen ? " selected" : "")}
                   aria-expanded={optionsOpen}
-                  title="Models, Git questions and tools"
+                  title="Models and tools"
                   onClick={() => setOptionsOpen(!optionsOpen)}
                 >
                   <SlidersHorizontal size={15} />

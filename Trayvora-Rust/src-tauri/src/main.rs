@@ -66,8 +66,6 @@ mod queue;
 mod queue_runtime;
 mod reconciliation;
 mod request_history;
-mod request_routing;
-mod revqora;
 mod secret;
 mod shared_explorer;
 mod shell_settings;

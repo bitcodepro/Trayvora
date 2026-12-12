@@ -308,50 +308,24 @@ impl RequestHistory {
         Ok(())
     }
 
-    /// The last completed direct (local Git) results of a chat, oldest first, as JSON.
-    pub fn recent_local_results(&self, chat: &str) -> Result<String, String> {
-        let mut items = self.with(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT substr(prompt, 1, 400), substr(answer, 1, 1200) FROM requests
-                 WHERE chat_id = ?1 AND local_git = 1 AND status = 'Completed'
-                 ORDER BY rowid DESC LIMIT 6;",
-            )?;
-            let rows = statement.query_map(params![chat], |row| {
-                Ok(serde_json::json!({"Question": row.get::<_, String>(0)?, "Answer": row.get::<_, String>(1)?}))
-            })?;
-            let items = rows.collect::<rusqlite::Result<Vec<_>>>();
-            items
-        })?;
-        items.reverse();
-        Ok(if items.is_empty() {
-            String::new()
-        } else {
-            serde_json::Value::Array(items).to_string()
-        })
-    }
-
-    pub fn start(
-        &self,
-        prompt: &str,
-        chat: Option<&str>,
-        local_git: bool,
-    ) -> Result<String, String> {
-        self.start_message(prompt, chat, local_git, None)
+    pub fn start(&self, prompt: &str, chat: Option<&str>) -> Result<String, String> {
+        self.start_message(prompt, chat, None)
     }
 
     pub fn start_message(
         &self,
         prompt: &str,
         chat: Option<&str>,
-        local_git: bool,
         message: Option<&str>,
     ) -> Result<String, String> {
         let id = Uuid::new_v4().to_string();
+        // The local_git column stays for databases and Classic imports that have it; new requests
+        // never use the removed direct Git route.
         self.with(|connection| {
             connection.execute(
-                "INSERT INTO requests (id, started_ms, status, prompt, answer, chat_id, local_git, message_id)
-                 VALUES (?1, ?2, 'Running', ?3, '', ?4, ?5, ?6);",
-                params![id, now(), prompt, chat, local_git, message],
+                "INSERT INTO requests (id, started_ms, status, prompt, answer, chat_id, message_id)
+                 VALUES (?1, ?2, 'Running', ?3, '', ?4, ?5);",
+                params![id, now(), prompt, chat, message],
             )?;
             Ok(())
         })?;
@@ -643,7 +617,7 @@ pub(crate) fn begin(engine: &Engine, session_id: &str, entry_id: &str) -> Option
             .ok_or("The request message is missing.")?;
         let history = shared(&engine.data_root)?;
         history.name_conversation(&session.id, &session.title)?;
-        history.start_message(&post.content, Some(&session.id), false, Some(&post.id))
+        history.start_message(&post.content, Some(&session.id), Some(&post.id))
     })();
     result
         .map_err(|error| {
@@ -778,7 +752,7 @@ mod tests {
             let id;
             {
                 let history = RequestHistory::new(folder.path());
-                id = history.start("Питання\nрядок", None, false).unwrap();
+                id = history.start("Питання\nрядок", None).unwrap();
                 assert_eq!(history.recent(None).unwrap()[0].status, Status::Running);
                 history
                     .finish(
@@ -844,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn reopens_the_selected_chat_and_keeps_direct_results_in_their_own_chat() {
+    fn reopens_the_selected_chat_and_keeps_requests_in_their_own_chat() {
         let folder = folder();
         let chat = Uuid::new_v4().to_string();
         let first = Uuid::nil().to_string();
@@ -854,15 +828,15 @@ mod tests {
             history.add_conversation(&chat, "Chat 2").unwrap();
             history.select_conversation(&chat).unwrap();
             assert!(history.select_conversation("missing").is_err());
-            let request = history.start("Which branch?", Some(&chat), true).unwrap();
+            let request = history.start("Which branch?", Some(&chat)).unwrap();
             history
                 .finish(&request, Status::Completed, "topic-branch", None, "")
                 .unwrap();
             history
-                .start("What does it do?", Some(&chat), false)
+                .start("What does it do?", Some(&chat))
                 .unwrap();
             history
-                .start("Private to the first chat", Some(&first), false)
+                .start("Private to the first chat", Some(&first))
                 .unwrap();
         }
         let reopened = RequestHistory::new(folder.path());
@@ -876,11 +850,6 @@ mod tests {
         assert!(all
             .iter()
             .any(|row| row.chat_title.as_deref() == Some("Chat 2")));
-        assert!(reopened
-            .recent_local_results(&chat)
-            .unwrap()
-            .contains("topic-branch"));
-        assert!(reopened.recent_local_results(&first).unwrap().is_empty());
     }
 
     #[test]
@@ -889,7 +858,7 @@ mod tests {
         let id;
         {
             let first = RequestHistory::new(folder.path());
-            id = first.start("Pending", None, false).unwrap();
+            id = first.start("Pending", None).unwrap();
             #[cfg(windows)]
             {
                 let second = RequestHistory::new(folder.path());
@@ -914,13 +883,13 @@ mod tests {
         let history = RequestHistory::new(folder.path());
         for index in 0..205 {
             let id = history
-                .start(&format!("q{index}"), Some("a"), false)
+                .start(&format!("q{index}"), Some("a"))
                 .unwrap();
             history
                 .finish(&id, Status::Completed, "", None, "")
                 .unwrap();
         }
-        let other = history.start("other", Some("b"), false).unwrap();
+        let other = history.start("other", Some("b")).unwrap();
         history
             .finish(&other, Status::Completed, "", None, "")
             .unwrap();
@@ -968,7 +937,7 @@ mod tests {
         let (chat, done, running) = classic_folder_v3(classic.path());
         let history = RequestHistory::new(data.path().join("history"));
         let own = history
-            .start("Rust request", Some("rust-chat"), false)
+            .start("Rust request", Some("rust-chat"))
             .unwrap();
         let imported = history.import_classic(classic.path()).unwrap();
         assert_eq!(
