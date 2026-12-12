@@ -84,7 +84,7 @@ export default function PlaybackSettings() {
     settings.outputDevice &&
     !outputs.some((device) => device.name === settings.outputDevice);
   return (
-    <section aria-label="Playback output settings">
+    <section className="playback-settings" aria-label="Playback output settings">
       <h3>Playback output</h3>
       <label>
         Windows playback language

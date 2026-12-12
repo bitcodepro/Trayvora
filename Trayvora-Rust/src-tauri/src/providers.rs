@@ -353,6 +353,15 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
     if specified.is_absolute() {
         candidates.push(specified.to_path_buf());
     } else {
+        // As in Trayvora Classic, VOICEAGENT_CODEX_EXE names codex.exe ahead of PATH.
+        if !claude {
+            if let Some(configured) = std::env::var_os("VOICEAGENT_CODEX_EXE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                candidates.push(configured);
+            }
+        }
         if let Some(path) = std::env::var_os("PATH") {
             for directory in std::env::split_paths(&path).filter(|entry| entry.is_absolute()) {
                 candidates.push(directory.join(executable));
@@ -374,6 +383,13 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
                 // Claude Desktop bundles Claude Code under its own app data folder.
                 candidates.extend(desktop_bundled_claude(
                     &home.join("AppData").join("Local").join("Claude-Data"),
+                ));
+            }
+            if !claude && home.is_absolute() {
+                // Like Trayvora Classic: the Codex app's own codex.exe, then the VS Code extension's.
+                candidates.extend(codex_app_executables(installed_codex_apps()));
+                candidates.extend(vscode_codex_executables(
+                    &home.join(".vscode").join("extensions"),
                 ));
             }
         }
@@ -458,6 +474,114 @@ pub(crate) fn desktop_bundled_claude(root: &std::path::Path) -> Vec<std::path::P
         .collect()
 }
 
+/// codex.exe inside installed Codex app packages (`OpenAI.Codex_<version>_…`), newest first.
+fn codex_app_executables(packages: Vec<(String, std::path::PathBuf)>) -> Vec<std::path::PathBuf> {
+    let mut versions = packages
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let version = bundled_version(name.split('_').nth(1)?)?;
+            Some((version, folder))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .map(|(_, folder)| folder.join("app").join("resources").join("codex.exe"))
+        .collect()
+}
+
+/// codex.exe bundled with the Codex extension for VS Code (`openai.chatgpt-<version>-…`), newest
+/// first.
+fn vscode_codex_executables(extensions: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut versions = std::fs::read_dir(extensions)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("openai.chatgpt-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(bundled_version)?;
+            Some((version, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .map(|(_, folder)| folder.join("bin").join("windows-x86_64").join("codex.exe"))
+        .collect()
+}
+
+/// Installed Codex app packages and their folders, from the current user's package repository
+/// (C# PortableEnvironment.CodexAppCandidates).
+#[cfg(windows)]
+fn installed_codex_apps() -> Vec<(String, std::path::PathBuf)> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, RRF_RT_REG_SZ,
+    };
+    const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut key: HKEY = null_mut();
+    let path = wide(PACKAGES);
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return Vec::new();
+    }
+    let value = wide("PackageRootFolder");
+    let mut packages = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 512];
+        let mut length = name.len() as u32;
+        let listed = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                name.as_mut_ptr(),
+                &mut length,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if listed != 0 {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name[..length as usize]);
+        if !name.to_ascii_lowercase().starts_with("openai.codex_") {
+            continue;
+        }
+        let mut folder = [0u16; 1024];
+        let mut bytes = std::mem::size_of_val(&folder) as u32;
+        let subkey = wide(&name);
+        let read = unsafe {
+            RegGetValueW(
+                key,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                folder.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if read == 0 {
+            let size = (bytes as usize / 2).saturating_sub(1);
+            packages.push((name, std::path::PathBuf::from(String::from_utf16_lossy(&folder[..size]))));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    packages
+}
+
+#[cfg(not(windows))]
+fn installed_codex_apps() -> Vec<(String, std::path::PathBuf)> {
+    Vec::new()
+}
+
 fn completed_codex_message(value: &Value) -> Option<&str> {
     if value.get("type")?.as_str()? != "item.completed" {
         return None;
@@ -475,6 +599,41 @@ pub(crate) fn provider_failed(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_codex_in_the_codex_app_and_the_vs_code_extension_newest_first() {
+        let apps = super::codex_app_executables(vec![
+            ("OpenAI.Codex_26.1111.5.0_x64__abc".into(), "old".into()),
+            ("OpenAI.Codex_26.1209.2770.0_x64__abc".into(), "new".into()),
+            ("OpenAI.Codex_broken".into(), "broken".into()),
+        ]);
+        let resources = std::path::Path::new("app").join("resources").join("codex.exe");
+        assert_eq!(
+            apps,
+            vec![
+                std::path::Path::new("new").join(&resources),
+                std::path::Path::new("old").join(&resources)
+            ]
+        );
+        let extensions = tempfile::tempdir().unwrap();
+        for name in [
+            "openai.chatgpt-26.1106.51428-win32-x64",
+            "openai.chatgpt-26.212.1-win32-x64",
+            "openai.chatgpt-latest",
+            "other.extension-99.0.0",
+        ] {
+            std::fs::create_dir(extensions.path().join(name)).unwrap();
+        }
+        let found = super::vscode_codex_executables(extensions.path());
+        let bundled = std::path::Path::new("bin").join("windows-x86_64").join("codex.exe");
+        assert_eq!(
+            found,
+            vec![
+                extensions.path().join("openai.chatgpt-26.1106.51428-win32-x64").join(&bundled),
+                extensions.path().join("openai.chatgpt-26.212.1-win32-x64").join(&bundled)
+            ]
+        );
+    }
+
     use super::*;
     use serde_json::json;
     #[test]

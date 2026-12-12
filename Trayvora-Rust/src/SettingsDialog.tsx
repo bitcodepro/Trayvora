@@ -33,9 +33,9 @@ export interface SettingsDialogProps {
 const definitions = [
   {
     id: "general",
-    label: "API & questions",
+    label: "General",
     icon: Settings2,
-    description: "Manage the OpenAI key shared by voice and questions.",
+    description: "Notifications, startup, language, import and the OpenAI key.",
   },
   {
     id: "appearance",

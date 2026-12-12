@@ -55,6 +55,17 @@ select {
   border-radius: 6px;
   padding: 9px;
 }
+/* Boxes keep their own size; the text field rule above would stretch them across the row. */
+input[type="checkbox"],
+input[type="radio"] {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 .app {
   height: 100%;
   display: flex;

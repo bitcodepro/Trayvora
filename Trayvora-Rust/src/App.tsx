@@ -5320,7 +5320,7 @@ export default function App() {
                   ["stopAudio", "Stop audio", "Ctrl+Alt+Shift+S"],
                 ] as const
               ).map(([key, label, example]) => (
-                <label key={key}>
+                <label key={key} className="settings-row">
                   {label}
                   <input
                     key={shortcuts[key] ?? ""}
@@ -5340,6 +5340,59 @@ export default function App() {
           }
           agentAccounts={
             <>
+              <AccountReadiness
+                accounts={accounts}
+                onRefresh={(agent) => void checkAccounts(agent, true)}
+                onSignIn={(agent) => void signInAccount(agent)}
+                onCancel={(agent) => void cancelAccountLogin(agent)}
+                onSignOut={(agent) => void signOutAccount(agent)}
+                signingOut={signingOut}
+                signingIn={Object.fromEntries(
+                  accountLogin
+                    .filter((item) => item.scope === readinessScope)
+                    .map((item) => [item.agent, true]),
+                )}
+                error={readinessError}
+              />
+              <h3>Agent executables</h3>
+              <p className="subtle">
+                Leave a path empty to discover the installed CLI.
+              </p>
+              <label>
+                Codex
+                <input
+                  placeholder="Found automatically"
+                  defaultValue={settings.codexPath ?? ""}
+                  onBlur={(e) =>
+                    void save({ ...settings, codexPath: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Claude Code
+                <input
+                  placeholder="Found automatically"
+                  defaultValue={settings.claudePath ?? ""}
+                  onBlur={(e) =>
+                    void save({ ...settings, claudePath: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Claude profile directory
+                <input
+                  key={settings.claudeProfile ?? ""}
+                  defaultValue={settings.claudeProfile ?? ""}
+                  placeholder="Use the installed Claude profile"
+                  onBlur={(event) =>
+                    void save({
+                      ...settings,
+                      claudeProfile: event.currentTarget.value.trim() || null,
+                    })
+                  }
+                />
+              </label>
+              <h3>VS Code</h3>
               <label>
                 <input
                   type="checkbox"
@@ -5371,56 +5424,6 @@ export default function App() {
               >
                 Export VS Code extension…
               </button>
-              <AccountReadiness
-                accounts={accounts}
-                onRefresh={(agent) => void checkAccounts(agent, true)}
-                onSignIn={(agent) => void signInAccount(agent)}
-                onCancel={(agent) => void cancelAccountLogin(agent)}
-                onSignOut={(agent) => void signOutAccount(agent)}
-                signingOut={signingOut}
-                signingIn={Object.fromEntries(
-                  accountLogin
-                    .filter((item) => item.scope === readinessScope)
-                    .map((item) => [item.agent, true]),
-                )}
-                error={readinessError}
-              />
-              <h3>Agent executables</h3>
-              <p className="subtle">
-                Leave a path empty to discover the installed CLI.
-              </p>
-              <label>
-                Codex
-                <input
-                  defaultValue={settings.codexPath ?? ""}
-                  onBlur={(e) =>
-                    void save({ ...settings, codexPath: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Claude Code
-                <input
-                  defaultValue={settings.claudePath ?? ""}
-                  onBlur={(e) =>
-                    void save({ ...settings, claudePath: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Claude profile directory
-                <input
-                  key={settings.claudeProfile ?? ""}
-                  defaultValue={settings.claudeProfile ?? ""}
-                  placeholder="Use the installed Claude profile"
-                  onBlur={(event) =>
-                    void save({
-                      ...settings,
-                      claudeProfile: event.currentTarget.value.trim() || null,
-                    })
-                  }
-                />
-              </label>
             </>
           }
           audio={
@@ -5588,27 +5591,6 @@ export default function App() {
                 />
                 Allow appearance changes from MCP
               </label>
-              <button
-                onClick={() =>
-                  void run<string>("get_mcp_config").then(
-                    (value) => value && setMcpConfig(value),
-                  )
-                }
-              >
-                Show MCP configuration
-              </button>
-              {mcpConfig && (
-                <>
-                  <pre className="mcp-config">{mcpConfig}</pre>
-                  <button
-                    onClick={() =>
-                      void navigator.clipboard.writeText(mcpConfig)
-                    }
-                  >
-                    Copy configuration
-                  </button>
-                </>
-              )}
               <label>
                 <input
                   type="checkbox"
@@ -5622,6 +5604,31 @@ export default function App() {
                 />
                 Allow audio requests from MCP
               </label>
+              <h3>Configuration</h3>
+              <p className="subtle">
+                Add this server to an MCP client to let it reach Trayvora.
+              </p>
+              <div className="bar">
+                <button
+                  onClick={() =>
+                    void run<string>("get_mcp_config").then(
+                      (value) => value && setMcpConfig(value),
+                    )
+                  }
+                >
+                  Show MCP configuration
+                </button>
+                {mcpConfig && (
+                  <button
+                    onClick={() =>
+                      void navigator.clipboard.writeText(mcpConfig)
+                    }
+                  >
+                    Copy configuration
+                  </button>
+                )}
+              </div>
+              {mcpConfig && <pre className="mcp-config">{mcpConfig}</pre>}
             </>
           }
         />

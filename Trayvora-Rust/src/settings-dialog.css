@@ -168,11 +168,47 @@
   color: var(--text-dim);
   font-size: var(--fs-sm);
 }
-.settings-dialog-fields > label:has(> input[type="checkbox"]) {
+.settings-dialog-fields > label:has(> input[type="checkbox"]),
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > label:has(> input[type="checkbox"]) {
   flex-direction: row;
-  align-items: center;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--text);
+  font-size: var(--fs);
+  line-height: 1.4;
+  cursor: pointer;
 }
-.settings-dialog-fields input:not([type="checkbox"]):not([type="range"]),
+.settings-dialog-fields > label > input[type="checkbox"],
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > label > input[type="checkbox"] {
+  margin-top: 2px;
+}
+/* Sections inside a settings page (Interface, imports) lay out like the page itself. */
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+}
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > h3 {
+  margin: 12px 0 0;
+  font-size: var(--fs);
+  font-weight: 600;
+}
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > label {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > p {
+  margin: 0;
+  color: var(--text-faint);
+  line-height: 1.6;
+  font-size: var(--fs-sm);
+}
+.settings-dialog-fields input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 .settings-dialog-fields select,
 .settings-dialog-fields textarea {
   box-sizing: border-box;
@@ -192,10 +228,50 @@
   line-height: 1.6;
   font-size: var(--fs-sm);
 }
-.settings-dialog-fields > button {
+.settings-dialog-fields > button,
+.settings-dialog-fields > :is(.shell-preferences, .settings-import, .playback-settings) > button {
   align-self: flex-start;
 }
+/* Plain buttons on settings pages look like buttons, not text (components with their own
+   button classes keep their style). */
+:where(.settings-dialog-fields) button:not([class]) {
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+}
+:where(.settings-dialog-fields) button:not([class]):hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+/* One setting per line: the name on the left, a compact field on the right (shortcuts). */
+.settings-dialog-fields > label.settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 260px);
+  align-items: center;
+  gap: 16px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--fs);
+}
+.settings-dialog-fields > label.settings-row:last-child {
+  border-bottom: 0;
+}
+/* The Whisper model cards sit inside the voice capture section, whose labels stack. */
+.voice-capture-settings .whisper-model > label {
+  flex-direction: row;
+  align-items: center;
+}
+.voice-capture-settings .whisper-model-state {
+  align-self: center;
+  padding-left: 24px;
+}
 @media (max-width: 660px) {
+  .settings-dialog-fields > label.settings-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
   .settings-dialog-backdrop {
     padding: 8px;
   }
