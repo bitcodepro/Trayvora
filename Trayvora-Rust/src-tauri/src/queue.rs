@@ -134,6 +134,9 @@ impl Entry {
         if self.text.trim().is_empty() || !within_typed_limit(&self.text) {
             return Err("Queued text is empty or too large.".into());
         }
+        if self.delivery.held_for_removed_route() {
+            return Err(collaboration::LEGACY_ROUTE_HELD.into());
+        }
         Ok(())
     }
 }
@@ -227,6 +230,22 @@ mod tests {
         entries[0].touches = vec!["claude".into()];
         assert!(entries[0].validate().is_err());
         assert!(select_ready(&entries, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_message_queued_for_direct_git_by_an_older_build_is_not_dispatched() {
+        let mut saved = serde_json::to_value(entry("codex")).unwrap();
+        saved["delivery"] = serde_json::json!({"next":"reply","route":"local-git"});
+        let entries = [serde_json::from_value::<Entry>(saved).unwrap()];
+        assert_eq!(
+            entries[0].validate().unwrap_err(),
+            collaboration::LEGACY_ROUTE_HELD
+        );
+        assert!(select_ready(&entries, &[]).is_empty());
+        // Restored to the composer, the user's new choice is sent normally.
+        let mut draft = Draft::from(&entries[0]);
+        draft.delivery = draft.delivery.without_removed_route();
+        assert!(!draft.delivery.held_for_removed_route());
     }
 
     #[test]

@@ -1991,8 +1991,13 @@ export default function App() {
   // Settings saves still running (permissions, models, linked chats); a send waits for them so
   // its request uses what the user picked just before.
   // Each save reports its discussion and whether the backend kept it; a refused save is
-  // remembered until the same setting is saved, and stops the next send there.
-  function trackSave(kind: string, save: Promise<SaveResult>): Promise<SaveResult> {
+  // remembered until the same setting is saved, and stops the next send there. `kind` names each
+  // setting the save carries, so saving one setting never clears another one's refusal.
+  function trackSave(
+    kind: string | string[],
+    save: Promise<SaveResult>,
+  ): Promise<SaveResult> {
+    const settingKinds = typeof kind === "string" ? [kind] : kind;
     const tracked = save
       .catch((reason) => {
         setError(String(reason));
@@ -2001,8 +2006,9 @@ export default function App() {
       .then((result) => {
         if (result) {
           const kinds = unsavedSettings.current.get(result.id) ?? new Set<string>();
-          if (result.ok) kinds.delete(kind);
-          else kinds.add(kind);
+          for (const settingKind of settingKinds)
+            if (result.ok) kinds.delete(settingKind);
+            else kinds.add(settingKind);
           if (kinds.size) unsavedSettings.current.set(result.id, kinds);
           else unsavedSettings.current.delete(result.id);
           setBlockedSend((blocked) =>
@@ -2880,7 +2886,15 @@ export default function App() {
     command: "set_claude_options" | "set_codex_options",
     values: { model?: string; effort?: string },
   ) {
-    return trackSave(command, saveAgentOptionsNow(command, values));
+    // The model and the reasoning effort are separate settings: a saved effort must not release
+    // a send that a refused model save stopped.
+    const fields = (["model", "effort"] as const).filter(
+      (field) => values[field] !== undefined,
+    );
+    return trackSave(
+      fields.map((field) => `${command}:${field}`),
+      saveAgentOptionsNow(command, values),
+    );
   }
   async function saveAgentOptionsNow(
     command: "set_claude_options" | "set_codex_options",

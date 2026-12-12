@@ -40,9 +40,38 @@ pub enum Next {
 pub struct Delivery {
     next: Next,
     rounds: Option<u8>,
+    /// A Direct Git or Revqora MCP choice saved by an older build, before Git routing was removed.
+    /// Such a message must not reach an agent it was never meant for, so it is kept (and saved
+    /// back) until the user chooses the recipient again. Automatic and plain Codex choices are
+    /// dropped: those messages went to Codex anyway.
+    #[serde(
+        rename = "route",
+        deserialize_with = "legacy_route",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_route: Option<String>,
+}
+
+/// Shown on a queued message that an older build would have answered with Direct Git or Revqora.
+pub const LEGACY_ROUTE_HELD: &str = "This message was queued for Direct Git or Revqora MCP, which Trayvora no longer runs, so it was not sent. Use Retry unsent to choose who receives it.";
+
+fn legacy_route<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let route = Option::<String>::deserialize(input)?;
+    Ok(route.filter(|route| matches!(route.as_str(), "local-git" | "app-mcp")))
 }
 
 impl Delivery {
+    /// True for a message an older build would have answered without the chosen agent.
+    pub(crate) fn held_for_removed_route(&self) -> bool {
+        self.legacy_route.is_some()
+    }
+
+    /// The same delivery for a recipient the user chooses again.
+    pub(crate) fn without_removed_route(mut self) -> Self {
+        self.legacy_route = None;
+        self
+    }
+
     pub(crate) fn reply_only(&self) -> bool {
         matches!(self.next, Next::Reply)
     }
@@ -287,6 +316,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Discuss,
             rounds: Some(3),
+            legacy_route: None,
         };
         assert_eq!(plan_for(explicit.with_default_rounds(7)), 6);
         assert!(Delivery::default().with_default_rounds(7).rounds.is_none());
@@ -299,6 +329,7 @@ mod tests {
         let explicit = Delivery {
             next: Next::Relay,
             rounds: None,
+            legacy_route: None,
         };
         let resolved = explicit.with_phrase(|| panic!("the explicit route must skip inference"));
         assert!(matches!(resolved.next, Next::Relay));
@@ -310,6 +341,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Relay,
                 rounds: None,
+                legacy_route: None,
             }),
         )
         .unwrap();
@@ -325,6 +357,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Discuss,
                 rounds: Some(2),
+                legacy_route: None,
             }),
         )
         .unwrap();
@@ -420,16 +453,34 @@ mod tests {
     }
 
     #[test]
-    fn a_routing_choice_saved_by_an_older_build_is_ignored() {
-        // Queued messages saved before the Git routing was removed still load and are not resaved
-        // with it.
-        let saved: Delivery =
-            serde_json::from_value(serde_json::json!({"next":"relay","rounds":5,"route":"local-git"}))
-                .unwrap();
-        assert!(!saved.reply_only());
-        let resaved = serde_json::to_value(&saved).unwrap();
-        assert!(resaved.get("route").is_none());
-        assert_eq!(resaved["rounds"], 5);
+    fn an_automatic_or_codex_route_saved_by_an_older_build_is_dropped() {
+        for route in ["auto", "codex"] {
+            let saved: Delivery = serde_json::from_value(
+                serde_json::json!({"next":"relay","rounds":5,"route":route}),
+            )
+            .unwrap();
+            assert!(!saved.reply_only());
+            assert!(!saved.held_for_removed_route());
+            let resaved = serde_json::to_value(&saved).unwrap();
+            assert!(resaved.get("route").is_none());
+            assert_eq!(resaved["rounds"], 5);
+        }
+    }
+
+    #[test]
+    fn a_direct_git_or_revqora_route_saved_by_an_older_build_is_held_until_chosen_again() {
+        for route in ["local-git", "app-mcp"] {
+            let saved: Delivery =
+                serde_json::from_value(serde_json::json!({"next":"reply","route":route})).unwrap();
+            assert!(saved.held_for_removed_route());
+            // Saved back with the hold, so a restart does not release it.
+            let resaved: Delivery =
+                serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+            assert!(resaved.held_for_removed_route());
+            let chosen = resaved.without_removed_route();
+            assert!(!chosen.held_for_removed_route());
+            assert!(serde_json::to_value(&chosen).unwrap().get("route").is_none());
+        }
     }
 
     #[test]
@@ -439,6 +490,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Relay,
                 rounds: None,
+                legacy_route: None,
             })
         )
         .is_err());
@@ -447,6 +499,7 @@ mod tests {
             Some(Delivery {
                 next: Next::Discuss,
                 rounds: Some(255),
+                legacy_route: None,
             })
         )
         .is_err());

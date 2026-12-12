@@ -398,7 +398,9 @@ pub fn retry_unsent(
                     "Finish or clear the current draft before restoring another message.".into(),
                 );
             }
-            session.draft = Some(queue::Draft::from(&entry));
+            let mut draft = queue::Draft::from(&entry);
+            draft.delivery = draft.delivery.without_removed_route();
+            session.draft = Some(draft);
             session.queue[index].status = Status::Cancelled;
             Ok(false)
         })?
