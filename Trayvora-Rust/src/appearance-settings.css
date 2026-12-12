@@ -1,0 +1,187 @@
+.appearance-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  color: var(--text);
+}
+.appearance-edit-theme {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-weight: 600;
+  font-size: var(--fs);
+}
+.appearance-edit-theme > div {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+.appearance-edit-theme button {
+  margin: 0;
+  min-height: 28px;
+  padding: 5px 15px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+.appearance-edit-theme button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.appearance-settings-note {
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  margin: 0;
+  color: var(--text-faint);
+}
+.appearance-settings section > h4 {
+  font-size: var(--fs);
+  font-weight: 600;
+  margin: 4px 0 6px;
+}
+.appearance-settings section > .appearance-settings-note {
+  margin-bottom: 12px;
+}
+.appearance-areas {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.appearance-area {
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+.appearance-area h5 {
+  margin: 0 0 12px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+.appearance-area-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.4fr) minmax(75px, 0.7fr) minmax(
+      120px,
+      1fr
+    );
+  gap: 10px;
+}
+.appearance-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.appearance-field > label {
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+.appearance-field-input {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.appearance-field-input > input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-family: var(--font-ui);
+}
+.appearance-field-input > input::placeholder {
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+.appearance-field-input > input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+.appearance-field-input > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 25px;
+  width: 25px;
+  min-width: 25px;
+  min-height: 28px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+}
+.appearance-field-input > button:hover {
+  background: var(--bg-hover-strong);
+  color: var(--text);
+}
+.appearance-field-input > button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.appearance-settings button:focus-visible,
+.appearance-settings input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.appearance-color-swatch {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-elev3);
+}
+.appearance-field-error {
+  color: var(--red);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.appearance-field-status {
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+.appearance-palette {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+@media (max-width: 720px) {
+  .appearance-area-fields {
+    grid-template-columns: minmax(0, 1fr) minmax(75px, 0.65fr);
+  }
+  .appearance-area-fields > .appearance-field:last-child {
+    grid-column: 1/-1;
+  }
+  .appearance-palette {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 420px) {
+  .appearance-edit-theme {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .appearance-area-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .appearance-area-fields > .appearance-field:last-child {
+    grid-column: auto;
+  }
+}

@@ -1,0 +1,194 @@
+.workspace-explorer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.workspace-actions {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--appearance-rail, var(--bg-elev));
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.workspace-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.workspace-actions-row > span {
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.workspace-actions-row button {
+  padding: 5px;
+}
+.workspace-changes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-top: 10px;
+}
+.workspace-changes input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.workspace-tree {
+  overflow: auto;
+  min-height: 0;
+  padding: 8px 0;
+}
+.workspace-root {
+  margin-bottom: 9px;
+}
+.workspace-root-button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 8px 5px;
+}
+.workspace-root-button strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.workspace-entry {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 5px;
+}
+.workspace-entry:hover {
+  background: var(--bg-hover);
+}
+.workspace-entry-main {
+  justify-content: flex-start;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 3px;
+  font-size: 12px;
+}
+.workspace-entry svg,
+.workspace-root-button svg {
+  flex-shrink: 0;
+}
+.workspace-entry-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-chevron-space {
+  display: block;
+  flex: 0 0 13px;
+}
+.workspace-file-status {
+  margin-left: auto;
+  color: var(--amber);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+.workspace-diff-action {
+  padding: 4px;
+  opacity: 0;
+  flex-shrink: 0;
+}
+.workspace-entry:hover .workspace-diff-action,
+.workspace-entry:focus-within .workspace-diff-action {
+  opacity: 1;
+}
+.workspace-node-status {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin: 5px 0;
+  line-height: 1.5;
+}
+.workspace-warnings {
+  font-size: 11px;
+  color: var(--amber);
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.workspace-warnings p {
+  margin: 4px 0;
+  line-height: 1.5;
+}
+.workspace-node-error {
+  font-size: 11px;
+  color: var(--red);
+  padding: 5px 8px;
+  overflow-wrap: anywhere;
+}
+.workspace-node-error p {
+  margin: 4px 0;
+}
+.workspace-empty {
+  padding: 26px 12px;
+  text-align: center;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.workspace-empty svg {
+  color: var(--accent);
+}
+.workspace-empty button {
+  border: 1px solid var(--border);
+  margin-top: 8px;
+}
+.workspace-empty > svg {
+  margin-top: 5px;
+}
+.workspace-root-heading {
+  display: flex;
+  align-items: center;
+}
+.workspace-root-heading .workspace-root-button {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-remove {
+  padding: 3px 6px;
+  opacity: 0;
+}
+.workspace-root-heading:hover .workspace-remove,
+.workspace-root-heading:focus-within .workspace-remove {
+  opacity: 1;
+}
+.workspace-root-action {
+  padding: 3px 5px;
+  opacity: 0;
+  flex-shrink: 0;
+}
+.workspace-root-heading:hover .workspace-root-action,
+.workspace-root-heading:focus-within .workspace-root-action {
+  opacity: 1;
+}
+.workspace-root-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 8px 6px 24px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace-root-note.is-error {
+  color: var(--red);
+}
+.workspace-root-note span {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-root-note button {
+  padding: 0 4px;
+}
