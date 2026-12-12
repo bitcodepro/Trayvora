@@ -262,13 +262,14 @@ select {
 .discussion-console-confirm span {
   flex-grow: 1;
 }
+/* Docked like the side panels: the message box spans the chat column edge to edge and its divider
+   looks like the panel dividers. */
 .composer-divider {
-  height: 8px;
-  margin: 0 6px -6px;
+  height: 5px;
   flex-shrink: 0;
+  background: var(--border-soft);
   cursor: row-resize;
   touch-action: none;
-  border-radius: 4px;
 }
 .composer-divider:hover,
 .composer-divider:focus-visible {
@@ -280,14 +281,10 @@ select {
   resize: none;
 }
 .composer {
-  margin: 8px 6px 12px;
-  border: 1px solid var(--border-strong);
+  margin: 0;
+  border: 0;
   background: var(--bg-elev);
-  border-radius: 10px;
   overflow: hidden;
-}
-.composer:focus-within {
-  border-color: var(--accent);
 }
 .composer-tabs {
   display: flex;
@@ -613,9 +610,6 @@ textarea {
   }
   .welcome {
     margin: 20px auto;
-  }
-  .composer {
-    margin: 8px;
   }
   .toolbar {
     padding: 0 8px;
