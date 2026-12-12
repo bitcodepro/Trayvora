@@ -167,6 +167,50 @@ select {
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
 }
+/* Chat settings under the toolbar: which Codex and Claude chats this discussion uses. */
+.agent-header {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev2);
+}
+.agent-header-chips,
+.agent-header-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  min-width: 0;
+  padding: 3px 9px;
+  border-color: var(--border-strong);
+}
+.agent-chip.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.agent-chip-name {
+  font-weight: 600;
+}
+.agent-chip-value {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-header-editor .subtle {
+  font-size: var(--fs-sm);
+}
 .conversation {
   flex: 1;
   min-height: 0;

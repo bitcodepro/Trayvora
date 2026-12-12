@@ -73,6 +73,8 @@ import {
   Volume2,
   Mic,
   SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
@@ -475,13 +477,21 @@ export default function App() {
   const [batchIndex, setBatchIndex] = useState<number | null>(null);
   const batchProcessing = useRef(false);
   const [voiceMode, setVoiceMode] = useState(false);
-  // The composer's Options panel: replies, linked chats, permissions and tools.
+  // The composer's Options panel: other agent's model, Git questions and tools.
   const [optionsOpen, setOptionsOpen] = useState(
     () => localStorage.getItem("trayvora.composerOptions") === "open",
   );
   useEffect(() => {
     localStorage.setItem("trayvora.composerOptions", optionsOpen ? "open" : "closed");
   }, [optionsOpen]);
+  // The panel under the toolbar that picks the Codex and Claude chats (C# "header").
+  const [headerCollapsed, setHeaderCollapsed] = useState(
+    () => localStorage.getItem("trayvora.headerCollapsed") === "true",
+  );
+  useEffect(() => {
+    localStorage.setItem("trayvora.headerCollapsed", String(headerCollapsed));
+  }, [headerCollapsed]);
+  const [headerEditor, setHeaderEditor] = useState<"codex" | "claude" | null>(null);
   const [discussionMic, setDiscussionMic] = useState(false);
   const [discussionMicBusy, setDiscussionMicBusy] = useState(false);
   const [audioText, setAudioText] = useState("");
@@ -1790,6 +1800,56 @@ export default function App() {
         (agent === "codex" && active?.providerSessions?.["codex-desktop"])),
   );
 
+  // A new discussion carrying the model and effort picked before it existed.
+  async function createDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
+    const created = await run<Session>("create_session", { parent: null });
+    if (!created) return null;
+    const options = pendingOptions;
+    let session = created;
+    let applied = true;
+    if (options.codexModel || options.codexEffort) {
+      const updated = await run<Session>("set_codex_options", {
+        id: created.id,
+        model: options.codexModel ?? "auto",
+        effort: options.codexEffort ?? "auto",
+      });
+      if (updated) session = updated;
+      else applied = false;
+    }
+    if (applied && (options.claudeModel || options.claudeEffort)) {
+      const updated = await run<Session>("set_claude_options", {
+        id: created.id,
+        model: options.claudeModel ?? "auto",
+        effort: options.claudeEffort ?? "auto",
+      });
+      if (updated) session = updated;
+      else applied = false;
+    }
+    if (applied) setPendingOptions({});
+    return { session, applied };
+  }
+  // Chat pickers need a discussion; make one without clearing the composer.
+  async function ensureDiscussion(): Promise<string | null> {
+    if (activeId.current) return activeId.current;
+    const version = ++selectVersion.current;
+    const made = await createDiscussion();
+    if (!made) return null;
+    upsert(made.session);
+    if (version !== selectVersion.current) return null;
+    activeId.current = made.session.id;
+    setActive(made.session);
+    return made.applied ? made.session.id : null;
+  }
+  async function setClaudePermissions(mode: string) {
+    const id = await ensureDiscussion();
+    if (!id) return;
+    const updated = await run<Session>("set_claude_permissions", { id, mode });
+    if (updated) {
+      upsert(updated);
+      if (activeId.current === updated.id) setActive(updated);
+    }
+  }
+
   async function submit(intent: "automatic" | "queue" | "update") {
     const text = draft.trim();
     if (!text || sending || steering) return;
@@ -1811,36 +1871,18 @@ export default function App() {
       let roomId = room?.id;
       if (!room && intent !== "update" && Object.values(pendingOptions).some(Boolean)) {
         // Create the discussion first so its first request already uses the picked model.
-        const created = await run<Session>("create_session", { parent: null });
-        if (!created) return;
-        roomId = created.id;
-        const options = pendingOptions;
-        const applied =
-          (!options.codexModel && !options.codexEffort) ||
-          (await run<Session>("set_codex_options", {
-            id: created.id,
-            model: options.codexModel ?? "auto",
-            effort: options.codexEffort ?? "auto",
-          }));
-        const appliedClaude =
-          applied &&
-          ((!options.claudeModel && !options.claudeEffort) ||
-            (await run<Session>("set_claude_options", {
-              id: created.id,
-              model: options.claudeModel ?? "auto",
-              effort: options.claudeEffort ?? "auto",
-            })));
-        if (!appliedClaude) {
+        const made = await createDiscussion();
+        if (!made) return;
+        roomId = made.session.id;
+        if (!made.applied) {
           // The error is shown; open the new discussion so the message can be resent there.
-          const current = await run<Session>("get_session", { id: created.id });
-          if (current && selectVersion.current === selectedVersion) {
-            upsert(current);
-            activeId.current = current.id;
-            setActive(current);
+          if (selectVersion.current === selectedVersion) {
+            upsert(made.session);
+            activeId.current = made.session.id;
+            setActive(made.session);
           }
           return;
         }
-        setPendingOptions({});
       }
       const result = await run<
         { kind: "queued"; session: Session } | { kind: "updated"; agent: string }
@@ -2604,9 +2646,6 @@ export default function App() {
   const usesCodex = agent !== "claude" || nextRecipient !== "reply";
   const usesClaude = agent !== "codex" || nextRecipient !== "reply";
   const optionsChanged = [
-    usesClaude && !!active?.claudePermissionMode && active.claudePermissionMode !== "default",
-    usesClaude && !!active?.claudeBinding,
-    usesCodex && !!(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]),
     agent === "codex" && codexRoute !== "auto",
     voiceMode,
   ].filter(Boolean).length;
@@ -2874,16 +2913,6 @@ export default function App() {
                 Back to task
               </button>
             )}
-            {active?.providerSessions?.["codex-desktop"] && (
-              <button
-                type="button"
-                onClick={() =>
-                  void run("open_original_codex_chat", { id: active.id })
-                }
-              >
-                Open Codex chat
-              </button>
-            )}
             {!left && (
               <button title="Show sessions" onClick={() => setLeft(true)}>
                 <PanelLeftClose size={16} />
@@ -2907,6 +2936,15 @@ export default function App() {
               {active?.title ?? "New discussion"}
             </strong>
             <div className="spacer" />
+            <button
+              className="icon-only"
+              aria-expanded={!headerCollapsed}
+              title={headerCollapsed ? "Show chat settings" : "Hide chat settings"}
+              aria-label={headerCollapsed ? "Show chat settings" : "Hide chat settings"}
+              onClick={() => setHeaderCollapsed(!headerCollapsed)}
+            >
+              {headerCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+            </button>
             <button onClick={() => void workspace()}>
               <FolderOpen size={15} />
               {active?.workspace ? "Workspace" : "Add folder"}
@@ -2915,6 +2953,111 @@ export default function App() {
               <PanelRightClose size={16} />
             </button>
           </div>
+          {!headerCollapsed && (
+            <div className="agent-header" role="group" aria-label="Chat settings">
+              <div className="agent-header-chips">
+                <button
+                  className={"agent-chip" + (headerEditor === "codex" ? " selected" : "")}
+                  aria-expanded={headerEditor === "codex"}
+                  title="Where Codex answers: Trayvora's own Codex or a Codex Desktop chat"
+                  onClick={() => setHeaderEditor(headerEditor === "codex" ? null : "codex")}
+                >
+                  <span className="agent-chip-name">Codex</span>
+                  <span className="agent-chip-value">
+                    {active?.desktopDraft
+                      ? "New Desktop chat"
+                      : active?.providerSessions?.["codex-desktop"]
+                        ? "Desktop chat"
+                        : "Trayvora's own"}
+                  </span>
+                  <ChevronDown size={13} />
+                </button>
+                <button
+                  className={"agent-chip" + (headerEditor === "claude" ? " selected" : "")}
+                  aria-expanded={headerEditor === "claude"}
+                  title={
+                    active?.claudeBinding
+                      ? active.claudeBinding.title +
+                        "\n" +
+                        active.claudeBinding.workspace +
+                        "\nProfile: " +
+                        active.claudeBinding.profile
+                      : "Which Claude Code chat Claude continues, and what it may do"
+                  }
+                  onClick={() => setHeaderEditor(headerEditor === "claude" ? null : "claude")}
+                >
+                  <span className="agent-chip-name">Claude</span>
+                  <span className="agent-chip-value" data-i18n-skip={active?.claudeBinding ? true : undefined}>
+                    {active?.claudeBinding ? active.claudeBinding.title : "New chat"}
+                  </span>
+                  <ChevronDown size={13} />
+                </button>
+              </div>
+              {headerEditor === "codex" && (
+                <div className="agent-header-editor">
+                  <button
+                    className="field-button"
+                    onClick={async () => {
+                      if (await ensureDiscussion()) void findDesktop();
+                    }}
+                  >
+                    Choose Codex Desktop chat…
+                  </button>
+                  {(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]) && (
+                    <button className="field-button" onClick={() => void linkDesktop(null)}>
+                      Use Trayvora's own Codex
+                    </button>
+                  )}
+                  {active?.providerSessions?.["codex-desktop"] && (
+                    <button
+                      className="field-button"
+                      onClick={() => void run("open_original_codex_chat", { id: active.id })}
+                    >
+                      Open in Codex
+                    </button>
+                  )}
+                  <span className="subtle">
+                    {active?.desktopDraft
+                      ? "Your first message creates the Codex Desktop chat in the selected workspace."
+                      : active?.providerSessions?.["codex-desktop"]
+                        ? "Codex answers in the linked Codex Desktop chat."
+                        : "Trayvora runs Codex itself; the chat is not shown in Codex Desktop."}
+                  </span>
+                </div>
+              )}
+              {headerEditor === "claude" && (
+                <div className="agent-header-editor">
+                  <button
+                    className="field-button"
+                    onClick={async () => {
+                      if (await ensureDiscussion()) void findClaude();
+                    }}
+                  >
+                    Choose Claude chat…
+                  </button>
+                  <select
+                    aria-label="Claude permissions"
+                    title={
+                      "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                      "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                      "Allow everything: any command without asking. Use only for trusted tasks."
+                    }
+                    value={active?.claudePermissionMode ?? "default"}
+                    onChange={(event) => void setClaudePermissions(event.target.value)}
+                  >
+                    <option value="default">Claude: Ask</option>
+                    <option value="acceptEdits">Claude: Allow file edits</option>
+                    <option value="bypassPermissions">Claude: Allow everything</option>
+                  </select>
+                  <span className="subtle">
+                    {active?.claudeBinding
+                      ? "Claude continues the chosen Claude Code chat."
+                      : "The first message to Claude starts a new Claude Code chat."}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
           {!!active?.missingLegacyAttachments?.length && (
             <details className="notice">
               <summary>
@@ -3744,35 +3887,6 @@ export default function App() {
             )}
             {optionsOpen && (
               <div className="composer-options" role="group" aria-label="Message options">
-                {usesCodex && (
-                  <div className="composer-field">
-                    <span>Codex chat</span>
-                    <div className="composer-field-row">
-                      <button
-                        className="field-button"
-                        disabled={!active}
-                        title={
-                          active?.desktopDraft
-                            ? "Your first message creates the Codex Desktop chat in the selected workspace."
-                            : "Choose a Codex chat"
-                        }
-                        onClick={() => void findDesktop()}
-                      >
-                        {active?.desktopDraft
-                          ? "Codex Desktop · New chat"
-                          : active?.providerSessions?.["codex-desktop"]
-                            ? "Codex Desktop · Linked chat"
-                            : "Trayvora's own Codex"}
-                      </button>
-                      {(active?.desktopDraft ||
-                        active?.providerSessions?.["codex-desktop"]) && (
-                        <button className="field-button" onClick={() => void linkDesktop(null)}>
-                          Use local Codex
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
                 {agent === "codex" &&
                   !active?.desktopDraft &&
                   !active?.providerSessions?.["codex-desktop"] && (
@@ -3787,56 +3901,6 @@ export default function App() {
                     <div className="composer-field-row">
                       {agent === "claude" && codexModelSelect}
                       {codexEffortSelect}
-                    </div>
-                  </div>
-                )}
-                {usesClaude && (
-                  <div className="composer-field">
-                    <span>Claude chat</span>
-                    <div className="composer-field-row">
-                      <button
-                        className="field-button"
-                        disabled={!active}
-                        title={
-                          active?.claudeBinding
-                            ? active.claudeBinding.title +
-                              "\n" +
-                              active.claudeBinding.workspace +
-                              "\nProfile: " +
-                              active.claudeBinding.profile
-                            : "Choose a Claude Code session"
-                        }
-                        onClick={() => void findClaude()}
-                      >
-                        {active?.claudeBinding
-                          ? "Claude · " + active.claudeBinding.title
-                          : "New Claude chat"}
-                      </button>
-                      <select
-                        disabled={!active}
-                        aria-label="Claude permissions"
-                        title={
-                          "Ask: tools that need approval ask in Trayvora or are declined.\n" +
-                          "Allow file edits: Claude creates and changes files; commands still ask.\n" +
-                          "Allow everything: any command without asking. Use only for trusted tasks."
-                        }
-                        value={active?.claudePermissionMode ?? "default"}
-                        onChange={async (event) => {
-                          if (!active) return;
-                          const updated = await run<Session>("set_claude_permissions", {
-                            id: active.id,
-                            mode: event.target.value,
-                          });
-                          if (updated) {
-                            upsert(updated);
-                            if (activeId.current === updated.id) setActive(updated);
-                          }
-                        }}
-                      >
-                        <option value="default">Claude: Ask</option>
-                        <option value="acceptEdits">Claude: Allow file edits</option>
-                        <option value="bypassPermissions">Claude: Allow everything</option>
-                      </select>
                     </div>
                   </div>
                 )}
@@ -3969,7 +4033,7 @@ export default function App() {
                 <button
                   className={"options-toggle" + (optionsOpen ? " selected" : "")}
                   aria-expanded={optionsOpen}
-                  title="Replies, linked chats, permissions and tools"
+                  title="Models, Git questions and tools"
                   onClick={() => setOptionsOpen(!optionsOpen)}
                 >
                   <SlidersHorizontal size={15} />
