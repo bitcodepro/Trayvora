@@ -36,8 +36,27 @@ const names: Record<AccountAgent, string> = {
 export interface AgentReadinessProps {
   agent: AccountAgent;
   status: AccountStatus;
+  /** When given, the badge is a compact button (dot and name) that opens the account settings. */
+  onOpen?: (agent: AccountAgent) => void;
 }
-export function AgentReadiness({ agent, status }: AgentReadinessProps) {
+export function AgentReadiness({ agent, status, onOpen }: AgentReadinessProps) {
+  if (onOpen)
+    return (
+      <button
+        type="button"
+        className={
+          "agent-readiness agent-readiness-button agent-readiness-" + status.state
+        }
+        title={labels[status.state] + ". " + status.summary}
+        aria-label={
+          names[agent] + ": " + labels[status.state] + ". " + status.summary
+        }
+        onClick={() => onOpen(agent)}
+      >
+        <span className="agent-readiness-dot" aria-hidden="true" />
+        <span>{names[agent]}</span>
+      </button>
+    );
   return (
     <span
       className={"agent-readiness agent-readiness-" + status.state}

@@ -300,7 +300,6 @@ export default function App() {
   // Models the Codex profile offers; null until Codex answers (or when it is unavailable).
   const [codexModels, setCodexModels] = useState<CodexModel[] | null>(null);
   const codexModelsLoading = useRef(false);
-  const [briefOpen, setBriefOpen] = useState(false);
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
     { messageId: string; label: string }[]
@@ -309,7 +308,6 @@ export default function App() {
   const [templates, setTemplates] = useState<string[] | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [briefDraft, setBriefDraft] = useState("");
   const [approvals, setApprovals] = useState<
     {
       id: string;
@@ -2817,15 +2815,6 @@ export default function App() {
         )}
         <main>
           <div className="toolbar">
-            <button
-              disabled={!active}
-              onClick={() => {
-                setBriefDraft(active?.sharedBrief ?? "");
-                setBriefOpen(true);
-              }}
-            >
-              Shared brief
-            </button>
             {active && (
               <button type="button" onClick={() => setCatchUpOpen(true)}>
                 Since you left
@@ -2862,6 +2851,10 @@ export default function App() {
                   key={row.agent}
                   agent={row.agent}
                   status={row.status}
+                  onOpen={() => {
+                    setSettingsSection("agentAccounts");
+                    setSettingsOpen(true);
+                  }}
                 />
               ))}
             </div>
@@ -4875,45 +4868,6 @@ export default function App() {
               </div>
             ))}
           </section>
-        </div>
-      )}
-      {briefOpen && (
-        <div className="modal-backdrop">
-          <form
-            className="modal"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!active) return;
-              const id = active.id;
-              void run<Session>("set_shared_brief", {
-                id,
-                brief: briefDraft,
-              }).then((value) => {
-                if (value) {
-                  upsert(value);
-                  if (activeId.current === id) setActive(value);
-                  setBriefOpen(false);
-                }
-              });
-            }}
-          >
-            <div className="bar">
-              <h2>Shared brief</h2>
-              <button type="button" onClick={() => setBriefOpen(false)}>
-                Close
-              </button>
-            </div>
-            <p className="subtle">
-              Goal and constraints included with the next message to either
-              agent.
-            </p>
-            <textarea
-              value={briefDraft}
-              onChange={(event) => setBriefDraft(event.target.value)}
-              maxLength={16000}
-            />
-            <button className="primary">Save brief</button>
-          </form>
         </div>
       )}
       {settingsOpen && (

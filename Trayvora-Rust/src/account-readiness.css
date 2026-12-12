@@ -14,6 +14,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agent-readiness-button {
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.agent-readiness-button:hover {
+  color: var(--text);
+}
 .agent-readiness-dot {
   display: block;
   width: 8px;
