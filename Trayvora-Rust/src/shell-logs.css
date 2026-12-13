@@ -1,0 +1,54 @@
+.modal.shell-log {
+  width: min(760px, 92vw);
+}
+.shell-log-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.shell-log-entry {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.shell-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.shell-log-message {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.shell-log-entry pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  max-height: 320px;
+  overflow: auto;
+  user-select: text;
+}
+.shell-activity-row {
+  display: grid;
+  grid-template-columns: auto minmax(90px, auto) 1fr;
+  gap: 12px;
+  align-items: baseline;
+}
+.shell-activity-row time {
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+}
+.shell-preferences select,
+.shell-preferences input[type="number"] {
+  max-width: 220px;
+}

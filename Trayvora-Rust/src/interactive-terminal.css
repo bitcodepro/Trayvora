@@ -1,0 +1,134 @@
+.interactive-terminal {
+  display: flex;
+  position: relative;
+  flex-direction: column;
+  min-height: 220px;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+}
+.interactive-terminal[hidden] {
+  display: none;
+}
+.interactive-terminal-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  min-height: 42px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.interactive-terminal-toolbar > svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.interactive-terminal-toolbar strong {
+  font-size: var(--fs-sm);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.interactive-terminal-status {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.interactive-terminal-status.is-exited {
+  color: var(--amber);
+}
+.interactive-terminal-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.interactive-terminal-controls button,
+.interactive-terminal-error button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev2);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+.interactive-terminal button:hover {
+  background: var(--bg-hover-strong);
+  color: var(--text);
+}
+.interactive-terminal button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.interactive-terminal button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.interactive-terminal-screen {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 10px 8px 4px;
+  overflow: hidden;
+}
+.interactive-terminal-screen .xterm {
+  height: 100%;
+  padding: 0;
+}
+.interactive-terminal-screen .xterm-viewport {
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.interactive-terminal-hint {
+  padding: 5px 10px;
+  border-top: 1px solid var(--border-soft);
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+.interactive-terminal-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--red-soft);
+  border-top: 1px solid var(--border);
+  color: var(--red);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.interactive-terminal-error > span {
+  flex: 1;
+  min-width: 0;
+}
+.interactive-terminal-empty {
+  position: absolute;
+  inset: 65px 20px 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: var(--text-faint);
+  font-size: var(--fs);
+}
+@media (max-width: 600px) {
+  .interactive-terminal-toolbar {
+    flex-wrap: wrap;
+  }
+  .interactive-terminal-controls {
+    margin-left: auto;
+  }
+  .interactive-terminal-hint {
+    display: none;
+  }
+}
