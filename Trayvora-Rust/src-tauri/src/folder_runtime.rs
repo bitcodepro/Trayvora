@@ -1,6 +1,8 @@
 use crate::{
     discussion_folders::{self, DeletePlan, FolderTree, Item, ItemKind},
-    lock, AppState, Engine, Session,
+    lock,
+    storage::Store,
+    AppState, Engine, Session,
 };
 use serde::Serialize;
 use std::sync::MutexGuard;
@@ -35,41 +37,10 @@ fn edit(
     Ok(current.clone())
 }
 
-/// The workspace the discussion inherits from its sidebar folder.
-pub(crate) fn inherited_workspace(engine: &Engine, id: &str) -> Result<Option<String>, String> {
-    Ok(tree(engine)?.session_workspace(id))
-}
-
-/// A discussion whose workspace has to follow its folder's.
-struct Follow {
-    id: String,
-    workspace: Option<String>,
-}
-
-/// The discussions among `sessions` whose inherited workspace changes in `layout`. A discussion
-/// with a workspace of its own keeps it. A discussion still answering or with waiting messages
-/// stops the change, as choosing its workspace directly does.
-fn plan_follow(
-    engine: &Engine,
-    layout: &FolderTree,
-    sessions: impl IntoIterator<Item = String>,
-) -> Result<Vec<Follow>, String> {
-    let jobs = lock(&engine.jobs)?;
-    let mut changes = Vec::new();
-    for id in sessions {
-        let session = engine.store.get_session(&id)?;
-        let Some(workspace) = follow_target(&session, layout) else {
-            continue;
-        };
-        if jobs.contains_key(&id) || crate::require_empty_queue(&session).is_err() {
-            return Err(format!(
-                "“{}” is answering or has waiting messages. Let them finish or stop them before changing its folder's workspace.",
-                session.title
-            ));
-        }
-        changes.push(Follow { id, workspace });
-    }
-    Ok(changes)
+/// The folder layout, locked. Holding it keeps folder workspace changes out while a discussion's
+/// own workspace is chosen, so neither overwrites the other.
+pub(crate) fn layout(engine: &Engine) -> Result<MutexGuard<'_, FolderTree>, String> {
+    tree(engine)
 }
 
 /// The workspace the discussion has to move to, or None when it stays where it is.
@@ -81,26 +52,95 @@ fn follow_target(session: &Session, layout: &FolderTree) -> Option<Option<String
     (session.workspace != workspace).then_some(workspace)
 }
 
-fn apply_follow(engine: &Engine, changes: Vec<Follow>) -> Result<(), String> {
-    let mut problems = Vec::new();
-    for change in changes {
-        let workspace = change.workspace;
-        if let Err(error) = crate::edit_session(engine, &change.id, |session| {
-            session.workspace_from_folder = workspace.is_some();
-            crate::change_workspace(session, workspace)
-        }) {
-            problems.push(error);
+/// Moves each of `sessions` without a workspace of its own to the one it inherits in `layout`.
+/// Each discussion is checked as it is written, so a workspace the user chose meanwhile is kept.
+/// A discussion that is answering (`busy`) or has waiting messages refuses the change, as
+/// choosing its workspace directly does. Either every discussion moves or none does: after a
+/// refusal or a failed write the ones already moved are put back. Returns what the moved
+/// discussions had before, for `undo`.
+fn follow_layout(
+    store: &Store,
+    layout: &FolderTree,
+    sessions: &[String],
+    busy: impl Fn(&str) -> bool,
+) -> Result<Vec<Session>, String> {
+    let mut moved = Vec::new();
+    for id in sessions {
+        let result = store.get_session(id).and_then(|session| {
+            if follow_target(&session, layout).is_none() {
+                return Ok(None);
+            }
+            store
+                .update_session(id, |session| {
+                    let Some(workspace) = follow_target(session, layout) else {
+                        return Ok(None);
+                    };
+                    if busy(id) || crate::require_empty_queue(session).is_err() {
+                        return Err(format!(
+                            "“{}” is answering or has waiting messages. Let them finish or stop them before changing its folder's workspace.",
+                            session.title
+                        ));
+                    }
+                    let before = session.clone();
+                    session.workspace_from_folder = workspace.is_some();
+                    crate::change_workspace(session, workspace)?;
+                    session.updated_at = crate::storage::now();
+                    Ok(Some(before))
+                })
+                .map(|(_, before)| before)
+        });
+        match result {
+            Ok(Some(before)) => moved.push(before),
+            Ok(None) => {}
+            Err(error) => return Err(with_undo(error, undo(store, moved))),
         }
     }
+    Ok(moved)
+}
+
+/// Puts the moved discussions back in the workspace and agent chats they had.
+fn undo(store: &Store, moved: Vec<Session>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for before in moved.into_iter().rev() {
+        let restored = store.update_session(&before.id, |session| {
+            session.workspace = before.workspace.clone();
+            session.workspace_from_folder = before.workspace_from_folder;
+            session.provider_sessions = before.provider_sessions.clone();
+            session.route_bindings = before.route_bindings.clone();
+            session.claude_run_profile = before.claude_run_profile.clone();
+            Ok(())
+        });
+        if let Err(error) = restored {
+            problems.push(format!("“{}” could not be put back: {error}", before.title));
+        }
+    }
+    problems
+}
+
+fn with_undo(error: String, problems: Vec<String>) -> String {
     if problems.is_empty() {
-        Ok(())
+        error
     } else {
-        Err(problems.join(" "))
+        format!("{error} {}", problems.join(" "))
     }
 }
 
-/// Changes the folder layout and moves the discussions in `affected` (read from the new layout)
-/// to the workspace they now inherit.
+/// Moves the discussions to the workspaces `next` gives them, then saves `next`. When the save
+/// fails the discussions are put back, so the folders and the discussions never disagree.
+fn commit_following(
+    store: &Store,
+    next: &FolderTree,
+    sessions: &[String],
+    busy: impl Fn(&str) -> bool,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let moved = follow_layout(store, next, sessions, busy)?;
+    save().map_err(|error| with_undo(error, undo(store, moved)))
+}
+
+/// Changes the folder layout and moves the discussions in `affected` to the workspace they now
+/// inherit, as one step: the layout and the agent runs stay locked throughout, so no agent starts
+/// and no message is queued in a discussion between its check and its change.
 fn edit_following(
     engine: &Engine,
     update: impl FnOnce(&mut FolderTree) -> Result<(), String>,
@@ -109,9 +149,17 @@ fn edit_following(
     let mut current = tree(engine)?;
     let mut next = current.clone();
     update(&mut next)?;
-    let changes = plan_follow(engine, &next, affected(&current, &next))?;
-    save(engine, &mut current, next)?;
-    apply_follow(engine, changes)?;
+    let sessions = affected(&current, &next);
+    let jobs = lock(&engine.jobs)?;
+    let saved = next.clone();
+    commit_following(
+        &engine.store,
+        &saved,
+        &sessions,
+        |id| jobs.contains_key(id),
+        || save(engine, &mut current, next),
+    )?;
+    drop(jobs);
     Ok(current.clone())
 }
 
@@ -509,6 +557,93 @@ mod tests {
         assert_eq!(follow_target(&plain, &layout), Some(None));
         own.workspace_from_folder = false;
         assert_eq!(follow_target(&own, &layout), None);
+    }
+
+    /// A folder with a workspace holding two discussions without their own.
+    fn project() -> (tempfile::TempDir, Store, FolderTree, String, String) {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::new(scratch.path().to_owned()).unwrap();
+        let mut layout = FolderTree::default();
+        let folder = layout.add("Project", None).unwrap();
+        layout.set_workspace(&folder, Some("C:\\work".into())).unwrap();
+        let first = store.create_session("First".into(), None).unwrap().id;
+        let second = store.create_session("Second".into(), None).unwrap().id;
+        layout.assign(&first, Some(folder.clone())).unwrap();
+        layout.assign(&second, Some(folder)).unwrap();
+        (scratch, store, layout, first, second)
+    }
+
+    #[test]
+    fn a_refusal_partway_puts_back_the_discussions_already_moved() {
+        let (_scratch, store, layout, first, second) = project();
+        let bindings = store.get_session(&first).unwrap().route_bindings;
+        store
+            .update_session(&second, |session| {
+                session.queue.push(
+                    crate::queue::Entry::new("codex".into(), "Waiting".into(), vec![], Default::default())
+                        .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let ids = [first.clone(), second.clone()];
+        let error = follow_layout(&store, &layout, &ids, |_| false).unwrap_err();
+        assert!(error.contains("“Second”"), "{error}");
+        let first_now = store.get_session(&first).unwrap();
+        assert_eq!(first_now.workspace, None);
+        assert!(!first_now.workspace_from_folder);
+        assert_eq!(first_now.route_bindings, bindings);
+        assert_eq!(store.get_session(&second).unwrap().workspace, None);
+        // A discussion whose agent is answering refuses the same way.
+        let error = follow_layout(&store, &layout, &[first.clone()], |id| id == first).unwrap_err();
+        assert!(error.contains("“First”"), "{error}");
+        assert_eq!(store.get_session(&first).unwrap().workspace, None);
+    }
+
+    #[test]
+    fn a_failed_folder_save_puts_every_discussion_back() {
+        let (_scratch, store, layout, first, second) = project();
+        let ids = [first.clone(), second.clone()];
+        let error = commit_following(&store, &layout, &ids, |_| false, || {
+            // The discussions have moved by the time the folders are written.
+            assert_eq!(store.get_session(&first).unwrap().workspace.as_deref(), Some("C:\\work"));
+            Err("Disk full.".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "Disk full.");
+        for id in &ids {
+            let session = store.get_session(id).unwrap();
+            assert_eq!(session.workspace, None);
+            assert!(!session.workspace_from_folder);
+        }
+    }
+
+    #[test]
+    fn a_workspace_chosen_before_the_folder_change_is_written_is_kept() {
+        let (_scratch, store, layout, first, second) = project();
+        // The user picks a workspace for one discussion after the change listed it.
+        store
+            .update_session(&first, |session| {
+                session.workspace = Some("C:\\mine".into());
+                session.workspace_from_folder = false;
+                Ok(())
+            })
+            .unwrap();
+        let ids = [first.clone(), second.clone()];
+        commit_following(&store, &layout, &ids, |_| false, || Ok(())).unwrap();
+        let first_now = store.get_session(&first).unwrap();
+        assert_eq!(first_now.workspace.as_deref(), Some("C:\\mine"));
+        assert!(!first_now.workspace_from_folder);
+        let second_now = store.get_session(&second).unwrap();
+        assert_eq!(second_now.workspace.as_deref(), Some("C:\\work"));
+        assert!(second_now.workspace_from_folder);
+        // Removing the folder's workspace takes it back from the follower only.
+        let mut cleared = layout.clone();
+        let folder = cleared.rooms[&second].clone();
+        cleared.set_workspace(&folder, None).unwrap();
+        commit_following(&store, &cleared, &ids, |_| false, || Ok(())).unwrap();
+        assert_eq!(store.get_session(&second).unwrap().workspace, None);
+        assert_eq!(store.get_session(&first).unwrap().workspace.as_deref(), Some("C:\\mine"));
     }
 
     #[test]

@@ -394,15 +394,20 @@ fn set_workspace(
         .map(|path| workspace::local_folder(std::path::Path::new(&path)))
         .transpose()?
         .map(|path| path.to_string_lossy().into_owned());
-    // Without a workspace of its own the discussion uses its sidebar folder's one, if any.
+    // Without a workspace of its own the discussion uses its sidebar folder's one, if any. The
+    // folder layout stays locked until the discussion is saved, so a folder workspace change
+    // cannot overwrite this choice or be lost behind it.
+    let layout = folder_runtime::layout(&engine)?;
     let inherited = match workspace {
         Some(_) => None,
-        None => folder_runtime::inherited_workspace(&engine, &id)?,
+        None => layout.session_workspace(&id),
     };
-    edit_session(&engine, &id, |session| {
+    let session = edit_session(&engine, &id, |session| {
         session.workspace_from_folder = workspace.is_none() && inherited.is_some();
         change_workspace(session, workspace.or(inherited))
-    })
+    });
+    drop(layout);
+    session
 }
 
 /// Moves the discussion to another workspace. A provider session belongs to the workspace where
