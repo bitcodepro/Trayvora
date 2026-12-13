@@ -344,7 +344,7 @@ fn import_session(engine: AppState<'_>, path: PathBuf) -> Result<Session, String
     engine.store.import_legacy(&path)
 }
 
-fn edit_session(
+pub(crate) fn edit_session(
     engine: &Engine,
     id: &str,
     edit: impl FnOnce(&mut Session) -> Result<(), String>,
@@ -394,22 +394,36 @@ fn set_workspace(
         .map(|path| workspace::local_folder(std::path::Path::new(&path)))
         .transpose()?
         .map(|path| path.to_string_lossy().into_owned());
+    // Without a workspace of its own the discussion uses its sidebar folder's one, if any.
+    let inherited = match workspace {
+        Some(_) => None,
+        None => folder_runtime::inherited_workspace(&engine, &id)?,
+    };
     edit_session(&engine, &id, |session| {
-        if session.workspace != workspace {
-            require_empty_queue(session)?;
-            // A provider session belongs to the workspace where it was started.
-            session
-                .provider_sessions
-                .retain(|agent, _| agent == "claude" && session.claude_binding.is_some());
-            decision_runtime::rotate_binding(session, "codex");
-            if session.claude_binding.is_none() {
-                session.claude_run_profile = None;
-                decision_runtime::rotate_binding(session, "claude");
-            }
-            session.workspace = workspace;
-        }
-        Ok(())
+        session.workspace_from_folder = workspace.is_none() && inherited.is_some();
+        change_workspace(session, workspace.or(inherited))
     })
+}
+
+/// Moves the discussion to another workspace. A provider session belongs to the workspace where
+/// it was started, so the agents start new ones.
+pub(crate) fn change_workspace(
+    session: &mut Session,
+    workspace: Option<String>,
+) -> Result<(), String> {
+    if session.workspace != workspace {
+        require_empty_queue(session)?;
+        session
+            .provider_sessions
+            .retain(|agent, _| agent == "claude" && session.claude_binding.is_some());
+        decision_runtime::rotate_binding(session, "codex");
+        if session.claude_binding.is_none() {
+            session.claude_run_profile = None;
+            decision_runtime::rotate_binding(session, "claude");
+        }
+        session.workspace = workspace;
+    }
+    Ok(())
 }
 
 fn current_settings(engine: &Engine) -> Result<Settings, String> {
@@ -1162,7 +1176,7 @@ mod composer_tests {
     }
 }
 
-fn require_empty_queue(session: &Session) -> Result<(), String> {
+pub(crate) fn require_empty_queue(session: &Session) -> Result<(), String> {
     if session.queue.iter().any(|entry| {
         matches!(
             entry.status,
@@ -2674,6 +2688,7 @@ fn main() {
             folder_runtime::add_discussion_folder,
             folder_runtime::rename_discussion_folder,
             folder_runtime::collapse_discussion_folder,
+            folder_runtime::set_discussion_folder_workspace,
             folder_runtime::validate_discussion_move,
             folder_runtime::move_discussion_items,
             folder_runtime::remove_discussion_folder,

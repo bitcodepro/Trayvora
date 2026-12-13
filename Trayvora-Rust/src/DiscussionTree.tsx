@@ -10,17 +10,24 @@ import {
   ChevronRight,
   Folder,
   FolderOpen,
+  HardDrive,
   MessageSquare,
   Trash2,
 } from "lucide-react";
 import "./discussion-tree.css";
+import { t } from "./i18n";
 
 export type TreeItem = { kind: "folder" | "session"; id: string };
 export type FolderLayout = {
   revision: number;
   folders: Record<
     string,
-    { name: string; parent: string | null; collapsed: boolean }
+    {
+      name: string;
+      parent: string | null;
+      collapsed: boolean;
+      workspace?: string | null;
+    }
   >;
   rooms: Record<string, string>;
 };
@@ -37,6 +44,8 @@ export type DiscussionTreeProps = {
   renameFolder: (id: string) => void;
   collapse: (id: string, collapsed: boolean) => void;
   removeFolder: (id: string, recursive: boolean) => void;
+  /** Chooses (clear = false) or removes the workspace a folder's discussions use. */
+  folderWorkspace: (id: string, clear: boolean) => void;
   move: (items: TreeItem[], destination: string | null) => void | Promise<void>;
   validateMove: (
     items: TreeItem[],
@@ -48,6 +57,7 @@ export type DiscussionRow = TreeItem & {
   depth: number;
   parent: string | null;
   collapsed: boolean;
+  workspace?: string | null;
 };
 type Row = DiscussionRow;
 const EMPTY_ROWS: Row[] = [];
@@ -314,7 +324,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
               setMenu({
                 row,
                 x: Math.min(event.clientX, window.innerWidth - 245),
-                y: Math.min(event.clientY, window.innerHeight - 270),
+                y: Math.min(event.clientY, window.innerHeight - 340),
               });
             }}
             onDragStart={(event) => beginDrag(event, row)}
@@ -358,6 +368,15 @@ export function DiscussionTree(props: DiscussionTreeProps) {
               <MessageSquare size={15} />
             )}
             <span className="discussion-tree-name">{row.label}</span>
+            {row.kind === "folder" && row.workspace && (
+              <span
+                className="discussion-tree-workspace"
+                title={`${t("Workspace for this folder's discussions:")} ${row.workspace}`}
+                aria-label={`${t("Workspace:")} ${row.workspace}`}
+              >
+                <HardDrive size={12} />
+              </span>
+            )}
             <button
               className="discussion-tree-delete"
               aria-label={
@@ -373,7 +392,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
                   setMenu({
                     row,
                     x: Math.min(event.clientX, window.innerWidth - 245),
-                    y: Math.min(event.clientY, window.innerHeight - 270),
+                    y: Math.min(event.clientY, window.innerHeight - 340),
                   });
               }}
             >
@@ -460,6 +479,26 @@ export function DiscussionTree(props: DiscussionTreeProps) {
           )}
           {menu.row.kind === "folder" ? (
             <>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  props.folderWorkspace(menu.row.id, false);
+                  setMenu(null);
+                }}
+              >
+                {menu.row.workspace ? "Change workspace…" : "Set workspace…"}
+              </button>
+              {menu.row.workspace && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    props.folderWorkspace(menu.row.id, true);
+                    setMenu(null);
+                  }}
+                >
+                  Remove workspace
+                </button>
+              )}
               <button
                 role="menuitem"
                 onClick={() => {

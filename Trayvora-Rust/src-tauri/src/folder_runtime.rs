@@ -35,6 +35,116 @@ fn edit(
     Ok(current.clone())
 }
 
+/// The workspace the discussion inherits from its sidebar folder.
+pub(crate) fn inherited_workspace(engine: &Engine, id: &str) -> Result<Option<String>, String> {
+    Ok(tree(engine)?.session_workspace(id))
+}
+
+/// A discussion whose workspace has to follow its folder's.
+struct Follow {
+    id: String,
+    workspace: Option<String>,
+}
+
+/// The discussions among `sessions` whose inherited workspace changes in `layout`. A discussion
+/// with a workspace of its own keeps it. A discussion still answering or with waiting messages
+/// stops the change, as choosing its workspace directly does.
+fn plan_follow(
+    engine: &Engine,
+    layout: &FolderTree,
+    sessions: impl IntoIterator<Item = String>,
+) -> Result<Vec<Follow>, String> {
+    let jobs = lock(&engine.jobs)?;
+    let mut changes = Vec::new();
+    for id in sessions {
+        let session = engine.store.get_session(&id)?;
+        let Some(workspace) = follow_target(&session, layout) else {
+            continue;
+        };
+        if jobs.contains_key(&id) || crate::require_empty_queue(&session).is_err() {
+            return Err(format!(
+                "“{}” is answering or has waiting messages. Let them finish or stop them before changing its folder's workspace.",
+                session.title
+            ));
+        }
+        changes.push(Follow { id, workspace });
+    }
+    Ok(changes)
+}
+
+/// The workspace the discussion has to move to, or None when it stays where it is.
+fn follow_target(session: &Session, layout: &FolderTree) -> Option<Option<String>> {
+    if session.workspace.is_some() && !session.workspace_from_folder {
+        return None;
+    }
+    let workspace = layout.session_workspace(&session.id);
+    (session.workspace != workspace).then_some(workspace)
+}
+
+fn apply_follow(engine: &Engine, changes: Vec<Follow>) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for change in changes {
+        let workspace = change.workspace;
+        if let Err(error) = crate::edit_session(engine, &change.id, |session| {
+            session.workspace_from_folder = workspace.is_some();
+            crate::change_workspace(session, workspace)
+        }) {
+            problems.push(error);
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join(" "))
+    }
+}
+
+/// Changes the folder layout and moves the discussions in `affected` (read from the new layout)
+/// to the workspace they now inherit.
+fn edit_following(
+    engine: &Engine,
+    update: impl FnOnce(&mut FolderTree) -> Result<(), String>,
+    affected: impl FnOnce(&FolderTree, &FolderTree) -> Vec<String>,
+) -> Result<FolderTree, String> {
+    let mut current = tree(engine)?;
+    let mut next = current.clone();
+    update(&mut next)?;
+    let changes = plan_follow(engine, &next, affected(&current, &next))?;
+    save(engine, &mut current, next)?;
+    apply_follow(engine, changes)?;
+    Ok(current.clone())
+}
+
+/// The discussions in the folder and in every folder below it.
+fn sessions_under(layout: &FolderTree, folder: &str) -> Vec<String> {
+    layout
+        .plan_subtree(folder)
+        .map(|plan| plan.rooms.into_iter().collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) async fn set_discussion_folder_workspace(
+    engine: AppState<'_>,
+    id: String,
+    workspace: Option<String>,
+) -> Result<FolderTree, String> {
+    let engine = engine.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace = workspace
+            .map(|path| crate::workspace::local_folder(std::path::Path::new(&path)))
+            .transpose()?
+            .map(|path| path.to_string_lossy().into_owned());
+        edit_following(
+            &engine,
+            |layout| layout.set_workspace(&id, workspace),
+            |_, next| sessions_under(next, &id),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub(crate) fn get_discussion_folders(engine: AppState<'_>) -> Result<FolderTree, String> {
     Ok(tree(&engine)?.clone())
@@ -177,9 +287,20 @@ pub(crate) fn move_discussion_items(
     parent: Option<String>,
     revision: u64,
 ) -> Result<FolderTree, String> {
-    edit(&engine, |layout| {
-        apply_move(&engine, layout, &items, parent.as_deref(), revision)
-    })
+    edit_following(
+        &engine,
+        |layout| apply_move(&engine, layout, &items, parent.as_deref(), revision),
+        |_, next| {
+            let mut moved = Vec::new();
+            for item in &items {
+                match item.kind {
+                    ItemKind::Session => moved.push(item.id.clone()),
+                    ItemKind::Folder => moved.extend(sessions_under(next, &item.id)),
+                }
+            }
+            moved
+        },
+    )
 }
 
 #[tauri::command]
@@ -188,10 +309,15 @@ pub(crate) fn remove_discussion_folder(
     id: String,
     revision: u64,
 ) -> Result<FolderTree, String> {
-    edit(&engine, |layout| {
-        check_revision(layout, revision)?;
-        layout.remove_only(&id)
-    })
+    edit_following(
+        &engine,
+        |layout| {
+            check_revision(layout, revision)?;
+            layout.remove_only(&id)
+        },
+        // Its discussions and folders move up a level and inherit from there.
+        |current, _| sessions_under(current, &id),
+    )
 }
 
 #[tauri::command]
@@ -215,7 +341,18 @@ pub(crate) fn create_session(
         return Err("The selected folder no longer exists.".into());
     }
     let mut next = current.clone();
-    let session = engine.store.create_session(title, None)?;
+    // A discussion created in a folder starts in the folder's workspace.
+    let inherited = current.workspace_for(Some(parent));
+    let mut session = engine.store.create_session(title, inherited.clone())?;
+    if inherited.is_some() {
+        session = engine
+            .store
+            .update_session(&session.id, |session| {
+                session.workspace_from_folder = true;
+                Ok(())
+            })
+            .map(|(session, ())| session)?;
+    }
     let result = next
         .assign(&session.id, Some(parent.to_owned()))
         .and_then(|_| save(engine, &mut current, next));
@@ -327,4 +464,63 @@ pub(crate) async fn delete_discussion_subtree(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_discussion_follows_its_folder_workspace_unless_it_chose_its_own() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::new(scratch.path().to_owned()).unwrap();
+        let mut layout = FolderTree::default();
+        let project = layout.add("Project", None).unwrap();
+        let inner = layout.add("Inner", Some(project.clone())).unwrap();
+        layout.set_workspace(&project, Some("C:\\work\\project".into())).unwrap();
+        let mut plain = store.create_session("Plain".into(), None).unwrap();
+        layout.assign(&plain.id, Some(inner.clone())).unwrap();
+        // A discussion without its own workspace, in a folder below one with a workspace.
+        assert_eq!(
+            follow_target(&plain, &layout),
+            Some(Some("C:\\work\\project".into()))
+        );
+        plain.workspace = Some("C:\\work\\project".into());
+        plain.workspace_from_folder = true;
+        assert_eq!(follow_target(&plain, &layout), None);
+        // The nearer folder's workspace wins; clearing it goes back to the outer one.
+        layout.set_workspace(&inner, Some("C:\\work\\inner".into())).unwrap();
+        assert_eq!(
+            follow_target(&plain, &layout),
+            Some(Some("C:\\work\\inner".into()))
+        );
+        layout.set_workspace(&project, None).unwrap();
+        layout.set_workspace(&inner, None).unwrap();
+        assert_eq!(follow_target(&plain, &layout), Some(None));
+        // A workspace the discussion chose itself is kept whatever its folder has.
+        layout.set_workspace(&project, Some("C:\\work\\project".into())).unwrap();
+        let mut own = store.create_session("Own".into(), Some("C:\\mine".into())).unwrap();
+        layout.assign(&own.id, Some(project.clone())).unwrap();
+        assert_eq!(follow_target(&own, &layout), None);
+        // Moved out of the folder, an inherited workspace is dropped, an own one stays.
+        plain.workspace = Some("C:\\work\\project".into());
+        layout.assign(&plain.id, None).unwrap();
+        layout.assign(&own.id, None).unwrap();
+        assert_eq!(follow_target(&plain, &layout), Some(None));
+        own.workspace_from_folder = false;
+        assert_eq!(follow_target(&own, &layout), None);
+    }
+
+    #[test]
+    fn the_inherited_flag_is_saved_only_when_set() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::new(scratch.path().to_owned()).unwrap();
+        let mut session = store.create_session("A".into(), None).unwrap();
+        assert!(serde_json::to_value(&session).unwrap().get("workspaceFromFolder").is_none());
+        session.workspace_from_folder = true;
+        let saved = serde_json::to_value(&session).unwrap();
+        assert_eq!(saved["workspaceFromFolder"], true);
+        let loaded: Session = serde_json::from_value(saved).unwrap();
+        assert!(loaded.workspace_from_folder);
+    }
 }

@@ -44,6 +44,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.discussion-tree-workspace {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+.discussion-tree-row.selected .discussion-tree-workspace {
+  color: inherit;
+}
 .discussion-tree-row > svg {
   flex-shrink: 0;
 }

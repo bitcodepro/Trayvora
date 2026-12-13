@@ -83,6 +83,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import RecordingLevel from "./RecordingLevel";
 import ReadableReply from "./ReadableReply";
+import { t } from "./i18n";
 import "./theme.css";
 import "./app.css";
 import "./appearance.css";
@@ -132,6 +133,8 @@ type Session = {
   id: string;
   title: string;
   workspace: string | null;
+  /** The workspace comes from the discussion's sidebar folder. */
+  workspaceFromFolder?: boolean;
   explorerFolders?: string[];
   messages: Message[];
   missingLegacyAttachments?: string[];
@@ -2187,6 +2190,58 @@ export default function App() {
     }
   }
 
+  // The workspace a discussion in the sidebar folder `folder` inherits: the nearest folder on
+  // the way up that has one.
+  function folderWorkspace(folder: string | undefined): string | null {
+    const seen = new Set<string>();
+    while (folder && !seen.has(folder)) {
+      seen.add(folder);
+      const entry = folderLayout.folders[folder];
+      if (!entry) return null;
+      if (entry.workspace) return entry.workspace;
+      folder = entry.parent ?? undefined;
+    }
+    return null;
+  }
+
+  // Changing a folder's workspace (or moving discussions between folders) moves the discussions
+  // that use it, so the open one and the list are read again.
+  async function reloadAfterFolderChange() {
+    await refresh();
+    const id = activeId.current;
+    if (!id) return;
+    const session = await run<Session>("get_session", { id });
+    if (session && activeId.current === id) {
+      upsert(session);
+      setActive(session);
+    }
+  }
+
+  async function setFolderWorkspace(id: string, clear: boolean) {
+    let path: string | null = null;
+    if (!clear) {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      path = picked;
+    }
+    const layout = await changeFolder("set_discussion_folder_workspace", {
+      id,
+      workspace: path,
+    });
+    if (layout) await reloadAfterFolderChange();
+  }
+
+  // Drops the discussion's own workspace, so it uses its folder's again.
+  async function useFolderWorkspace() {
+    const id = activeId.current;
+    if (!id) return;
+    const session = await run<Session>("set_workspace", { id, workspace: null });
+    if (session) {
+      upsert(session);
+      if (activeId.current === id) setActive(session);
+    }
+  }
+
   async function workspace() {
     const version = selectVersion.current;
     let id = activeId.current;
@@ -2242,11 +2297,12 @@ export default function App() {
   }
 
   async function moveTreeItems(items: TreeItem[], parent: string | null) {
-    await changeFolder("move_discussion_items", {
+    const layout = await changeFolder("move_discussion_items", {
       items,
       parent,
       revision: folderLayout.revision,
     });
+    if (layout) await reloadAfterFolderChange();
   }
 
   async function removeFolder(id: string, recursive: boolean) {
@@ -2256,10 +2312,10 @@ export default function App() {
           "Remove this folder and move its contents to the parent folder?",
         )
       )
-        await changeFolder("remove_discussion_folder", {
+        (await changeFolder("remove_discussion_folder", {
           id,
           revision: folderLayout.revision,
-        });
+        })) && (await reloadAfterFolderChange());
       return;
     }
     const plan = await run<{
@@ -3128,6 +3184,7 @@ export default function App() {
                 })
               }
               removeFolder={(id, recursive) => void removeFolder(id, recursive)}
+              folderWorkspace={(id, clear) => void setFolderWorkspace(id, clear)}
               move={moveTreeItems}
               validateMove={async (items, parent) =>
                 (await run<boolean>("validate_discussion_move", {
@@ -3219,10 +3276,37 @@ export default function App() {
             >
               {headerCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
             </button>
-            <button onClick={() => void workspace()}>
+            <button
+              title={
+                active?.workspace
+                  ? `${t(
+                      active.workspaceFromFolder
+                        ? "Workspace from the discussion's folder:"
+                        : "This discussion's own workspace:",
+                    )} ${active.workspace}. ${t("Click to choose another folder for this discussion only.")}`
+                  : "Choose a workspace folder for this discussion"
+              }
+              onClick={() => void workspace()}
+            >
               <FolderOpen size={15} />
-              {active?.workspace ? "Workspace" : "Add folder"}
+              {active?.workspace
+                ? active.workspaceFromFolder
+                  ? "Folder workspace"
+                  : "Workspace"
+                : "Add folder"}
             </button>
+            {active?.workspace &&
+              !active.workspaceFromFolder &&
+              folderWorkspace(folderLayout.rooms[active.id]) && (
+                <button
+                  title={`${t("Use the folder's workspace instead:")} ${folderWorkspace(
+                    folderLayout.rooms[active.id],
+                  )}`}
+                  onClick={() => void useFolderWorkspace()}
+                >
+                  Use folder's
+                </button>
+              )}
             <button title="Toggle Files" onClick={() => setRight(!right)}>
               <PanelRightClose size={16} />
             </button>

@@ -271,6 +271,7 @@ impl LegacyImport {
                 name: folder.name.clone(),
                 parent: Some(parent),
                 collapsed: folder.collapsed,
+                workspace: None,
             });
         }
         for old in catalog.chats.keys() {
@@ -393,6 +394,7 @@ fn placement(j: &Journal, owned: &BTreeMap<String, String>) -> Placement {
             name: "Imported Trayvora".into(),
             parent: None,
             collapsed: false,
+            workspace: None,
         },
     );
     let rooms = owned

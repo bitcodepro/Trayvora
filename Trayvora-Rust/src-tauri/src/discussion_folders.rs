@@ -29,6 +29,10 @@ pub struct Folder {
     pub name: String,
     pub parent: Option<String>,
     pub collapsed: bool,
+    /// The working folder of every discussion in this folder (and in folders below it without
+    /// their own) that has not chosen one itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +64,9 @@ pub(crate) struct VisibleRow {
     depth: usize,
     parent: Option<String>,
     collapsed: bool,
+    /// A folder's own workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 pub(crate) fn search_query(query: &str) -> Result<String, String> {
@@ -146,6 +153,7 @@ pub(crate) fn visible_rows(
                     depth,
                     parent: container.map(str::to_owned),
                     collapsed: false,
+                    workspace: None,
                 }));
             }
             continue;
@@ -162,6 +170,7 @@ pub(crate) fn visible_rows(
                 depth: depth - 1,
                 parent: parent(layout, folder.parent.as_deref()).map(str::to_owned),
                 collapsed: folder.collapsed,
+                workspace: folder.workspace.clone(),
             });
             if folder.collapsed && query.is_empty() {
                 continue;
@@ -332,6 +341,7 @@ impl FolderTree {
                         name: label,
                         parent,
                         collapsed: folder.collapsed,
+                        workspace: None,
                     },
                 );
             }
@@ -420,9 +430,41 @@ impl FolderTree {
                 name: label,
                 parent,
                 collapsed: false,
+                workspace: None,
             },
         );
         Ok(id)
+    }
+    /// Sets or clears a folder's own workspace.
+    pub fn set_workspace(&mut self, id: &str, workspace: Option<String>) -> Result<(), String> {
+        let folder = self.folders.get(id).ok_or("Folder not found.")?;
+        if folder.workspace == workspace {
+            return Ok(());
+        }
+        self.bump()?;
+        self.folders.get_mut(id).unwrap().workspace = workspace;
+        Ok(())
+    }
+    /// The workspace a discussion placed in `folder` inherits: the nearest folder on the way up
+    /// that has one.
+    pub fn workspace_for(&self, folder: Option<&str>) -> Option<String> {
+        let mut seen = BTreeSet::new();
+        let mut current = folder.map(str::to_owned);
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let folder = self.folders.get(&id)?;
+            if folder.workspace.is_some() {
+                return folder.workspace.clone();
+            }
+            current = folder.parent.clone();
+        }
+        None
+    }
+    /// The discussion's inherited workspace.
+    pub fn session_workspace(&self, session: &str) -> Option<String> {
+        self.workspace_for(self.rooms.get(session).map(String::as_str))
     }
     pub fn rename(&mut self, id: &str, label: &str) -> Result<(), String> {
         let folder = self.folders.get(id).ok_or("Folder not found.")?;
@@ -681,6 +723,30 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_folder_workspace_is_inherited_and_survives_a_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("folders.json");
+        let mut tree = FolderTree::default();
+        let outer = tree.add("Outer", None).unwrap();
+        let inner = tree.add("Inner", Some(outer.clone())).unwrap();
+        let room = Uuid::new_v4().to_string();
+        tree.assign(&room, Some(inner.clone())).unwrap();
+        assert_eq!(tree.session_workspace(&room), None);
+        tree.set_workspace(&outer, Some("D:\\outer".into())).unwrap();
+        assert_eq!(tree.session_workspace(&room).as_deref(), Some("D:\\outer"));
+        tree.set_workspace(&inner, Some("D:\\inner".into())).unwrap();
+        assert_eq!(tree.session_workspace(&room).as_deref(), Some("D:\\inner"));
+        assert_eq!(tree.session_workspace("not-in-a-folder"), None);
+        // Removing the inner folder moves the discussion up, to the outer workspace.
+        let mut removed = tree.clone();
+        removed.remove_only(&inner).unwrap();
+        assert_eq!(removed.session_workspace(&room).as_deref(), Some("D:\\outer"));
+        save(&path, &tree).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.folders[&inner].workspace.as_deref(), Some("D:\\inner"));
+    }
+
+    #[test]
     fn batch_move_omits_selected_descendants_and_rejects_cycles() {
         let mut tree = FolderTree::default();
         let parent = tree.add("Parent", None).unwrap();
@@ -750,6 +816,7 @@ mod tests {
                 name: "Cycle".into(),
                 parent: Some(cycle.clone()),
                 collapsed: false,
+                workspace: None,
             },
         );
         tree.rooms.insert(Uuid::new_v4().to_string(), root.clone());
@@ -777,6 +844,7 @@ mod legacy_merge_tests {
                     name: "Imported Trayvora".into(),
                     parent: None,
                     collapsed: false,
+                    workspace: None,
                 },
             ),
             (
@@ -785,6 +853,7 @@ mod legacy_merge_tests {
                     name: "Nested".into(),
                     parent: Some(root.clone()),
                     collapsed: true,
+                    workspace: None,
                 },
             ),
         ]);
@@ -853,6 +922,7 @@ mod legacy_merge_tests {
                 name: "User-owned".into(),
                 parent: None,
                 collapsed: false,
+                workspace: None,
             },
         );
         tree.merge_legacy_placement(&p2, &BTreeSet::from([room2.clone()]))

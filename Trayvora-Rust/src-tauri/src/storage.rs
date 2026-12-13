@@ -91,6 +91,10 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub workspace: Option<String>,
+    /// `workspace` comes from the discussion's sidebar folder, not from the discussion itself,
+    /// so it follows that folder's workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_from_folder: bool,
     #[serde(default)]
     pub explorer_folders: Vec<String>,
     #[serde(default)]
@@ -263,6 +267,7 @@ impl Store {
             id: Uuid::new_v4().to_string(),
             title,
             workspace,
+            workspace_from_folder: false,
             explorer_folders: vec![],
             messages: vec![],
             updated_at: now(),
@@ -602,6 +607,7 @@ impl Store {
                 .and_then(Value::as_str)
                 .or_else(|| object.get("CodexWorkspace").and_then(Value::as_str))
                 .map(str::to_owned),
+            workspace_from_folder: false,
             explorer_folders: vec![],
             messages,
             updated_at: object
