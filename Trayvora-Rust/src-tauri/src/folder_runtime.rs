@@ -337,15 +337,17 @@ pub(crate) fn create_session(
 // Only the backend can enqueue cleanup. A retry never accepts a path or ID from the UI.
 // Durable tombstones repopulate this set on startup if Windows still holds a file open.
 pub(crate) fn retry_cleanup(engine: &Engine) -> Result<usize, String> {
-    let pending = lock(&engine.pending_cleanup)?.clone();
+    let pending: Vec<_> = lock(&engine.pending_cleanup)?
+        .clone()
+        .into_iter()
+        .filter(|id| matches!(engine.store.was_deleted(id), Ok(true)))
+        .collect();
+    let requests = purge_requests(engine, &pending);
     for id in pending {
-        if !matches!(engine.store.was_deleted(&id), Ok(true)) {
-            continue;
-        }
         let attachments = engine.attachments.delete_session(&id);
         let snapshots = crate::session_changes::purge(engine, &id);
         let history = engine.store.cleanup_deleted_history(&id);
-        if attachments.is_ok() && snapshots.is_ok() && history.is_ok() {
+        if requests.is_ok() && attachments.is_ok() && snapshots.is_ok() && history.is_ok() {
             lock(&engine.pending_cleanup)?.remove(&id);
         }
     }
@@ -377,6 +379,13 @@ fn delete_record(engine: &Engine, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn purge_requests(engine: &Engine, deleted: &[String]) -> Result<(), String> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    crate::request_history::shared(&engine.data_root)?.purge_discussions(deleted)
+}
+
 fn deletion_outcome(
     engine: &Engine,
     current: &mut FolderTree,
@@ -384,6 +393,18 @@ fn deletion_outcome(
     deleted: Vec<String>,
     mut problems: Vec<String>,
 ) -> Deletion {
+    // Use the committed subset, never the planned subtree. A partial deletion
+    // must not erase the history of a discussion that is still present.
+    if let Err(error) = purge_requests(engine, &deleted) {
+        engine
+            .pending_cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(deleted.iter().cloned());
+        problems.push(format!(
+            "Request history cleanup pending. Trayvora will retry. {error}"
+        ));
+    }
     if let Err(error) = save(engine, current, next) {
         problems.push(format!("Could not save the folder structure: {error}"));
     }
@@ -424,47 +445,49 @@ pub(crate) async fn delete_discussion_subtree(
     revision: u64,
 ) -> Result<Deletion, String> {
     let engine = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut current = tree(&engine)?;
-        check_revision(&current, revision)?;
-        let plan = current.plan_subtree(&id)?;
-        let jobs = lock(&engine.jobs)?;
-        if plan.rooms.iter().any(|room| jobs.contains_key(room)) {
-            return Err("Stop the active responses in this folder before deleting it.".into());
-        }
-        let mut next = current.clone();
-        next.remove_subtree(&plan)?;
-        let mut deleted = vec![];
-        let mut problems = vec![];
-        for room in &plan.rooms {
-            match delete_record(&engine, room) {
-                Ok(()) => deleted.push(room.clone()),
-                Err(error) => {
-                    let title = engine
-                        .store
-                        .get_session(room)
-                        .map(|session| session.title)
-                        .unwrap_or_else(|_| room.clone());
-                    problems.push(format!("{title}: {error}"));
-                }
+    tauri::async_runtime::spawn_blocking(move || delete_subtree(&engine, &id, revision))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn delete_subtree(engine: &Engine, id: &str, revision: u64) -> Result<Deletion, String> {
+    let mut current = tree(engine)?;
+    check_revision(&current, revision)?;
+    let plan = current.plan_subtree(id)?;
+    let jobs = lock(&engine.jobs)?;
+    if plan.rooms.iter().any(|room| jobs.contains_key(room)) {
+        return Err("Stop the active responses in this folder before deleting it.".into());
+    }
+    let mut next = current.clone();
+    next.remove_subtree(&plan)?;
+    let mut deleted = vec![];
+    let mut problems = vec![];
+    for room in &plan.rooms {
+        match delete_record(engine, room) {
+            Ok(()) => deleted.push(room.clone()),
+            Err(error) => {
+                let title = engine
+                    .store
+                    .get_session(room)
+                    .map(|session| session.title)
+                    .unwrap_or_else(|_| room.clone());
+                problems.push(format!("{title}: {error}"));
             }
         }
-        if deleted.len() != plan.rooms.len() {
-            next = current.clone();
-            for id in &deleted {
-                next.assign(id, None)?;
-            }
+    }
+    if deleted.len() != plan.rooms.len() {
+        next = current.clone();
+        for id in &deleted {
+            next.assign(id, None)?;
         }
-        Ok(deletion_outcome(
-            &engine,
-            &mut current,
-            next,
-            deleted,
-            problems,
-        ))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    }
+    Ok(deletion_outcome(
+        engine,
+        &mut current,
+        next,
+        deleted,
+        problems,
+    ))
 }
 
 #[tauri::command]
@@ -507,6 +530,129 @@ pub(crate) fn effective_session_workspace(
 mod deletion_tests {
     use super::*;
     use std::fs;
+
+    fn saved_request(root: &std::path::Path, id: &str) -> String {
+        use crate::request_history::{shared, Status};
+        let history = shared(root).unwrap();
+        history.name_conversation(id, "Test chat").unwrap();
+        let request = history
+            .start_message("prompt", Some(id), Some("msg"))
+            .unwrap();
+        history
+            .finish(
+                &request,
+                Status::Completed,
+                "answer",
+                Some("detail"),
+                "tool log",
+            )
+            .unwrap();
+        request
+    }
+
+    #[test]
+    fn subtree_deletion_cleans_request_history_for_its_chats_only() {
+        use crate::request_history::{close, shared};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let engine = crate::setup_engine(root.to_owned()).unwrap();
+        let mut parent = String::new();
+        let mut child = String::new();
+        edit(&engine, |layout| {
+            parent = layout.add("Team", None)?;
+            child = layout.add("Nested", Some(parent.clone()))?;
+            Ok(())
+        })
+        .unwrap();
+        let a = create_session(&engine, "A".into(), Some(&parent)).unwrap();
+        let b = create_session(&engine, "B".into(), Some(&child)).unwrap();
+        let other = create_session(&engine, "Other".into(), None).unwrap();
+        let first = saved_request(root, &a.id);
+        let second = saved_request(root, &b.id);
+        let kept = saved_request(root, &other.id);
+        let history = shared(root).unwrap();
+        let unfinished = history.start("late", Some(&b.id)).unwrap();
+        history.select_conversation(&a.id).unwrap();
+        let revision = tree(&engine).unwrap().revision;
+        let result = delete_subtree(&engine, &parent, revision).unwrap();
+        assert_eq!(result.deleted.len(), 2);
+        assert_eq!(result.pending_cleanup, 0);
+        for request in [&first, &second, &unfinished] {
+            assert!(history.find(request).unwrap().is_none());
+        }
+        history.name_conversation(&a.id, "Late title").unwrap();
+        assert!(history
+            .start_message("late", Some(&a.id), Some("msg"))
+            .is_err());
+        let (chats, active) = history.conversations().unwrap();
+        assert!(active.is_none());
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, other.id);
+        assert_eq!(
+            history.find(&kept).unwrap().unwrap().tool_summary,
+            "tool log"
+        );
+        drop(history);
+        close(root);
+    }
+
+    #[test]
+    fn failed_sqlite_purge_rolls_back_and_retries_in_place_or_after_restart() {
+        use crate::request_history::{close, shared};
+        for restart in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let mut engine = crate::setup_engine(root.to_owned()).unwrap();
+            let room = create_session(&engine, "Delete".into(), None).unwrap();
+            let request = saved_request(root, &room.id);
+            let kept = create_session(&engine, "Keep".into(), None).unwrap();
+            let other = saved_request(root, &kept.id);
+            let db = rusqlite::Connection::open(root.join("history/history.db")).unwrap();
+            // Abort the second DELETE, so a partial commit would lose consistency.
+            db.execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON chats BEGIN
+                 SELECT RAISE(ABORT,'test failure'); END;",
+            )
+            .unwrap();
+            let deletion = delete_session(&engine, &room.id).unwrap();
+            assert_eq!(deletion.pending_cleanup, 1);
+            assert!(engine.store.was_deleted(&room.id).unwrap());
+            assert_eq!(retry_cleanup(&engine).unwrap(), 1);
+            let history = shared(root).unwrap();
+            assert!(history.find(&request).unwrap().is_none());
+            assert_eq!(history.recent(None).unwrap().len(), 1);
+            assert!(history.find(&other).unwrap().is_some());
+            assert_eq!(history.conversations().unwrap().0[0].id, kept.id);
+            drop(history);
+            let counts = || {
+                db.query_row(
+                    "SELECT (SELECT count(*) FROM requests), (SELECT count(*) FROM chats),
+                        (SELECT count(*) FROM deleted_discussions)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(counts(), (2, 2, 0));
+            if restart {
+                drop(engine);
+                close(root);
+                engine = crate::setup_engine(root.to_owned()).unwrap();
+                assert_eq!(retry_cleanup(&engine).unwrap(), 1);
+            }
+            db.execute_batch("DROP TRIGGER refuse;").unwrap();
+            assert_eq!(retry_cleanup(&engine).unwrap(), 0);
+            assert_eq!(counts(), (1, 1, 1));
+            assert!(shared(root).unwrap().find(&request).unwrap().is_none());
+            close(root);
+        }
+    }
 
     #[test]
     fn chat_removes_sent_or_unsent_copies_only_and_blocks_late_writes() {

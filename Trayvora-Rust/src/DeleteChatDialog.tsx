@@ -85,7 +85,7 @@ export function DeleteChatDialog({ target, close, onDeleted }: {
             : "Attachment size unavailable"}</small>
         </div>
       </div>
-      <p>{folder ? "This removes the folder, all subfolders and their chats" : "This removes the chat"}, including messages, drafts, local attachment copies and review snapshots. <strong>This cannot be undone.</strong></p>
+      <p>{folder ? "This removes the folder, all subfolders and their chats" : "This removes the chat"}, including messages, drafts, request history, local attachment copies and review snapshots. <strong>This cannot be undone.</strong></p>
       <p>Original files, workspace files and chat history in Codex and Claude stay intact.</p>
     </> : !error && <p role="status">Checking attachments…</p>}
     {error && <div role="alert">{error}</div>}
@@ -130,7 +130,7 @@ export function FileCleanupNotice({ initial }: { initial?: number }) {
   }, [initial, attempt]);
   if (!pending && !error) return null;
   return <div role="status" className="chat-cleanup-notice">
-    <span>{error || ("File cleanup pending for " + count(pending, "deleted chat") + ". Close any open copies. Trayvora will retry automatically.")}</span>
+    <span>{error || ("Cleanup pending for " + count(pending, "deleted chat") + ". Trayvora will retry removing local files and request history automatically.")}</span>
     <button disabled={busy} onClick={() => setAttempt(value => value + 1)}>
       <RefreshCw size={14}/>Retry cleanup
     </button>

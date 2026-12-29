@@ -1357,7 +1357,7 @@
   "Attachment size unavailable": "Розмір вкладення невідомий",
   "This removes the folder, all subfolders and their chats": "Буде видалено папку, усі підпапки та їхні чати",
   "This removes the chat": "Буде видалено чат",
-  ", including messages, drafts, local attachment copies and review snapshots.": ", включно з повідомленнями, чернетками, локальними копіями вкладень і знімками перевірок.",
+  ", including messages, drafts, request history, local attachment copies and review snapshots.": ", включно з повідомленнями, чернетками, історією запитів, локальними копіями вкладень і знімками перевірок.",
   "This cannot be undone.": "Цю дію неможливо скасувати.",
   "Original files, workspace files and chat history in Codex and Claude stay intact.": "Оригінали файлів, робочі файли та історія в Codex і Claude залишаться без змін.",
   "Checking attachments…": "Перевірка вкладень…",

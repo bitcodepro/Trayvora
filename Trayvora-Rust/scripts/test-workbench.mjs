@@ -275,5 +275,18 @@ const unbound=await session('Unbound Codex');
 await submit(unbound,'codex','probe work empty');
 await complete(unbound,1,40000);
 console.log('OK unbound local Codex');
+const listHistory=chatId=>call('history_requests',{chatId,errorsOnly:false});
+const recorded=await listHistory(second);
+assert.equal(recorded.length,1);
+const recordId=recorded[0].id;
+const detail=await call('history_request',{id:recordId});
+assert(detail.prompt.includes('probe work discussion') && detail.answer.includes('FIRST_OK'));
+assert.equal((await call('delete_session',{id:second})).pendingCleanup,0);
+assert.equal(await call('history_request',{id:recordId}),null);
+assert.equal((await listHistory(second)).length,0);
+assert(!(await listHistory(null)).some(row=>row.id===recordId));
+assert(!(await call('history_chats')).chats.some(chat=>chat.id===second));
+assert((await listHistory(next)).length>0);
+console.log('OK deleted discussion removed from History, other chats retained');
 } catch(e){console.error(e.message,e.stack?.split('\n').slice(1,3));process.exitCode=1}
 finally{ws.close();clearTimeout(timer);stop()}

@@ -2,14 +2,14 @@
 //! activity and final status, per chat (a discussion here, or an imported Classic chat).
 //!
 //! The SQLite schema is the Classic one (`history\history.db`, versions 1–3) plus a `message_id`
-//! column (version 4) that points at the discussion message a request came from. One process owns
+//! column (version 4) and ID-only deletion markers (version 5). One process owns
 //! the folder through an exclusive `history.lock`; requests it left running are recovered as
 //! `Unknown` by the next owner.
 use crate::{AppState, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -17,7 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const KEEP_PER_CHAT: i64 = 200;
 const CLASSIC_LIMIT: u64 = 1024 * 1024 * 1024;
 const ABANDONED: &str = "Trayvora closed before recording the final status.";
@@ -98,9 +98,17 @@ struct Open {
     _lease: fs::File,
 }
 
+#[derive(Default)]
+struct State {
+    open: Option<Open>,
+    // Keep failed purges ahead of subsequent reads, even when acquiring the
+    // history lease failed. Durable session tombstones repopulate this on boot.
+    pending: BTreeSet<String>,
+}
+
 pub struct RequestHistory {
     directory: PathBuf,
-    state: Mutex<Option<Open>>,
+    state: Mutex<State>,
 }
 
 fn now() -> i64 {
@@ -182,6 +190,13 @@ fn migrate(connection: &mut Connection, abandoned: &str) -> rusqlite::Result<()>
             PRAGMA user_version = 4;",
         )?;
     }
+    if version < 5 {
+        transaction.execute_batch(
+            "CREATE TABLE deleted_classic_requests (id TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE deleted_discussions (id TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
+             PRAGMA user_version = 5;",
+        )?;
+    }
     transaction.execute(
         "UPDATE requests SET status = 'Unknown', finished_ms = ?1, detail = ?2
          WHERE status = 'Running';",
@@ -205,14 +220,56 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
 
 const COLUMNS: &str =
     "requests.id, started_ms, status, substr(prompt, 1, 96), chat_id, chats.title, message_id";
-const FROM: &str = "FROM requests LEFT JOIN chats ON chats.id = requests.chat_id";
+const FROM: &str = "FROM requests LEFT JOIN chats ON chats.id = requests.chat_id
+    WHERE NOT EXISTS (SELECT 1 FROM temp.pending_purge WHERE id = requests.chat_id)";
+
+// Publish the mask separately from the main transaction. If the database
+// rejects a DELETE, History can still serve other chats without exposing
+// pending rows. On restart, .deleted files rebuild this temporary table.
+fn mask_pending(connection: &mut Connection, pending: &BTreeSet<String>) -> rusqlite::Result<()> {
+    let tx = connection.transaction()?;
+    {
+        let mut mark = tx.prepare(
+            "INSERT OR IGNORE INTO temp.pending_purge (id)
+             SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM main.deleted_discussions WHERE id = ?1)",
+        )?;
+        for id in pending {
+            mark.execute([id])?;
+        }
+    }
+    tx.commit()
+}
 
 impl RequestHistory {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
-            state: Mutex::new(None),
+            state: Mutex::new(State::default()),
         }
+    }
+
+    /// Only callers with committed session tombstones can schedule a purge.
+    /// The complete batch is retried as one transaction after a lock or I/O failure.
+    pub(crate) fn purge_discussions(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.state
+            .lock()
+            .map_err(|_| "Request history is unavailable.")?
+            .pending
+            .extend(ids.iter().cloned());
+        self.with(|db| {
+            let tx = db.transaction()?;
+            // Includes prompts, answers, tool summaries and unfinished requests.
+            tx.execute_batch(
+                "DELETE FROM main.requests WHERE chat_id IN (SELECT id FROM temp.pending_purge);
+                 DELETE FROM main.chats WHERE id IN (SELECT id FROM temp.pending_purge);
+                 INSERT OR IGNORE INTO main.deleted_discussions SELECT id FROM temp.pending_purge;
+                 DELETE FROM temp.pending_purge;",
+            )?;
+            tx.commit()
+        })
     }
 
     fn with<T>(
@@ -223,7 +280,7 @@ impl RequestHistory {
             .state
             .lock()
             .map_err(|_| "Request history is unavailable.".to_owned())?;
-        if state.is_none() {
+        if state.open.is_none() {
             fs::create_dir_all(&self.directory).map_err(|error| error.to_string())?;
             let lease = exclusive(&self.directory.join("history.lock"), true).map_err(|error| {
                 format!("Request history is in use by another Trayvora: {error}")
@@ -239,20 +296,32 @@ impl RequestHistory {
                 }
                 error => error.to_string(),
             })?;
-            *state = Some(Open {
+            connection.execute_batch(
+                "CREATE TEMP TABLE pending_purge (id TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
+                 CREATE TEMP VIEW removed_discussions AS
+                    SELECT id FROM main.deleted_discussions UNION ALL SELECT id FROM temp.pending_purge;",
+            ).map_err(text)?;
+            state.open = Some(Open {
                 connection,
                 _lease: lease,
             });
         }
-        let open = state.as_mut().expect("opened above");
+        let State { open, pending } = &mut *state;
+        let open = open.as_mut().expect("opened above");
+        if !pending.is_empty() {
+            mask_pending(&mut open.connection, pending).map_err(text)?;
+            pending.clear();
+        }
         action(&mut open.connection).map_err(text)
     }
 
     /// Chats, newest first, and the one selected last.
     pub fn conversations(&self) -> Result<(Vec<Conversation>, Option<String>), String> {
         self.with(|connection| {
-            let mut statement =
-                connection.prepare("SELECT id, title, active FROM chats ORDER BY rowid DESC;")?;
+            let mut statement = connection.prepare(
+                "SELECT id, title, active FROM chats
+                    WHERE id NOT IN (SELECT id FROM temp.pending_purge) ORDER BY rowid DESC;",
+            )?;
             let mut chats = Vec::new();
             let mut active = None;
             let rows = statement.query_map([], |row| {
@@ -276,7 +345,8 @@ impl RequestHistory {
     pub fn add_conversation(&self, id: &str, title: &str) -> Result<(), String> {
         self.with(|connection| {
             connection.execute(
-                "INSERT OR IGNORE INTO chats (id, title) VALUES (?1, ?2);",
+                "INSERT OR IGNORE INTO chats (id, title)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM temp.removed_discussions WHERE id = ?1);",
                 params![id, title],
             )?;
             Ok(())
@@ -287,7 +357,8 @@ impl RequestHistory {
     pub fn name_conversation(&self, id: &str, title: &str) -> Result<(), String> {
         self.with(|connection| {
             connection.execute(
-                "INSERT INTO chats (id, title) VALUES (?1, ?2)
+                "INSERT INTO chats (id, title)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM temp.removed_discussions WHERE id = ?1)
                  ON CONFLICT(id) DO UPDATE SET title = excluded.title WHERE title <> excluded.title;",
                 params![id, title],
             )?;
@@ -298,7 +369,8 @@ impl RequestHistory {
     pub fn select_conversation(&self, id: &str) -> Result<(), String> {
         let changed = self.with(|connection| {
             connection.execute(
-                "UPDATE chats SET active = (id = ?1) WHERE EXISTS (SELECT 1 FROM chats WHERE id = ?1);",
+                "UPDATE chats SET active = (id = ?1) WHERE EXISTS (SELECT 1 FROM chats WHERE id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM temp.pending_purge WHERE id = ?1);",
                 params![id],
             )
         })?;
@@ -324,10 +396,17 @@ impl RequestHistory {
         self.with(|connection| {
             connection.execute(
                 "INSERT INTO requests (id, started_ms, status, prompt, answer, chat_id, message_id)
-                 VALUES (?1, ?2, 'Running', ?3, '', ?4, ?5);",
+                 SELECT ?1, ?2, 'Running', ?3, '', ?4, ?5
+                 WHERE NOT EXISTS (SELECT 1 FROM temp.removed_discussions WHERE id = ?4);",
                 params![id, now(), prompt, chat, message],
-            )?;
-            Ok(())
+            )
+        })
+        .and_then(|count| {
+            if count == 0 {
+                Err("Discussion was deleted.".to_owned())
+            } else {
+                Ok(())
+            }
         })?;
         Ok(id)
     }
@@ -347,11 +426,14 @@ impl RequestHistory {
         }
         self.with(|connection| {
             let transaction = connection.transaction()?;
-            transaction.execute(
+            let changed = transaction.execute(
                 "UPDATE requests SET status = ?1, answer = ?2, detail = ?3, tool_summary = ?4, finished_ms = ?5
                  WHERE id = ?6 AND status = 'Running';",
                 params![status.as_str(), answer, detail, tool_summary, now(), id],
             )?;
+            if changed == 0 {
+                return transaction.commit();
+            }
             transaction.execute(
                 "DELETE FROM requests WHERE status <> 'Running' AND rowid IN
                   (SELECT old.rowid FROM requests AS old
@@ -365,13 +447,23 @@ impl RequestHistory {
     }
 
     /// The newest 200 requests of one chat, or of all chats.
+    #[cfg(test)]
     pub fn recent(&self, chat: Option<&str>) -> Result<Vec<Summary>, String> {
+        self.recent_filtered(chat, false)
+    }
+
+    fn recent_filtered(
+        &self,
+        chat: Option<&str>,
+        errors_only: bool,
+    ) -> Result<Vec<Summary>, String> {
         self.with(|connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {COLUMNS} {FROM} WHERE ?1 IS NULL OR chat_id = ?1
+                "SELECT {COLUMNS} {FROM} AND (?1 IS NULL OR chat_id = ?1)
+                 AND (NOT ?2 OR status NOT IN ('Running', 'Completed', 'Interrupted', 'Cancelled'))
                  ORDER BY started_ms DESC, requests.rowid DESC LIMIT 200;"
             ))?;
-            let rows = statement.query_map(params![chat], read_summary)?;
+            let rows = statement.query_map(params![chat, errors_only], read_summary)?;
             let summaries = rows.collect();
             summaries
         })
@@ -383,7 +475,7 @@ impl RequestHistory {
                 .query_row(
                     &format!(
                         "SELECT {COLUMNS}, finished_ms, prompt, answer, detail, tool_summary
-                         {FROM} WHERE requests.id = ?1;"
+                         {FROM} AND requests.id = ?1;"
                     ),
                     params![id],
                     |row| {
@@ -404,11 +496,19 @@ impl RequestHistory {
     /// Deletes a finished request. A running request stays until it finishes.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         self.with(|connection| {
-            connection.execute(
+            let tx = connection.transaction()?;
+            // Classic requests have no discussion message ID, including pre-v4 imports.
+            // Record only explicit deletions, never running or automatically pruned entries.
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_classic_requests (id)
+                 SELECT id FROM requests WHERE id = ?1 AND status <> 'Running' AND message_id IS NULL;",
+                params![id],
+            )?;
+            tx.execute(
                 "DELETE FROM requests WHERE id = ?1 AND status <> 'Running';",
                 params![id],
             )?;
-            Ok(())
+            tx.commit()
         })
     }
 
@@ -473,14 +573,17 @@ impl RequestHistory {
                 let transaction = connection.transaction()?;
                 let chats = transaction.execute(
                     "INSERT OR IGNORE INTO main.chats (id, title, active)
-                     SELECT id, ?1 || title, 0 FROM classic.chats;",
+                     SELECT id, ?1 || title, 0 FROM classic.chats AS c
+                     WHERE NOT EXISTS (SELECT 1 FROM temp.removed_discussions WHERE id = c.id);",
                     params![CLASSIC_PREFIX],
                 )?;
                 let requests = transaction.execute(
                     "INSERT OR IGNORE INTO main.requests
                        (id, started_ms, finished_ms, status, prompt, answer, detail, tool_summary, chat_id, local_git, message_id)
                      SELECT id, started_ms, finished_ms, status, prompt, answer, detail, tool_summary, chat_id, local_git, NULL
-                     FROM classic.requests;",
+                     FROM classic.requests AS r
+                     WHERE NOT EXISTS (SELECT 1 FROM main.deleted_classic_requests WHERE id = r.id)
+                       AND NOT EXISTS (SELECT 1 FROM temp.removed_discussions WHERE id = r.chat_id);",
                     [],
                 )?;
                 transaction.commit()?;
@@ -706,11 +809,7 @@ pub(crate) async fn history_requests(
     errors_only: bool,
 ) -> Result<Vec<Summary>, String> {
     blocking(engine, move |history| {
-        let mut rows = history.recent(chat_id.as_deref())?;
-        if errors_only {
-            rows.retain(|row| matches!(row.status, Status::Failed | Status::Unknown));
-        }
-        Ok(rows)
+        history.recent_filtered(chat_id.as_deref(), errors_only)
     })
     .await
 }
@@ -832,9 +931,7 @@ mod tests {
             history
                 .finish(&request, Status::Completed, "topic-branch", None, "")
                 .unwrap();
-            history
-                .start("What does it do?", Some(&chat))
-                .unwrap();
+            history.start("What does it do?", Some(&chat)).unwrap();
             history
                 .start("Private to the first chat", Some(&first))
                 .unwrap();
@@ -882,9 +979,7 @@ mod tests {
         let folder = folder();
         let history = RequestHistory::new(folder.path());
         for index in 0..205 {
-            let id = history
-                .start(&format!("q{index}"), Some("a"))
-                .unwrap();
+            let id = history.start(&format!("q{index}"), Some("a")).unwrap();
             history
                 .finish(&id, Status::Completed, "", None, "")
                 .unwrap();
@@ -931,14 +1026,93 @@ mod tests {
     }
 
     #[test]
+    fn deleted_classic_requests_stay_deleted_after_migration_restart_and_reimport() {
+        let classic = folder();
+        let data = folder();
+        let (chat, deleted, retained) = classic_folder_v3(classic.path());
+        {
+            let history = RequestHistory::new(data.path());
+            history.import_classic(classic.path()).unwrap();
+            // Simulate an existing v4 installation with previously imported records.
+            history
+                .with(|db| {
+                    db.execute_batch(
+                        "DROP TABLE deleted_classic_requests; DROP TABLE deleted_discussions;
+                 PRAGMA user_version = 4;",
+                    )
+                })
+                .unwrap();
+        }
+        {
+            let history = RequestHistory::new(data.path());
+            history.delete(&deleted).unwrap();
+            assert!(history.find(&deleted).unwrap().is_none());
+            assert!(history.find(&retained).unwrap().is_some());
+        }
+        let source = Connection::open(classic.path().join("history.db")).unwrap();
+        source
+            .execute(
+                "INSERT INTO requests (id,started_ms,status,prompt,answer,chat_id)
+             VALUES ('new',100,'Completed','New prompt','New answer',?1);",
+                [&chat],
+            )
+            .unwrap();
+        drop(source);
+        let reopened = RequestHistory::new(data.path());
+        assert_eq!(reopened.import_classic(classic.path()).unwrap().requests, 1);
+        assert_eq!(reopened.import_classic(classic.path()).unwrap().requests, 0);
+        assert!(reopened.find(&deleted).unwrap().is_none());
+        assert!(reopened.find(&retained).unwrap().is_some());
+        assert_eq!(reopened.find("new").unwrap().unwrap().answer, "New answer");
+        reopened
+            .purge_discussions(std::slice::from_ref(&chat))
+            .unwrap();
+        assert_eq!(
+            reopened.import_classic(classic.path()).unwrap(),
+            Imported::default()
+        );
+        assert!(reopened.conversations().unwrap().0.is_empty());
+        assert!(reopened.recent(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn errors_are_selected_before_the_limit_globally_and_within_a_chat() {
+        let folder = folder();
+        let history = RequestHistory::new(folder.path());
+        // Classic imports can exceed the per-chat retention limit.
+        history
+            .with(|db| {
+                db.execute_batch(
+                    "INSERT INTO requests (id,started_ms,status,prompt,answer,chat_id) VALUES
+                ('failed',1,'Failed','q','','a'), ('unknown',2,'Unknown','q','','b'),
+                ('cancelled',3,'Cancelled','q','','a'), ('running',4,'Running','q','','a'),
+                ('interrupted',5,'Interrupted','q','','a');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<210)
+             INSERT INTO requests (id,started_ms,status,prompt,answer,chat_id)
+             SELECT 'ok-'||i,10+i,'Completed','q','a','a' FROM n;",
+                )
+            })
+            .unwrap();
+        let latest = history.recent_filtered(None, false).unwrap();
+        assert_eq!(latest.len(), 200);
+        assert!(latest.iter().all(|s| s.status == Status::Completed));
+        let errors = history.recent_filtered(None, true).unwrap();
+        assert_eq!(
+            errors.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["unknown", "failed"]
+        );
+        let a = history.recent_filtered(Some("a"), true).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "failed");
+    }
+
+    #[test]
     fn imports_the_classic_database_once_with_its_chats_and_tool_activity() {
         let classic = folder();
         let data = folder();
         let (chat, done, running) = classic_folder_v3(classic.path());
         let history = RequestHistory::new(data.path().join("history"));
-        let own = history
-            .start("Rust request", Some("rust-chat"))
-            .unwrap();
+        let own = history.start("Rust request", Some("rust-chat")).unwrap();
         let imported = history.import_classic(classic.path()).unwrap();
         assert_eq!(
             imported,
