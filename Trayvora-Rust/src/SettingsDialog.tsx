@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   AudioLines,
   CircleArrowDown,
+  Database,
   Bot,
   Keyboard,
   Palette,
@@ -17,6 +18,7 @@ export type SettingsSection =
   | "shortcuts"
   | "agentAccounts"
   | "audio"
+  | "storage"
   | "updates"
   | "mcp";
 export interface SettingsDialogProps {
@@ -26,6 +28,7 @@ export interface SettingsDialogProps {
   audio: ReactNode;
   mcp: ReactNode;
   general?: ReactNode;
+  storage?: ReactNode;
   updates?: ReactNode;
   initialSection?: SettingsSection;
   onClose: () => void;
@@ -62,6 +65,12 @@ const definitions = [
     description: "Dictation, speech playback and audio providers.",
   },
   {
+    id: "storage",
+    label: "Storage",
+    icon: Database,
+    description: "Local files, history recovery and cache cleanup.",
+  },
+  {
     id: "updates",
     label: "Updates",
     icon: CircleArrowDown,
@@ -76,7 +85,8 @@ const definitions = [
 ] as const;
 /** A slot-based shell. Settings persistence and provider actions remain with the caller. */
 export default function SettingsDialog(props: SettingsDialogProps) {
-  const sections = definitions.filter(
+  const order:SettingsSection[]=['appearance','agentAccounts','general','audio','shortcuts','mcp','storage','updates'];
+  const sections = [...definitions].sort((a,b)=>order.indexOf(a.id)-order.indexOf(b.id)).filter(
     (section) =>
       (section.id !== "general" && section.id !== "updates") ||
       props[section.id] !== undefined,

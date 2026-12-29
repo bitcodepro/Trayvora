@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Folder,
   FolderOpen,
+  FolderCog,
   MessageSquare,
   Trash2,
 } from "lucide-react";
@@ -20,13 +21,16 @@ export type FolderLayout = {
   revision: number;
   folders: Record<
     string,
-    { name: string; parent: string | null; collapsed: boolean }
+    { name: string; parent: string | null; collapsed: boolean; workspace?: string | null }
   >;
   rooms: Record<string, string>;
 };
 export type DiscussionTreeProps = {
+  attention?:Set<string>; counts?:Record<string,number>;
   rows?: DiscussionRow[];
   activeId?: string | null;
+  workspace: (item: TreeItem) => string | null | undefined;
+  setWorkspace: (item: TreeItem, reset: boolean) => void;
   searching: boolean;
   select: (id: string) => void;
   create: (folder: string | null) => void;
@@ -158,6 +162,11 @@ export function DiscussionTree(props: DiscussionTreeProps) {
       if (!event.repeat) props.addFolder(parentFor(current));
       return;
     }
+    if (event.key === "Delete" && target && current?.kind === "session" && selection.size <= 1) {
+      event.preventDefault();
+      if (!event.repeat) props.deleteSession(current.id);
+      return;
+    }
     if (event.key === "F2" && current) {
       event.preventDefault();
       if (!event.repeat) rename(current);
@@ -275,7 +284,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
                 ? 0
                 : -1
             }
-            title={row.label}
+            title={props.workspace(row) ? row.label + "\n" + props.workspace(row) : row.label}
             draggable={!moving}
             className={
               "discussion-tree-row" +
@@ -314,7 +323,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
               setMenu({
                 row,
                 x: Math.min(event.clientX, window.innerWidth - 245),
-                y: Math.min(event.clientY, window.innerHeight - 270),
+                y: Math.min(event.clientY, window.innerHeight - 328),
               });
             }}
             onDragStart={(event) => beginDrag(event, row)}
@@ -357,14 +366,19 @@ export function DiscussionTree(props: DiscussionTreeProps) {
             ) : (
               <MessageSquare size={15} />
             )}
-            <span className="discussion-tree-name">{row.label}</span>
+            <span className="discussion-tree-name" title={row.label}>{row.label}</span>
+            {row.kind==="folder"?<small className="tree-count">{props.counts?.[row.id]??0}</small>:props.attention?.has(row.id)?<i className="tree-attention" title="Needs you"/>:null}
+            {props.workspace(row) && (
+              <button className="workspace-pin" tabIndex={-1} title={"Change workspace · " + props.workspace(row)}
+                aria-label={"Change workspace for " + row.label}
+                onClick={event => { event.stopPropagation(); props.setWorkspace(row, false); }}>
+                <FolderCog size={14}/>
+              </button>
+            )}
             <button
               className="discussion-tree-delete"
-              aria-label={
-                "Delete " +
-                (row.kind === "folder" ? "folder " : "discussion ") +
-                row.label
-              }
+              title={row.kind === "folder" ? "Folder options" : "Delete chat and files…"}
+              aria-label={(row.kind === "folder" ? "Folder options for " : "Delete chat and files for ") + row.label}
               tabIndex={-1}
               onClick={(event) => {
                 event.stopPropagation();
@@ -373,7 +387,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
                   setMenu({
                     row,
                     x: Math.min(event.clientX, window.innerWidth - 245),
-                    y: Math.min(event.clientY, window.innerHeight - 270),
+                    y: Math.min(event.clientY, window.innerHeight - 328),
                   });
               }}
             >
@@ -447,6 +461,14 @@ export function DiscussionTree(props: DiscussionTreeProps) {
           >
             New folder <span>F7</span>
           </button>
+          <button role="menuitem" onClick={() => { props.setWorkspace(menu.row, false); setMenu(null); }}>
+            <FolderCog size={14}/> {props.workspace(menu.row) ? "Change workspace…" : "Set workspace…"}
+          </button>
+          {props.workspace(menu.row) && (
+            <button role="menuitem" onClick={() => { props.setWorkspace(menu.row, true); setMenu(null); }}>
+              Reset to inherited workspace
+            </button>
+          )}
           {menu.row.kind === "session" && (
             <button
               role="menuitem"
@@ -489,7 +511,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
                 setMenu(null);
               }}
             >
-              Delete discussion
+              Delete chat and files… <span>Del</span>
             </button>
           )}
         </div>

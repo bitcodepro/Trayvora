@@ -140,6 +140,10 @@ fn routes(
                 && session.as_ref().is_some_and(|session| {
                     session.desktop_draft || session.provider_sessions.contains_key("codex-desktop")
                 });
+            let interactive = agent == "codex"
+                && session
+                    .as_ref()
+                    .is_none_or(|s| crate::codex_desktop::AppRoute::selected(s).is_some());
             let (executable, profile, workspace) = if agent == "claude" {
                 let profile = session
                     .as_ref()
@@ -160,7 +164,7 @@ fn routes(
                     codex_profile(),
                     session
                         .as_ref()
-                        .and_then(|session: &Session| session.workspace.as_deref())
+                        .and_then(|session: &Session| session.effective_workspace())
                         .map(Path::new),
                 )
             };
@@ -180,7 +184,13 @@ fn routes(
                 .map(profile_identity);
             Route {
                 profile_key: ProfileKey { agent, identity },
-                transport: if desktop { "desktop" } else { "local" },
+                transport: if desktop {
+                    "desktop"
+                } else if interactive {
+                    "interactive"
+                } else {
+                    "local"
+                },
                 executable: executable
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
@@ -197,6 +207,7 @@ impl Route {
     fn label(&self) -> String {
         let mode = match (self.profile_key.agent, self.transport) {
             ("codex", "desktop") => "Codex Desktop",
+            ("codex", "interactive") => "Codex App Server",
             ("codex", _) => "Codex CLI",
             _ => "Claude Code",
         };
@@ -217,7 +228,11 @@ impl Route {
         }
         account_probe::probe(
             self.profile_key.agent,
-            self.transport,
+            if self.transport == "interactive" {
+                "desktop"
+            } else {
+                self.transport
+            },
             self.executable.as_deref(),
             self.profile.as_deref(),
             &self.workspace,
@@ -331,6 +346,50 @@ fn assert_current(
         return Err("The selected account profile changed. Check the new profile again.".into());
     }
     Ok(())
+}
+
+/// Check all agents that will participate before the first task is queued.
+/// Unknown sign-in state is not a denial (custom local model providers).
+#[tauri::command]
+pub(crate) async fn delivery_check(
+    engine: AppState<'_>,
+    id: Option<String>,
+    agent: String,
+    text: String,
+    delivery: crate::collaboration::Delivery,
+) -> Result<Option<String>, String> {
+    let delivery = if agent == "both" {
+        delivery
+    } else {
+        delivery.with_phrase(|| crate::key_phrases::detect(&engine.data_root, &agent, text.trim()))
+    };
+    let plan = crate::collaboration::plan(&agent, Some(delivery.clone()))?;
+    let mut agents = vec![];
+    for step in plan.initial.iter().chain(&plan.follow) {
+        let name = self::agent(step.agent.id())?;
+        if !agents.contains(&name) {
+            agents.push(name)
+        }
+    }
+    let before = routes(&engine, id.as_deref(), &agents)?;
+    for row in &before {
+        if !row.workspace.is_dir() {
+            return Ok(Some("workspace".into()));
+        }
+        let checked = engine.accounts.row(row, false).await?;
+        if matches!(
+            checked.status.state,
+            AccountState::Unavailable | AccountState::SignInRequired
+        ) {
+            return Ok(Some(format!(
+                "{} · {}",
+                row.label(),
+                checked.status.summary
+            )));
+        }
+    }
+    assert_current(&engine, id.as_deref(), &agents, &before)?;
+    Ok(None)
 }
 
 #[tauri::command]

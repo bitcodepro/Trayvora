@@ -53,7 +53,7 @@ struct ViewScope {
 impl From<&Session> for ViewScope {
     fn from(session: &Session) -> Self {
         Self {
-            primary: session.workspace.clone(),
+            primary: session.effective_workspace().map(str::to_owned),
             added: session.explorer_folders.clone(),
             codex: session.provider_sessions.get("codex-desktop").cloned(),
             claude: session.claude_binding.clone(),
@@ -72,7 +72,7 @@ struct CachedPreview {
 #[derive(Default)]
 pub(crate) struct PreviewCache(Mutex<VecDeque<Arc<CachedPreview>>>);
 
-fn make_source(path: &str, source: &str) -> Snapshot {
+pub(crate) fn make_source(path: &str, source: &str) -> Snapshot {
     let cap = floor_boundary(source, DISPLAY_LIMIT);
     let mut lines = source[..cap]
         .split('\n')
@@ -126,7 +126,7 @@ fn diff_cell(path: &str, line: preview_diff::DiffLine) -> Row {
     }
 }
 
-fn make_diff(path: &str, text: &str) -> Result<Snapshot, String> {
+pub(crate) fn make_diff(path: &str, text: &str) -> Result<Snapshot, String> {
     let language = preview_syntax::analyze(path, &[]).language;
     let document = preview_diff::parse(text)?;
     let mut size = 0;
@@ -393,6 +393,20 @@ fn capture(
         label: range_label(side, start, end),
         truncated,
     })
+}
+
+/// Quote exactly the displayed review snapshot using the same UTF-16 and
+/// blank-line handling as a file opened from the Explorer.
+pub(crate) fn review_quote(
+    view: &Snapshot,
+    source: bool,
+    selection: Selection,
+) -> Result<String, String> {
+    let quote = capture(view, !source, selection, MAX_QUOTE_BYTES)?;
+    if quote.truncated {
+        return Err("Selection exceeds 120 KB. Choose a smaller range.".into());
+    }
+    Ok(quote_text(&view.path, &quote, &Question::Draft))
 }
 
 fn quote_text(path: &str, quote: &Quote, action: &Question) -> String {

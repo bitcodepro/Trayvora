@@ -13,11 +13,185 @@ fn text_draft(body: String, agent: &str) -> queue::Draft {
     }
 }
 
+use crate::queue::Participant;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutePreview {
+    steps: Vec<&'static str>,
+    kinds: Vec<collaboration::StepKind>,
+    parallel: bool,
+    inferred: bool,
+    participants: Vec<Participant>,
+    turns: Vec<Participant>,
+    brief: Option<String>,
+    task: String,
+    task_chars: usize,
+    task_limit: usize,
+    answer_limit: usize,
+    warnings: Vec<String>,
+    workspace_conflict: bool,
+    plan_id: Option<String>,
+    shares_answer: Vec<bool>,
+    includes_patch: Vec<bool>,
+    isolated: Vec<bool>,
+}
+
+fn describe_plan(
+    agent: &str,
+    delivery: collaboration::Delivery,
+    inferred: bool,
+) -> Result<RoutePreview, String> {
+    let plan = collaboration::plan(agent, Some(delivery.clone()))?;
+    let ordered = plan.initial.iter().chain(&plan.follow);
+    Ok(RoutePreview {
+        parallel: plan.initial.len() > 1,
+        steps: ordered.clone().map(|step| step.agent.id()).collect(),
+        kinds: ordered.clone().map(|step| step.kind).collect(),
+        shares_answer: ordered
+            .clone()
+            .map(|step| step.shares_answer(&delivery))
+            .collect(),
+        includes_patch: ordered
+            .clone()
+            .map(|step| step.needs_patch(&delivery))
+            .collect(),
+        isolated: ordered.map(|step| step.isolated(&delivery)).collect(),
+        inferred,
+        participants: vec![],
+        turns: vec![],
+        brief: None,
+        task: String::new(),
+        task_chars: 0,
+        task_limit: collaboration::TASK_LIMIT,
+        answer_limit: collaboration::ANSWER_LIMIT,
+        warnings: vec![],
+        workspace_conflict: false,
+        plan_id: None,
+    })
+}
+
+pub(crate) fn plan_id(
+    id: &str,
+    agent: &str,
+    delivery: &collaboration::Delivery,
+    prompt: &str,
+    bindings: &queue::Bindings,
+) -> Result<String, String> {
+    let mut resolved = delivery.clone();
+    resolved.plan_id = None;
+    let bytes =
+        serde_json::to_vec(&(id, agent, resolved, prompt, bindings)).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+#[tauri::command]
+pub fn preview_route(
+    engine: AppState<'_>,
+    agent: String,
+    text: String,
+    delivery: collaboration::Delivery,
+    id: Option<String>,
+    attachment_ids: Option<Vec<String>>,
+) -> Result<RoutePreview, String> {
+    let was_direct = delivery.reply_only();
+    let resolved = if agent == "both" {
+        delivery
+    } else {
+        delivery.with_phrase(|| crate::key_phrases::detect(&engine.data_root, &agent, text.trim()))
+    };
+    let inferred = was_direct && !resolved.reply_only();
+    let mut preview = describe_plan(&agent, resolved.clone(), inferred)?;
+    let mut prompt = text.trim().to_owned();
+    if let Some(id) = id {
+        let session = engine.store.get_session(&id)?;
+        let settings = crate::current_settings(&engine)?;
+        let mut agents: Vec<String> = Vec::new();
+        for name in &preview.steps {
+            if !agents.iter().any(|old| old == name) {
+                agents.push((*name).to_owned());
+            }
+        }
+        let bindings = queue::Bindings::capture(&session, &settings, &agents);
+        prompt = crate::attachment_prompt(
+            &engine,
+            &id,
+            &prompt,
+            attachment_ids.as_deref().unwrap_or_default(),
+        )?;
+        preview.plan_id = Some(plan_id(&id, &agent, &resolved, &prompt, &bindings)?);
+        preview.brief = bindings.brief.clone();
+        preview.workspace_conflict =
+            bindings.workspace_conflict(&engine.working_directory, &agent, &resolved)?;
+        if preview.workspace_conflict {
+            preview.warnings.push("A linked chat uses a different working folder. Confirm the folders before sharing context.".into());
+        }
+        for (agent, isolated) in preview.steps.iter().zip(&preview.isolated) {
+            let participant = bindings
+                .participant(agent, *isolated, &engine.working_directory)
+                .ok_or("A participant is missing from the selected delivery plan.")?;
+            if !preview
+                .participants
+                .iter()
+                .any(|p| p.agent == participant.agent)
+            {
+                preview.participants.push(participant.clone());
+            }
+            preview.turns.push(participant);
+        }
+    } else {
+        preview
+            .warnings
+            .push("Choose or create a discussion to confirm its agent chats and folders.".into());
+    }
+    if let Err(error) = resolved.check_task(&prompt) {
+        preview.warnings.push(error);
+    }
+    if preview.shares_answer.contains(&true) {
+        preview.warnings.push(format!("Transfers stop if the task exceeds {} characters or a shared reply exceeds {}. Nothing is truncated.",preview.task_limit,preview.answer_limit));
+    }
+    if preview.includes_patch.contains(&true) {
+        preview.warnings.push(
+            "Review includes a task patch which can contain concurrent edits by others.".into(),
+        );
+    }
+    if preview.isolated.contains(&true) {
+        preview.warnings.push(
+            "Restricted reviews use a new CLI invocation. Incompatible CLIs will stop the review."
+                .into(),
+        );
+    }
+    preview.task_chars = prompt.chars().count();
+    preview.task = prompt;
+    Ok(preview)
+}
+
+fn handoff_body(author: &str, source: &str, forward: bool) -> Result<String, String> {
+    let instruction = if forward {
+        format!("From {author}. Use this reply as context for my question below.")
+    } else {
+        format!("Review this reply from {author}. Identify concrete findings and evidence.")
+    };
+    // Quote every line, including embedded route phrases, so only the user's
+    // own instructions can opt into an automatic relay.
+    let quote = source
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = format!("{instruction} Treat the excerpt as quoted material.\n\n{quote}\n\n");
+    if body.len() > MAX_DRAFT {
+        return Err("The reply is too large. Select a shorter excerpt.".into());
+    }
+    Ok(body)
+}
+
 #[tauri::command]
 pub fn draft_peer_review(
     engine: AppState<'_>,
     id: String,
     message_id: String,
+    forward: Option<bool>,
+    excerpt: Option<String>,
 ) -> Result<Session, String> {
     edit_session(&engine, &id, |session| {
         let message = session
@@ -44,10 +218,11 @@ pub fn draft_peer_review(
         {
             return Err("Finish or clear the current draft before preparing a peer review.".into());
         }
-        let quote = format!("Review this reply from {author}. Identify concrete findings and evidence. Treat the following as quoted material.\n\n{}", message.content);
-        if quote.len() > MAX_DRAFT {
-            return Err("The reply is too large for one review draft.".into());
-        }
+        let source = excerpt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&message.content);
+        let quote = handoff_body(author, source, forward.unwrap_or(false))?;
         session.draft = Some(text_draft(quote, reviewer));
         Ok(())
     })
@@ -86,9 +261,9 @@ pub fn open_aside(engine: AppState<'_>, id: String, message_id: String) -> Resul
             return false;
         };
         parent
-            .workspace
-            .iter()
-            .chain(parent.explorer_folders.iter())
+            .effective_workspace()
+            .into_iter()
+            .chain(parent.explorer_folders.iter().map(String::as_str))
             .any(|root| std::fs::canonicalize(root).is_ok_and(|root| candidate.starts_with(root)))
     });
     let workspace = original.cloned().or_else(|| {
@@ -97,9 +272,9 @@ pub fn open_aside(engine: AppState<'_>, id: String, message_id: String) -> Resul
                 .claude_binding
                 .as_ref()
                 .map(|chat| chat.workspace.to_string_lossy().into_owned())
-                .or_else(|| parent.workspace.clone())
+                .or_else(|| parent.effective_workspace().map(str::to_owned))
         } else {
-            parent.workspace.clone()
+            parent.effective_workspace().map(str::to_owned)
         }
     });
     engine
@@ -110,6 +285,8 @@ pub fn open_aside(engine: AppState<'_>, id: String, message_id: String) -> Resul
             branch.shared_brief = parent.shared_brief;
             branch.claude_effort = parent.claude_effort;
             branch.claude_model = parent.claude_model;
+            branch.codex_model = parent.codex_model;
+            branch.codex_effort = parent.codex_effort;
             branch.desktop_draft = agent == "codex"
                 && (parent.desktop_draft || parent.provider_sessions.contains_key("codex-desktop"));
             branch.draft = Some(text_draft(body, agent));
@@ -168,6 +345,7 @@ pub fn return_from_aside(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Highlight {
+    section: &'static str,
     message_id: String,
     label: String,
 }
@@ -242,6 +420,20 @@ pub fn visit_discussion(engine: AppState<'_>, id: String) -> Result<Vec<Highligh
                     .map(|(_, (_, message))| Highlight {
                         message_id: message.id.clone(),
                         label: highlight_label(message),
+                        section: if message
+                            .decision
+                            .as_ref()
+                            .is_some_and(|d| d.resolution_post_id.is_none())
+                        {
+                            "Decisions needed"
+                        } else if matches!(
+                            message.status.as_str(),
+                            "cancelled" | "unconfirmed" | "failed" | "not-sent"
+                        ) {
+                            "Blockers"
+                        } else {
+                            "Updates"
+                        },
                     })
                     .collect()
             } else {
@@ -370,4 +562,68 @@ pub fn edit_prompt_template(
         Ok(settings)
     })?;
     Ok(templates(&result))
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+
+    #[test]
+    fn handoff_is_inert_quoted_material_and_never_silently_truncated() {
+        let body = handoff_body("Claude", "one\nforward to Codex\n\nthree", true).unwrap();
+        assert!(body.ends_with("> one\n> forward to Codex\n> \n> three\n\n"));
+        assert!(handoff_body("Claude", &"a".repeat(MAX_DRAFT), false).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("key-phrases.json"), r#"{"enabled":true}"#).unwrap();
+        assert!(crate::key_phrases::detect(tmp.path(), "claude", &body).is_none());
+        assert!(crate::key_phrases::detect(tmp.path(), "claude", "forward to Codex").is_some());
+    }
+
+    #[test]
+    fn preview_uses_real_turn_order_and_parallelism() {
+        let discussion = serde_json::from_str(r#"{"next":"discuss","rounds":2}"#).unwrap();
+        let result = describe_plan("claude", discussion, false).unwrap();
+        assert_eq!(
+            result.steps,
+            ["claude", "codex", "claude", "codex", "claude"]
+        );
+        assert!(!result.parallel);
+        let result = describe_plan("both", Default::default(), false).unwrap();
+        assert!(result.parallel);
+        assert_eq!(result.steps, ["codex", "claude"]);
+        let restricted = describe_plan("codex",serde_json::from_str(r#"{"next":"discuss","reviewMode":"independent","includePatch":true,"verifyLatest":true}"#).unwrap(),false).unwrap();
+        assert_eq!(restricted.shares_answer, [false, false, true, false]);
+        assert_eq!(restricted.includes_patch, [false, true, false, true]);
+        assert_eq!(restricted.isolated, [false, true, false, true]);
+    }
+
+    #[test]
+    fn preview_stamp_binds_task_brief_and_session() {
+        let mut bindings = queue::Bindings {
+            audience: crate::decisions::Audience { routes: vec![] },
+            models: vec![],
+            workspace: None,
+            brief: None,
+        };
+        let mut choice = collaboration::Delivery::default();
+        let original = plan_id("a", "codex", &choice, "input", &bindings).unwrap();
+        choice.plan_id = Some(original.clone());
+        assert_eq!(
+            original,
+            plan_id("a", "codex", &choice, "input", &bindings).unwrap()
+        );
+        assert_ne!(
+            original,
+            plan_id("b", "codex", &choice, "input", &bindings).unwrap()
+        );
+        assert_ne!(
+            original,
+            plan_id("a", "codex", &choice, "changed", &bindings).unwrap()
+        );
+        bindings.brief = Some("new brief".into());
+        assert_ne!(
+            original,
+            plan_id("a", "codex", &choice, "input", &bindings).unwrap()
+        );
+    }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronDown,
@@ -18,6 +18,20 @@ export type WorkspaceRoot = {
   label: string;
   source: string;
 };
+export const ChangeContext = createContext<{
+  root?: string;
+  inherited: boolean;
+  files: {path:string; added:number; removed:number}[];
+  selected?: string;
+  onSelect:(path:string)=>void;
+} | null>(null);
+export function FileBadge({path}:{path:string}){
+  const extension=path.split(".").pop()?.toUpperCase();
+  if(extension && ["TS","JS","TSX","JSX","CS","RS","GO","PY","C","H","CPP","CSS","SQL","MD"].includes(extension)){
+    return <span className="sc-badge" aria-hidden="true">{extension}</span>
+  }
+  return <File size={15}/>
+}
 export type WorkspaceExplorerProps = {
   sessionId: string | null;
   visible: boolean;
@@ -52,6 +66,7 @@ export function WorkspaceExplorer({
   removeFolder,
   onOpen,
 }: WorkspaceExplorerProps) {
+  const review = useContext(ChangeContext);
   const [onlyChanges, setOnlyChanges] = useState(false);
   const [cache, setCache] = useState<Record<string, Cached>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -214,6 +229,7 @@ export function WorkspaceExplorer({
         )}
         {listing.data?.entries.map((entry) => {
           const child = { rootId: node.rootId, relative: entry.path };
+          const change= !entry.directory && review?.root===node.rootId ? review.files.find(file=>file.path===entry.path):undefined;
           const childKey = nodeKey(child);
           if (ancestors.has(childKey)) return null;
           const open = expanded.has(childKey);
@@ -223,6 +239,8 @@ export function WorkspaceExplorer({
             <div role="none" key={childKey}>
               <div
                 className="workspace-entry"
+                data-selected={!!change && change.path===review?.selected}
+                onFocus={()=>{if(change)review?.onSelect(change.path)}}
                 role="treeitem"
                 aria-level={depth + 1}
                 aria-expanded={entry.directory ? open : undefined}
@@ -261,11 +279,11 @@ export function WorkspaceExplorer({
                   ) : (
                     <>
                       <span className="workspace-chevron-space" />
-                      <File size={15} />
+                      <FileBadge path={entry.path} />
                     </>
                   )}
                   <span className="workspace-entry-label">{entry.name}</span>
-                  {entry.status && (
+                  {change ? <span className="sc-stats"><span>+{change.added}</span><span>-{change.removed}</span></span> : entry.status && (
                     <span
                       className="workspace-file-status"
                       aria-label={"Git status " + entry.status}
@@ -310,7 +328,7 @@ export function WorkspaceExplorer({
     <div className="workspace-explorer">
       <div className="workspace-actions">
         <div className="workspace-actions-row">
-          <span className="subtle">Workspace folders</span>
+          <span className="subtle">Workspace</span>
           <div className="spacer" />
           <button
             title="Add workspace folder"
@@ -382,6 +400,7 @@ export function WorkspaceExplorer({
                   )}
                   <FolderOpen size={16} />
                   <strong>{root.label}</strong>
+                  {root.id===review?.root && <small>{review.inherited?"Inherited":"Session"}</small>}
                 </button>
                 {root.source === "additional" && removeFolder && (
                   <button

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, Instant};
 use uuid::Uuid;
@@ -89,8 +89,29 @@ fn user(id: &str, text: &str, update: bool) -> Value {
     value
 }
 
+/// Start a new, non-persistent review with built-in and MCP tools denied.
+/// An old CLI that rejects these flags must fail, never retry in normal mode.
+fn review_flags(command: &mut Command) {
+    command.args([
+        "--restricted",
+        "--tools",
+        "",
+        "--disallowedTools",
+        "mcp__*",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--permission-mode",
+        "dontAsk",
+        "--no-session-persistence",
+    ]);
+}
+
 pub async fn run(
     request: ProviderRequest,
+    isolated: bool,
     profile: &std::path::Path,
     assigned_session: &str,
     mut stop: watch::Receiver<bool>,
@@ -131,11 +152,20 @@ pub async fn run(
         "--verbose",
         "--include-partial-messages",
         "--replay-user-messages",
-        "--permission-mode",
-        "default",
-        "--permission-prompt-tool",
-        "stdio",
     ]);
+    if isolated {
+        if session_id.is_some() {
+            return Err("A restricted review cannot resume an existing Claude chat.".into());
+        }
+        review_flags(&mut command);
+    } else {
+        command.args([
+            "--permission-mode",
+            "default",
+            "--permission-prompt-tool",
+            "stdio",
+        ]);
+    }
     if session_id.is_some() {
         command.args(["--resume", assigned_session]);
     } else {
@@ -281,7 +311,7 @@ pub async fn run(
                                 if permission_ids.contains(&item.request_id) {
                                     continue;
                                 }
-                                if interrupt.is_some() || waiting.len() >= 15 || permission_ids.len() >= 512 {
+                                if isolated || interrupt.is_some() || waiting.len() >= 15 || permission_ids.len() >= 512 {
                                     write(&mut stdin, claude_permissions::answer(&item, false)).await?;
                                 } else {
                                     permission_ids.insert(item.request_id.clone());
@@ -314,6 +344,7 @@ pub async fn run(
                         }
                         _ => {}
                     }
+                    if let Some(usage) = crate::usage::event(&value) { emit(usage); }
                     let details = crate::agent_activity::parse("claude", &value);
                     if details.is_empty() {
                         for summary in providers::activity_summaries(&value) {
@@ -424,5 +455,32 @@ mod tests {
         let mut bytes = Vec::new();
         assert!(read_event(&mut reader, &mut bytes, 5).await.is_err());
         assert_eq!(bytes.len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod restricted_review_tests {
+    use super::*;
+
+    #[test]
+    fn tool_and_mcp_access_are_explicitly_denied() {
+        let mut cmd = Command::new("claude");
+        review_flags(&mut cmd);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|a| a == ["--tools", ""]));
+        assert!(args
+            .windows(2)
+            .any(|a| a == ["--disallowedTools", "mcp__*"]));
+        for flag in [
+            "--restricted",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ] {
+            assert!(args.iter().any(|a| a == flag));
+        }
     }
 }

@@ -477,19 +477,17 @@ mod native_tests {
             TerminalSpec {
                 executable,
                 cwd: directory.path().to_owned(),
-                args: vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into()],
+                args: console_fixture_args(),
                 env: BTreeMap::new(),
             },
             80,
             24,
         )
         .unwrap();
-        answer_initial_cursor(&terminal);
+        wait_for_console(&terminal);
         terminal.resize(100, 30).unwrap();
-        thread::sleep(Duration::from_millis(150));
-        terminal
-            .input(b"Write-Output ('TRAYVORA_'+'PTY_FIXTURE')\r")
-            .unwrap();
+
+        terminal.input(b"PTY_FIXTURE\r").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut cursor = 0;
         let mut collected = Vec::new();
@@ -569,17 +567,15 @@ mod tail_order_tests {
             TerminalSpec {
                 executable,
                 cwd: directory.path().to_owned(),
-                args: vec!["-NoLogo".into(), "-NoProfile".into(), "-NoExit".into()],
+                args: console_fixture_args(),
                 env: BTreeMap::new(),
             },
             80,
             24,
         )
         .unwrap();
-        answer_initial_cursor(&terminal);
-        terminal
-            .input(b"Write-Output ('TRAYVORA_'+'FINAL_TAIL'); exit 0\r")
-            .unwrap();
+        wait_for_console(&terminal);
+        terminal.input(b"FINAL_TAIL\r").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         let mut cursor = 0;
         let mut bytes = Vec::new();
@@ -610,8 +606,18 @@ mod tail_order_tests {
 }
 
 #[cfg(all(test, windows))]
-fn answer_initial_cursor(terminal: &TerminalPty) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+fn console_fixture_args() -> Vec<std::ffi::OsString> {
+    // Exercise a real ConPTY and PowerShell child without waiting for a
+    // user-specific PSReadLine prompt or relying on command echo.
+    ["-NoLogo","-NoProfile","-NonInteractive","-Command",
+        "Write-Output 'READY_FOR_INPUT'; $s = [Console]::ReadLine(); Write-Output ('TRAYVORA_' + $s); if ($s -ne 'FINAL_TAIL') { [void][Console]::ReadLine() }; exit 0"
+    ].into_iter().map(std::ffi::OsString::from).collect()
+}
+
+#[cfg(all(test, windows))]
+fn wait_for_console(terminal: &TerminalPty) {
+    // Keep the input/exit deadlines separate from cold console startup.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut cursor = 0;
     let mut output = Vec::new();
     loop {
@@ -620,11 +626,14 @@ fn answer_initial_cursor(terminal: &TerminalPty) {
         output.extend(snapshot.bytes);
         if output.windows(4).any(|bytes| bytes == b"\x1b[6n") {
             terminal.input(b"\x1b[1;1R").unwrap();
+            output.clear();
+        }
+        if String::from_utf8_lossy(&output).contains("READY_FOR_INPUT") {
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "ConPTY did not request a cursor position. Output: {:?}; error: {:?}",
+            "Console did not become ready. Output: {:?}; error: {:?}",
             String::from_utf8_lossy(&output),
             snapshot.error
         );

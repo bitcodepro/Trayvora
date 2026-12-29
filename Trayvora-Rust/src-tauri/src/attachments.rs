@@ -27,6 +27,30 @@ pub struct Preview {
     pub data: Option<Vec<u8>>,
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct AttachmentUsage {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn remove_directory(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err(e)),
+    }
+}
+
 pub struct AttachmentStore {
     root: PathBuf,
     gate: Mutex<()>,
@@ -44,14 +68,46 @@ impl AttachmentStore {
     fn session(&self, id: &str) -> Result<PathBuf, String> {
         Uuid::parse_str(id).map_err(err)?;
         let path = self.root.join(id);
-        if path.exists()
-            && !fs::canonicalize(&path)
-                .map_err(err)?
-                .starts_with(&self.root)
-        {
-            return Err("Attachment directory leaves the data folder".into());
+        match fs::symlink_metadata(&path) {
+            Ok(info) if !info.is_dir() || is_link(&info) => {
+                return Err("Invalid attachment directory".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
         }
         Ok(path)
+    }
+
+    /// Count private payloads once, including unsent files and copies with lost metadata.
+    pub(crate) fn usage(&self, session: &str) -> Result<AttachmentUsage, String> {
+        let _guard = self.gate.lock().map_err(err)?;
+        let mut usage = AttachmentUsage::default();
+        let entries = match fs::read_dir(self.session(session)?) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
+            Err(e) => return Err(err(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(err)?;
+            if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_err() {
+                continue;
+            }
+            let info = fs::symlink_metadata(entry.path()).map_err(err)?;
+            if !info.is_dir() || is_link(&info) {
+                continue;
+            }
+            match fs::symlink_metadata(entry.path().join("payload")) {
+                Ok(file) if file.is_file() && !is_link(&file) => {
+                    usage.files += 1;
+                    usage.bytes += file.len();
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Ok(usage)
     }
 
     fn item(&self, session: &str, id: &str) -> Result<PathBuf, String> {
@@ -188,11 +244,7 @@ impl AttachmentStore {
 
     pub fn delete_session(&self, session: &str) -> Result<(), String> {
         let _guard = self.gate.lock().map_err(err)?;
-        let path = self.session(session)?;
-        if path.exists() {
-            fs::remove_dir_all(path).map_err(err)?;
-        }
-        Ok(())
+        remove_directory(&self.session(session)?)
     }
 
     /// Fail promptly during a copy. Once tombstoned, cleanup failure is a warning.
@@ -209,14 +261,9 @@ impl AttachmentStore {
         })?;
         let path = self.session(session)?;
         delete_record()?;
-        if path.exists() {
-            if let Err(error) = fs::remove_dir_all(path) {
-                return Ok(Some(format!(
-                    "Discussion deleted, but attachment cleanup failed: {error}"
-                )));
-            }
-        }
-        Ok(None)
+        Ok(remove_directory(&path)
+            .err()
+            .map(|error| format!("Discussion deleted, but attachment cleanup failed: {error}")))
     }
     pub fn preview(&self, session: &str, id: &str) -> Result<Preview, String> {
         let _guard = self.gate.lock().map_err(err)?;

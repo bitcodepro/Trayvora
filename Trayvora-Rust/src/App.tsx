@@ -1,3 +1,7 @@
+import { TaskQueue } from "./TaskQueue";
+import { useAgentAccounts } from "./useAgentAccounts";
+import type { Message, Session, SavedDraft, Preferences } from "./discussionTypes";
+import { UsageDialog, StorageSettings, UsageLine } from "./WorkspaceHealth";
 import {
   Children,
   isValidElement,
@@ -6,10 +10,11 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import { applyAppearance, type Appearance } from "./appearance";
+import { applyAppearance } from "./appearance";
 import {
   DiscussionTree,
   type DiscussionRow,
@@ -25,15 +30,13 @@ import ImageViewer from "./ImageViewer";
 import DiagnosticsDialog from "./DiagnosticsDialog";
 import type { InteractiveTerminalRoute } from "./InteractiveTerminal";
 import AccountReadiness, {
-  AgentReadiness,
   type AccountAgent,
-  type AccountRow,
 } from "./AccountReadiness";
 import MediaThumbnail from "./MediaThumbnail";
 import SettingsDialog, { type SettingsSection } from "./SettingsDialog";
 import LegacyOrganizerImport from "./LegacyOrganizerImport";
 import LegacyPreferencesImport from "./LegacyPreferencesImport";
-import WorkLog, { type AgentActivity } from "./WorkLog";
+import WorkLog from "./WorkLog";
 import VoiceCaptureSettings from "./VoiceCaptureSettings";
 import RoutingPhraseSettings from "./RoutingPhraseSettings";
 import PlaybackSettings from "./PlaybackSettings";
@@ -63,8 +66,17 @@ import {
   Moon,
   X,
   Terminal,
-  Bot,
+  GitCompareArrows,
+  Trash2,
+  MessagesSquare,
+  Workflow,
+  Clock3,
+  Files,
+  Paperclip,
   FolderPlus,
+  ChevronDown,
+  Maximize2,
+  PanelsTopLeft,
   Download,
   Volume2,
   Mic,
@@ -76,90 +88,22 @@ import ReadableReply from "./ReadableReply";
 import "./theme.css";
 import "./app.css";
 import "./appearance.css";
+import "./panel-layout.css";
+import "./workbench-ux.css";
+import { AgentIcon, agentName } from "./AgentIcon";
+import { AgentModels, InlineModelPicker } from "./AgentModels";
+import { ReplyActions, CompareReplies } from "./DiscussionActions";
+import { RunFeed, RunProgress, revealMessage } from "./RunFeed";
+import { SessionChanges } from "./SessionChanges";
+import { usePanelLayout, PanelSizing } from "./usePanelLayout";
+import { Workflow as FlowIcon, ArrowUp, ListFilter, FolderGit2, PanelLeft, PanelRight, GitBranch, Bell, History, Search, NotebookText, MoreHorizontal, Minus, Copy, ListOrdered } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useRoute, WorkStart, WorkDialog, RunPlan, HandoffDialog, type Delivery, type Team, type Route } from "./WorkflowPlan";
+import { DeleteChatDialog, FileCleanupNotice, type DiscussionDeletion } from "./DeleteChatDialog";
+import "./Workbench.css";
 
 const InteractiveTerminal = lazy(() => import("./InteractiveTerminal"));
 
-type Message = {
-  id: string;
-  role: string;
-  agent: string;
-  content: string;
-  status: string;
-  activity?: string[];
-  deliveryId?: string;
-  activityDetails?: AgentActivity[];
-  attachmentIds?: string[];
-  error?: string;
-  remoteTurnId?: string;
-  remoteThreadId?: string;
-  desktopDeliveryMarker?: string;
-  decision?: {
-    question: string;
-    options: string[];
-    audience: { routes: { agent: string }[] };
-    resolutionPostId?: string | null;
-  } | null;
-  resolvesDecision?: string | null;
-};
-type SavedDraft = {
-  text: string;
-  recipient: string;
-  delivery: { next: "reply" | "relay" | "discuss"; rounds?: number };
-  attachmentIds: string[];
-};
-type QueueEntry = {
-  id: string;
-  recipient: string;
-  text: string;
-  status: string;
-  decisionRoute?: { agent: string } | null;
-};
-type Session = {
-  revision?: number;
-  queuePaused?: boolean;
-  queue?: QueueEntry[];
-  draft?: SavedDraft | null;
-  id: string;
-  title: string;
-  workspace: string | null;
-  explorerFolders?: string[];
-  messages: Message[];
-  missingLegacyAttachments?: string[];
-  updatedAt: number;
-  providerSessions?: Record<string, string>;
-  desktopDraft?: boolean;
-  sharedBrief?: string;
-  parentRoom?: string;
-  claudeRunProfile?: string | null;
-  claudeBinding?: {
-    profile: string;
-    workspace: string;
-    title: string;
-    threadId: string;
-  } | null;
-};
-type Preferences = {
-  theme: "system" | "dark" | "light";
-  transcriptionBackend?: "whisper" | "openai";
-  speechBackend?: "windows" | "openai";
-  followActiveIde?: boolean;
-  notifyReplies?: boolean;
-  plainReplies?: boolean;
-  openaiTranscriptionModel?: string;
-  openaiVoice?: string;
-  speechRate?: number;
-  openaiQuestionModel?: string;
-  allowAudioMcp?: boolean;
-  codexPath?: string;
-  claudePath?: string;
-  claudeProfile?: string | null;
-  whisperPath?: string;
-  whisperModelPath?: string;
-  sessionsWidth?: number;
-  filesWidth?: number;
-  allowAppearanceMcp?: boolean;
-  appearance?: Appearance;
-};
 type ExplorerRoots = { roots: WorkspaceRoot[]; warnings: string[] };
 type FilePreview = {
   rootId: string | null;
@@ -263,11 +207,21 @@ export default function App() {
   const [nextRecipient, setNextRecipient] = useState<
     "reply" | "relay" | "discuss"
   >("reply");
-  const [discussionRounds, setDiscussionRounds] = useState(5);
+  const [discussionRounds, setDiscussionRounds] = useState(1);
+  const [options,setOptions]=useState<Partial<Delivery>>({});
+  const delivery:Delivery={...options, next:nextRecipient, rounds:discussionRounds};
+  const [dialog,setDialog]=useState<"plan"|"team"|"inbox"|"queue"|"usage"|"handoff"|null>(null);
+  const [team,setTeam]=useState<{name:string;profile?:Team;local:boolean}>();
+  const [filter,setFilter]=useState(false);
+  const searchInput=useRef<HTMLInputElement>(null);
+  const [branch,setBranch]=useState("");
+  const [compact,setCompact]=useState(()=>window.innerWidth<=1080);
+  const [maximized,setMaximized]=useState(false);
+  const [dark,setDark]=useState(true);
   const [briefOpen, setBriefOpen] = useState(false);
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
-    { messageId: string; label: string }[]
+    { messageId: string; label: string; section:string }[]
   >([]);
   const lastVisit = useRef<string | null>(null);
   const [templates, setTemplates] = useState<string[] | null>(null);
@@ -342,6 +296,14 @@ export default function App() {
     };
   }, [settingsOpen, appearanceSchema]);
   const [error, setError] = useState("");
+  const [notices,setNotices]=useState<string[]>([]);
+  const warningKey=useRef("");
+  const [sendIssue,setSendIssue]=useState<{room?:string;agent:string;message:string}>();
+  function showSettings(section:SettingsSection) {
+    setSettingsSection(section); setSettingsOpen(true);
+  }
+  const [deleteTarget, setDeleteTarget] = useState<TreeItem | null>(null);
+  const [cleanup, setCleanup] = useState<{ version: number; pending?: number }>({ version: 0 });
   const [explorer, setExplorer] = useState<{
     scope: string;
     value: ExplorerRoots;
@@ -358,8 +320,8 @@ export default function App() {
   } | null>(null);
   const previewAskLock = useRef(false);
   const composerInput = useRef<HTMLTextAreaElement>(null);
-  const [left, setLeft] = useState(true);
-  const [right, setRight] = useState(true);
+  const [left, setLeft] = useState(()=>window.innerWidth>850);
+  const [right, setRight] = useState(()=>window.innerWidth>1080);
   const [search, setSearch] = useState("");
   const [folderLayout, setFolderLayout] = useState<FolderLayout>({
     revision: 0,
@@ -375,13 +337,13 @@ export default function App() {
     session.id,
     session.title,
     session.updatedAt,
-    session.messages.length,
-    session.messages.at(-1)?.status,
+    treeQuery?session.messages.length:0,
+    treeQuery?session.messages.at(-1)?.status:null,
   ]));
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(() => {
-      void invoke<DiscussionRow[]>("discussion_rows", { query: treeQuery })
+      void invoke<DiscussionRow[]>("discussion_rows", { query: treeQuery,index:treeQuery?null:sessions.map(({id,title,updatedAt})=>({id,title,updatedAt})) })
         .then((rows) => {
           if (!cancelled) setVisibleRows({ query: treeQuery, rows });
         })
@@ -430,7 +392,6 @@ export default function App() {
   >([]);
   const [batchIndex, setBatchIndex] = useState<number | null>(null);
   const batchProcessing = useRef(false);
-  const [voiceMode, setVoiceMode] = useState(false);
   const [discussionMic, setDiscussionMic] = useState(false);
   const [discussionMicBusy, setDiscussionMicBusy] = useState(false);
   const [audioText, setAudioText] = useState("");
@@ -441,6 +402,7 @@ export default function App() {
     sessions?: number;
     files?: number;
   }>({});
+  const panelLayout = usePanelLayout(() => { setLeft(true); setRight(true); setPaneWidths({}); void save({ ...settings, sessionsWidth: undefined, filesWidth: undefined }); setPreviewWidth(null); setPreviewMaximized(false); });
   const audioVersion = useRef(0);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [newTitle, setNewTitle] = useState("");
@@ -468,6 +430,7 @@ export default function App() {
     }
   }
 
+  const streaming=useRef(new Map<string,Session>());
   function upsert(session: Session) {
     if (
       deleted.current.has(session.id) ||
@@ -477,6 +440,8 @@ export default function App() {
       return;
     if (session.revision !== undefined)
       revisions.current.set(session.id, session.revision);
+    if(session.messages.some(m=>m.status==="running"))streaming.current.set(session.id,session);
+    else streaming.current.delete(session.id);
     setSessions((old) => [
       session,
       ...old.filter((item) => item.id !== session.id),
@@ -484,6 +449,8 @@ export default function App() {
   }
 
   function activate(session: Session) {
+    setDialog(null);
+    if (window.innerWidth<=850) setLeft(false);
     if (activeId.current !== session.id) {
       claudePickerVersion.current++;
       setClaudePicker(null);
@@ -497,7 +464,7 @@ export default function App() {
     setAttachmentSelection(session.draft?.attachmentIds ?? []);
     setAgent(session.draft?.recipient ?? "codex");
     setNextRecipient(session.draft?.delivery.next ?? "reply");
-    setDiscussionRounds(session.draft?.delivery.rounds ?? 5);
+    restoreDelivery(session.draft?.delivery);
     setPreview(null);
     setImagePreview(null);
     previewVersion.current++;
@@ -592,7 +559,7 @@ export default function App() {
     const snapshot: SavedDraft = {
       text,
       recipient: agent,
-      delivery: { next: nextRecipient, rounds: discussionRounds },
+      delivery,
       attachmentIds: attachmentSelection.current,
       ...change,
     };
@@ -611,19 +578,27 @@ export default function App() {
     setAttachmentSelection(ids);
     latestSaveDraft.current(text, { attachmentIds: ids });
   }
-  voiceDraft.current = (text) =>
-    saveDraft([draftText.current.trimEnd(), text].filter(Boolean).join("\n\n"));
-  useEffect(() => {
-    void invoke("set_voice_target", {
-      id: active?.id ?? null,
-      recipient: agent,
-      voiceMode,
-    }).catch((error) => setError(String(error)));
-  }, [active?.id, agent, voiceMode]);
+  const voicePin=useRef({id:active?.id??null,agent});
+  voicePin.current={id:active?.id??null,agent};
+  const [recoveredVoice,setRecoveredVoice]=useState<{text:string;reason:string}[]>([]);
+  voiceDraft.current=(text)=>saveDraft([draftText.current.trimEnd(),text].filter(Boolean).join("\n\n"));
+  const voiceRoute=JSON.stringify(delivery);
+  useEffect(()=>{
+    void invoke("set_voice_target",{id:active?.id??null,recipient:agent,voiceMode:false,delivery:JSON.parse(voiceRoute)})
+      .catch(e=>setError(String(e)));
+  },[active?.id,agent,voiceRoute]);
   async function refresh() {
-    const value = await run<Session[]>("list_sessions");
+    const value = await run<Session[]>("discussion_index");
+    if(value)void run<string[]>("history_warnings").then(messages=>{
+      if(messages && JSON.stringify(messages)!==warningKey.current){
+        warningKey.current=JSON.stringify(messages); setNotices(messages);
+      }
+    });
     if (value)
-      setSessions(value.filter((session) => !deleted.current.has(session.id)));
+      setSessions(old=>{
+        const known = new Set(old.map(s=>s.id));
+        return [...old,...value.filter(s=>!deleted.current.has(s.id)&&!known.has(s.id))];
+      });
   }
 
   useEffect(() => {
@@ -635,22 +610,56 @@ export default function App() {
     void run<Preferences>("get_settings").then(
       (value) => value && setSettings(value),
     );
-    const off = listen<Session>("session-updated", ({ payload }) => {
-      if (
-        deleted.current.has(payload.id) ||
-        (payload.revision !== undefined &&
-          payload.revision < (revisions.current.get(payload.id) ?? -1))
-      )
+    type ProgressEvent = Pick<Session,"id"|"updatedAt"|"providerSessions"|"claudeRunProfile"> & {
+      replyPatch: Message; messageCount: number; revision: number
+    };
+    let disposed = false;
+    const reloads = new Map<string,number>();
+    async function recoverGap(id:string, revision:number){
+      if(reloads.has(id)){
+        reloads.set(id,Math.max(reloads.get(id)!,revision));
         return;
-      eventVersions.current.set(
-        payload.id,
-        (eventVersions.current.get(payload.id) ?? 0) + 1,
-      );
+      }
+      reloads.set(id,revision);
+      try {
+        do {
+          const value=await invoke<Session>("get_session",{id});
+          if(disposed || deleted.current.has(id))return;
+          if((value.revision??0)>=(revisions.current.get(id)??0))receive(value);
+          if((value.revision??0)>=reloads.get(id)!)break;
+        } while(!disposed && (revisions.current.get(id)??0)<reloads.get(id)!);
+      } catch(reason) {
+        if(!disposed && !deleted.current.has(id))setError(String(reason));
+      } finally {
+        reloads.delete(id);
+      }
+    }
+    function receive(value:Session|ProgressEvent) {
+      if (disposed || deleted.current.has(value.id) ||
+          (value.revision!==undefined && value.revision < (revisions.current.get(value.id)??-1))) return;
+      let payload: Session;
+      if ("replyPatch" in value) {
+        const {replyPatch,messageCount,...change}=value;
+        const base=streaming.current.get(value.id);
+        const at=base?.messages.findIndex(m=>m.id===replyPatch.id)??-1;
+        if(!base || at<0 || base.messages.length!==messageCount || (base.revision??-1)+1!==change.revision){
+          if((revisions.current.get(value.id)??-1)<change.revision)void recoverGap(value.id,change.revision);
+          return;
+        }
+        const messages=base.messages.slice();
+        messages[at]=replyPatch;
+        payload={...base,...change,messages};
+      } else {
+        payload=value;
+      }
+      eventVersions.current.set(payload.id,(eventVersions.current.get(payload.id)??0)+1);
       upsert(payload);
-      if (activeId.current === payload.id) setActive(payload);
-    });
+      if(activeId.current===payload.id)setActive(payload);
+    }
+    const off=listen<Session|ProgressEvent>("session-updated",({payload})=>receive(payload));
     return () => {
-      void off.then((unlisten) => unlisten());
+      disposed=true;
+      void off.then(unlisten=>unlisten());
     };
   }, []);
 
@@ -663,7 +672,7 @@ export default function App() {
             ? "dark"
             : "light"
           : settings.theme;
-      applyAppearance(theme, settings.appearance);
+      setDark(theme==="dark"); applyAppearance(theme, settings.appearance);
     };
     apply();
     media.addEventListener("change", apply);
@@ -675,7 +684,21 @@ export default function App() {
       scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [active]);
 
+  const [project, setProject] = useState<{
+    scope: string; path?: string | null; origin: string; folderName?: string;
+  }>();
+  const workspaceScope = JSON.stringify([active?.id, active?.workspace, folderLayout.revision]);
+  const currentProject = project?.scope === workspaceScope ? project : undefined;
+  useEffect(() => {
+    if (!active?.id) return;
+    let live = true;
+    void invoke<Omit<NonNullable<typeof project>, "scope">>("effective_session_workspace", { sessionId: active.id })
+      .then(result => { if (live) setProject({ ...result, scope: workspaceScope }); })
+      .catch(reason => { if (live) setError(String(reason)); });
+    return () => { live = false; };
+  }, [workspaceScope]);
   const readinessScope = JSON.stringify([
+    project?.path,
     active?.id ?? null,
     active?.workspace,
     active?.providerSessions,
@@ -686,151 +709,10 @@ export default function App() {
     settings.claudePath,
     settings.claudeProfile,
   ]);
-  const readinessScopeRef = useRef(readinessScope);
-  readinessScopeRef.current = readinessScope;
-  const [readiness, setReadiness] = useState<{
-    scope: string;
-    rows: AccountRow[];
-  } | null>(null);
-  const [readinessError, setReadinessError] = useState("");
-  const [accountLogin, setAccountLogin] = useState<
-    { scope: string; agent: AccountAgent; routeId: string }[]
-  >([]);
-  const readinessVersion = useRef(0);
-  const accountLoginLocks = useRef(new Set<string>());
-  const pendingAccounts: AccountRow[] = (
-    ["codex", "claude"] as AccountAgent[]
-  ).map((agent) => ({
-    agent,
-    routeId: "",
-    profileLabel: "Checking active account route…",
-    status: {
-      state: "checking",
-      summary: "Checking the account for this discussion.",
-    },
-  }));
-  const accounts = pendingAccounts.map(
-    (row) =>
-      (readiness?.scope === readinessScope &&
-        readiness.rows.find((next) => next.agent === row.agent)) ||
-      row,
-  );
-  async function checkAccounts(
-    agent?: AccountAgent,
-    refresh = false,
-    keepError = false,
-  ) {
-    const scope = readinessScopeRef.current;
-    const version = ++readinessVersion.current;
-    try {
-      const rows = await invoke<AccountRow[]>("agent_readiness", {
-        id: activeId.current,
-        agent: agent ?? null,
-        refresh,
-      });
-      if (
-        scope !== readinessScopeRef.current ||
-        version !== readinessVersion.current
-      )
-        return;
-      setReadiness((previous) => ({
-        scope,
-        rows: agent
-          ? (previous?.scope === scope ? previous.rows : pendingAccounts).map(
-              (row) => rows.find((next) => next.agent === row.agent) ?? row,
-            )
-          : rows,
-      }));
-      if (!keepError) setReadinessError("");
-    } catch (error) {
-      if (
-        scope !== readinessScopeRef.current ||
-        version !== readinessVersion.current
-      )
-        return;
-      setReadinessError(String(error));
-      setReadiness((previous) =>
-        previous?.scope === scope
-          ? previous
-          : {
-              scope,
-              rows: (["codex", "claude"] as AccountAgent[]).map((agent) => ({
-                agent,
-                routeId: "",
-                profileLabel: "Account route unavailable",
-                status: {
-                  state: "unknown",
-                  summary:
-                    "Account status could not be checked. Refresh to try again.",
-                },
-              })),
-            },
-      );
-    }
-  }
-  useEffect(() => {
-    setReadinessError("");
-    void checkAccounts();
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void checkAccounts();
-    };
-    const timer = setInterval(onVisible, 30_000);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [readinessScope]);
-  async function signInAccount(agent: AccountAgent) {
-    const scope = readinessScopeRef.current;
-    const row = accounts.find((row) => row.agent === agent);
-    const lockKey = scope + agent;
-    if (!row?.routeId || accountLoginLocks.current.has(lockKey)) return;
-    accountLoginLocks.current.add(lockKey);
-    const login = { scope, agent, routeId: row.routeId };
-    setAccountLogin((previous) => [...previous, login]);
-    setReadinessError("");
-    try {
-      const result = await invoke<AccountRow>("begin_account_login", {
-        id: activeId.current,
-        agent,
-        routeId: row.routeId,
-      });
-      if (scope === readinessScopeRef.current) {
-        setReadiness((previous) =>
-          previous?.scope === scope
-            ? {
-                scope,
-                rows: previous.rows.map((item) =>
-                  item.agent === agent ? result : item,
-                ),
-              }
-            : previous,
-        );
-      }
-    } catch (error) {
-      if (scope === readinessScopeRef.current) setReadinessError(String(error));
-    } finally {
-      accountLoginLocks.current.delete(lockKey);
-      setAccountLogin((previous) => previous.filter((item) => item !== login));
-      if (scope === readinessScopeRef.current)
-        void checkAccounts(agent, true, true);
-    }
-  }
-  async function cancelAccountLogin(agent: AccountAgent) {
-    const scope = readinessScopeRef.current;
-    const login = accountLogin.find(
-      (item) => item.scope === scope && item.agent === agent,
-    );
-    if (!login) return;
-    try {
-      await invoke("cancel_account_login", { agent, routeId: login.routeId });
-    } catch (error) {
-      if (scope === readinessScopeRef.current) setReadinessError(String(error));
-    }
-  }
+  const {accounts, accountLogin, checkAccounts, signInAccount, cancelAccountLogin, readinessError} = useAgentAccounts(readinessScope, activeId);
 
   const explorerScope = JSON.stringify([
+    project?.path,
     active?.id,
     active?.workspace,
     active?.explorerFolders ?? [],
@@ -886,9 +768,9 @@ export default function App() {
     const path = await open({ directory: true, multiple: false });
     if (typeof path !== "string" || version !== selectVersion.current) return;
     if (!id) {
-      await create();
-      id = activeId.current;
-      if (!id || selectVersion.current !== version + 1) return;
+      const room=await ensureRoom();
+      if(!room || activeId.current!==room.id)return;
+      id=room.id;
     }
     const session = await run<Session>("add_explorer_folder", { id, path });
     if (session) {
@@ -1150,22 +1032,31 @@ export default function App() {
     await flushDraft();
     if (version !== selectVersion.current) return;
     const session = await run<Session>("get_session", { id });
-    if (session && version === selectVersion.current) activate(session);
+    if (session && version === selectVersion.current && !deleted.current.has(id)) activate(session);
   }
 
-  async function prepareReview(messageId: string) {
+  async function prepareReview(messageId: string, forward: boolean, excerpt?: string) {
+    if (draftText.current.trim() || attachmentSelection.current.length) {
+      setError("Finish or clear the current draft before forwarding a reply.");
+      composerInput.current?.focus();
+      return;
+    }
     const id = activeId.current;
     if (!id) return;
     const version = selectVersion.current;
     await flushDraft();
     if (activeId.current !== id || selectVersion.current !== version) return;
-    const session = await run<Session>("draft_peer_review", { id, messageId });
+    const session = await run<Session>("draft_peer_review", { id, messageId, forward, excerpt });
     if (
       session &&
       activeId.current === id &&
       selectVersion.current === version
     ) {
       upsert(session);
+      if (draftText.current.trim() || attachmentSelection.current.length) {
+        setError("Your draft changed. Forward again after finishing it.");
+        return;
+      }
       activate(session);
       setComposerMode("chat");
       requestAnimationFrame(() => composerInput.current?.focus());
@@ -1262,7 +1153,10 @@ export default function App() {
       "appearance-settings-changed",
       ({ payload }) => setSettings(payload),
     );
-    const voice = listen<{ phase: string; text?: string }>(
+    const recovered=listen<{text:string;reason:string}>("voice-transcript-recovery",({payload})=>{
+      setRecoveredVoice(list=>[...list,payload]);
+    });
+    const voice=listen<{phase:string;text?:string;discussion?:boolean;room?:string|null;recipient?:string|null}>(
       "voice-shortcut",
       ({ payload }) => {
         setDiscussionMic(payload.phase === "recording");
@@ -1274,8 +1168,13 @@ export default function App() {
           error: "Shortcut action failed.",
         };
         setAudioStatus(labels[payload.phase] ?? "");
-        if (payload.phase === "finished" && payload.text)
-          voiceDraft.current(payload.text);
+        if(payload.phase==="finished"&&payload.text) {
+          const target=voicePin.current;
+          const text=payload.text;
+          if(payload.discussion&&(target.id!==(payload.room??null)||(payload.recipient&&target.agent!==payload.recipient)))
+            setRecoveredVoice(list=>[...list,{text,reason:"The discussion or agent changed before dictation finished."}]);
+          else voiceDraft.current(text);
+        }
         if (payload.phase === "error" && payload.text) setError(payload.text);
       },
     );
@@ -1323,6 +1222,7 @@ export default function App() {
     );
     return () => {
       void changed.then((off) => off());
+      void recovered.then(off=>off());
       void voice.then((off) => off());
       void speechError.then((off) => off());
       void batchProgress.then((off) => off());
@@ -1456,8 +1356,9 @@ export default function App() {
   async function addAttachments() {
     const id = activeId.current;
     const paths = await open({ multiple: true });
-    if (!id || !paths || activeId.current !== id) return;
-    await attachFiles(id, Array.isArray(paths) ? paths : [paths]);
+    if (!paths || activeId.current !== id) return;
+    const roomId=id??(await ensureRoom())?.id;
+    if(roomId && activeId.current===roomId) await attachFiles(roomId, Array.isArray(paths) ? paths : [paths]);
   }
 
   async function attachFiles(id: string, paths: string[]) {
@@ -1682,21 +1583,34 @@ export default function App() {
       message.agent === agent &&
       ["running", "streaming", "pending"].includes(message.status),
   );
-  const canSteer = Boolean(
-    activeLane &&
-      nextRecipient === "reply" &&
-      selectedAttachments.length === 0 &&
-      (agent === "claude" ||
-        (agent === "codex" && active?.providerSessions?.["codex-desktop"])),
-  );
+  const [live,setLive]=useState<{key:string;enabled:boolean;reason:string}>();
+  const tooLarge=new TextEncoder().encode(draft.trim()).length>32768;
+  const laneKey=JSON.stringify([active?.id,agent,activeLane?.deliveryId,tooLarge,!!selectedAttachments.length,!!options.verifyEntryId]);
+  useEffect(()=>{
+    let running=true;
+    if(!active?.id||!activeLane?.deliveryId){setLive(undefined);return}
+    const request={id:active.id,agent,deliveryId:activeLane.deliveryId,bytes:new TextEncoder().encode(draft.trim()).length,
+      attachments:!!selectedAttachments.length,verification:!!options.verifyEntryId};
+    const check=()=>void invoke<{id:string;agent:string;deliveryId:string;enabled:boolean;reason:string}>("live_target",request).then(target=>{
+      if(running&&target.id===request.id&&target.agent===request.agent&&target.deliveryId===request.deliveryId){
+        setLive(old=>old?.key===laneKey&&old.enabled===target.enabled&&old.reason===target.reason?old:{...target,key:laneKey});
+      }
+    }).catch(()=>{if(running)setLive(undefined)});
+    check(); const timer=setInterval(check,1200);
+    return ()=>{running=false;clearInterval(timer)};
+  },[laneKey]);
+  const canSteer = !!activeLane && live?.key===laneKey && live.enabled;
+  const previewRoute=useRoute(active?.id,agent,delivery,draft,selectedAttachments,
+     JSON.stringify([readinessScope,active?.codexModel,active?.codexEffort,active?.claudeModel,active?.claudeEffort,active?.sharedBrief]),dialog==="plan");
 
   async function submit(intent: "automatic" | "queue" | "update") {
+    if(intent==="automatic")intent=canSteer?"update":"queue";
     const text = draft.trim();
-    if (!text || sending || steering) return;
+    if (!text || sending || steering || commandLocked.current) return;
     const room = active;
     const attachmentIds = attachmentSelection.current;
     const selectedVersion = selectVersion.current;
-    const delivery = { next: nextRecipient, rounds: discussionRounds };
+    const chosen:Delivery = intent==="update" ? {next:"reply",explicit:true} : delivery;
     const expectedDelivery = activeLane?.deliveryId;
     const eventVersion = room ? (eventVersions.current.get(room.id) ?? 0) : 0;
     if (intent === "update") setSteering(true);
@@ -1704,6 +1618,17 @@ export default function App() {
     setSteerStatus("");
     try {
       await flushDraft();
+      if(selectedVersion!==selectVersion.current)return;
+      let plan=previewRoute?.route;
+      if(intent!=="update"){
+        if(!plan)plan=await run<Route>("preview_route",{id:room?.id,agent,delivery:chosen,text,attachmentIds});
+        if(!plan||selectedVersion!==selectVersion.current)return;
+        if(plan.workspaceConflict&&!chosen.allowDifferentWorkspaces){setDialog("plan");return}
+        const problem=await run<string|null>("delivery_check",{id:room?.id,agent,text,delivery:chosen});
+        if(problem===undefined || selectedVersion!==selectVersion.current)return;
+        if(problem){setSendIssue({room:room?.id,agent,message:problem});return}
+        setSendIssue(undefined);
+      }
       const result = await run<
         { kind: "queued"; session: Session } | { kind: "updated"; agent: string }
       >("submit_message", {
@@ -1711,7 +1636,7 @@ export default function App() {
         agent,
         text,
         attachmentIds,
-        delivery,
+        delivery: intent==="update"?chosen:{...chosen,planId:plan?.planId},
         intent,
         expectedDelivery,
       });
@@ -1724,6 +1649,7 @@ export default function App() {
         return;
       }
       const session = result.session;
+      if(chosen.verifyEntryId && selectVersion.current===selectedVersion)restoreDelivery();
       const unchanged = (eventVersions.current.get(session.id) ?? 0) === eventVersion;
       if (unchanged) upsert(session);
       if (selectVersion.current !== selectedVersion) return;
@@ -1750,31 +1676,62 @@ export default function App() {
     }
   }
 
-  async function workspace() {
+  async function configureWorkspace(item?: TreeItem, reset = false) {
     const version = selectVersion.current;
-    let id = activeId.current;
-    const path = await open({ directory: true, multiple: false });
-    if (typeof path !== "string" || version !== selectVersion.current) return;
-    if (!id) {
-      await create();
-      id = activeId.current;
-      if (!id) return;
+    const revision = folderLayout.revision;
+    const path = reset ? null : await open({ directory: true, multiple: false });
+    if (!reset && typeof path !== "string") return;
+    if (item?.kind === "folder") {
+      await changeFolder("set_discussion_folder_workspace", { id: item.id, workspace: path, revision });
+      return;
     }
-    const session = await run<Session>("set_workspace", {
-      id,
-      workspace: path,
-    });
-    if (session) {
+    let id = item?.id ?? activeId.current;
+    if (!id) {
+      if (selectVersion.current !== version) return;
+      const room=await ensureRoom();
+      if(!room || activeId.current!==room.id)return;
+      id=room.id;
+    }
+    const session = await run<Session>("set_workspace", { id, workspace: path });
+    if (session && (session.revision ?? 0) >= (revisions.current.get(id) ?? 0)) {
       upsert(session);
       if (activeId.current === id) setActive(session);
     }
   }
 
-  type DiscussionDeletion = {
-    layout: FolderLayout;
-    deleted: string[];
-    warning?: string | null;
-  };
+  async function setModelOption(provider: "codex" | "claude", input: string, effort?: string) {
+    if (commandLocked.current) return;
+    commandLocked.current = true;
+    setCommandBusy(true);
+    try {
+      let id = activeId.current;
+      if (!id) {
+        const version = selectVersion.current;
+        const created = await invoke<Session>("create_session");
+        upsert(created);
+        if (version !== selectVersion.current) throw new Error("The discussion changed. Try again.");
+        id = created.id;
+        activeId.current = id;
+        setActive(created);
+        const snapshot: SavedDraft = {
+          text: draftText.current, recipient: agent,
+          delivery,
+          attachmentIds: attachmentSelection.current,
+        };
+        await invoke("set_draft", { id, draft: snapshot });
+      }
+      const result = await invoke<{ session: Session }>("run_provider_command", { id, agent: provider, input, fromMenu: true, effort });
+      const session = result.session;
+      if (session && (session.revision ?? 0) >= (revisions.current.get(id) ?? 0)) {
+        upsert(session);
+        if (activeId.current === id) setActive(session);
+      }
+    } finally {
+      commandLocked.current = false;
+      setCommandBusy(false);
+    }
+  }
+
   function showLayout(layout: FolderLayout) {
     setFolderLayout((previous) =>
       layout.revision >= previous.revision ? layout : previous,
@@ -1825,32 +1782,11 @@ export default function App() {
         });
       return;
     }
-    const plan = await run<{
-      revision: number;
-      folders: string[];
-      rooms: string[];
-    }>("plan_discussion_deletion", { id });
-    if (
-      !plan ||
-      !confirm(
-        `Delete ${plan.folders.length} folder(s), ${plan.rooms.length} discussion(s), and their attachments?`,
-      )
-    )
-      return;
-    const result = await run<DiscussionDeletion>("delete_discussion_subtree", {
-      id,
-      revision: plan.revision,
-    });
-    if (result) applyDiscussionDeletion(result);
-  }
-
-  async function removeSession(id: string) {
-    if (!confirm("Delete this discussion and its attachments?")) return;
-    const result = await run<DiscussionDeletion>("delete_session", { id });
-    if (result) applyDiscussionDeletion(result);
+    setDeleteTarget({ id, kind: "folder" });
   }
 
   function applyDiscussionDeletion(result: DiscussionDeletion) {
+    setCleanup(previous => ({ version: previous.version + 1, pending: result.pendingCleanup }));
     showLayout(result.layout);
     if (result.warning) setError(result.warning);
     const removed = new Set(result.deleted);
@@ -1859,6 +1795,7 @@ export default function App() {
       if (draftSave.current) clearTimeout(draftSave.current);
       pendingDraft.current = null;
     }
+    removed.forEach(id=>streaming.current.delete(id));
     setSessions((old) => old.filter((item) => !removed.has(item.id)));
     if (activeId.current && removed.has(activeId.current)) {
       selectVersion.current++;
@@ -1866,7 +1803,11 @@ export default function App() {
       setClaudePicker(null);
       activeId.current = null;
       setActive(null);
+      setDialog(null); setAgent("codex"); restoreDelivery();
+      previewVersion.current++;
       setPreview(null);
+      setImagePreview(null);
+      setAttachments([]);
       setDraft("");
       setAttachmentSelection([]);
     }
@@ -2013,7 +1954,7 @@ export default function App() {
       if (action === "draft" && result.session.draft) {
         setDraft(result.session.draft.text);
         setAgent(result.session.draft.recipient);
-        setNextRecipient(result.session.draft.delivery.next);
+        restoreDelivery(result.session.draft.delivery);
         setAttachmentSelection(result.session.draft.attachmentIds);
         changeComposerMode("chat");
         requestAnimationFrame(() => {
@@ -2065,7 +2006,7 @@ export default function App() {
         setActive(result);
       setDraft(result.draft.text);
       setAgent(result.draft.recipient);
-      setNextRecipient(result.draft.delivery.next);
+      restoreDelivery(result.draft.delivery);
       setAttachmentSelection(result.draft.attachmentIds);
       changeComposerMode("chat");
       requestAnimationFrame(() => composerInput.current?.focus());
@@ -2210,13 +2151,7 @@ export default function App() {
   async function toggleDiscussionMic() {
     setDiscussionMicBusy(true);
     try {
-      let id = activeId.current;
-      if (!id && voiceMode) {
-        const session = await invoke<Session>("create_session");
-        activate(session);
-        id = session.id;
-      }
-      await invoke("set_voice_target", { id, recipient: agent, voiceMode });
+      await invoke("set_voice_target",{id:activeId.current,recipient:agent,voiceMode:false,delivery});
       setDiscussionMic(await invoke<boolean>("toggle_discussion_mic"));
     } catch (error) {
       setDiscussionMic(false);
@@ -2374,19 +2309,207 @@ export default function App() {
     setAudioStatus("Playback stopped.");
   }
 
-  const busy = active?.messages.some((message) =>
-    ["running", "streaming", "pending", "queued"].includes(message.status),
-  );
+  const comparisons = useMemo(() => {
+    const byDelivery = new Map<string, Map<string, Message>>();
+    const pairs = new Map<string, Message>();
+    for (const reply of active?.messages ?? []) {
+      if (reply.role !== "assistant" || reply.status !== "complete" || !reply.deliveryId ||
+          reply.decision || !reply.content || !["claude", "codex"].includes(reply.agent)) continue;
+      const group = byDelivery.get(reply.deliveryId) ?? new Map<string, Message>();
+      const peer = group.get(reply.agent === "claude" ? "codex" : "claude");
+      if (peer) pairs.set(reply.id, peer);
+      group.set(reply.agent, reply);
+      byDelivery.set(reply.deliveryId, group);
+    }
+    return pairs;
+  }, [active?.messages]);
+
+  function restoreDelivery(d?:Delivery) {
+    const {next="reply",rounds=1,planId:_,...rest}=d??{};
+    setOptions(rest);setNextRecipient(next);setDiscussionRounds(rounds||1);
+  }
+  function chooseRoute(d:Delivery,to=agent) {
+    restoreDelivery(d); setAgent(to);
+    saveDraft(draft,{recipient:to,delivery:d});
+  }
+  function chooseWorkflow(recipient:string,next:Delivery["next"]) {
+    chooseRoute({next,rounds:1,explicit:true,compareFresh:recipient==="both"},recipient);
+    changeComposerMode("chat");
+    requestAnimationFrame(()=>composerInput.current?.focus());
+  }
+  function changeRecipient(to:string){
+    if(to===agent)return;
+    chooseRoute(to==="both"||options.verifyEntryId?{next:"reply",rounds:1,explicit:true,compareFresh:to==="both"}:{...delivery,compareFresh:false,allowDifferentWorkspaces:false},to);
+  }
+  function openRunPlan(){setDialog("plan")}
+  function reviewChanges(detail:{path?:string;line?:number;deliveryId?:string}={}){
+    if(panelLayout.focused)panelLayout.toggleFocus();
+    setRight(true);if(window.innerWidth<=850)setLeft(false);
+    requestAnimationFrame(()=>window.dispatchEvent(new CustomEvent("trayvora:review",{detail})));
+  }
+  function prepareFollowUp(to:string,text:string,d:Delivery){
+    if(draftText.current.trim()||attachmentSelection.current.length){setError("Send or save your draft before starting a follow-up.");return}
+    changeComposerMode("chat"); setAgent(to); restoreDelivery(d); saveDraft(text,{recipient:to,delivery:d});
+    setSteerStatus(""); requestAnimationFrame(()=>composerInput.current?.focus());
+  }
+  function requestFixes(to:string,text:string){
+    prepareFollowUp(to,"Address these selected findings, then report what changed and the checks you ran.\n\n"+text,{next:"reply",explicit:true});
+  }
+  function verifyPatch(id:string){
+    const m=active?.messages.find(m=>m.id===id);
+    if(!m?.deliveryId){setError("No task snapshot is linked to this message.");return}
+    const reviewer=active?.messages.find(a=>a.deliveryId===m.deliveryId&&a.role==="assistant"&&a.id!==active?.messages.find(b=>b.role==="assistant"&&b.deliveryId===m.deliveryId)?.id)??m;
+    prepareFollowUp(reviewer.agent,"Review the latest patch against the previous findings. Identify unresolved or newly introduced issues with file and line references.\n\n"+reviewer.content,
+      {next:"reply",explicit:true,verifyLatest:true,verifyEntryId:m.deliveryId,reviewMode:"readOnly"});
+  }
+  async function ensureRoom(){
+    if(active)return active;
+    const version=++selectVersion.current;
+    const session=await run<Session>("create_session");
+    if(!session)return;
+    upsert(session);if(version!==selectVersion.current)return;
+    activeId.current=session.id;setActive(session);
+    await run("set_draft",{id:session.id,draft:{text:draftText.current,recipient:agent,delivery,attachmentIds:[]}});
+    if(activeId.current===session.id)return session;
+  }
+  async function openBrief(){
+    const s=await ensureRoom(); if(!s)return;
+    setBriefDraft(s.sharedBrief??""); setBriefOpen(true);
+  }
+  async function openAgent(a:string){
+    if(!await ensureRoom())return;
+    if(a==="claude")await findClaude();else await findDesktop();
+  }
+  async function openWorktree(path:string){
+    const version=++selectVersion.current;
+    await flushDraft();
+    const session=await run<Session>("create_session");
+    if(!session)return;
+    const saved=await run<Session>("set_workspace",{id:session.id,workspace:path});
+    upsert(saved??session);
+    if(saved&&version===selectVersion.current)activate(saved);
+  }
+  const folder=active&&folderLayout.rooms[active.id];
+  async function openTeam(){
+    if(!folder)return;
+    const result=await run<NonNullable<typeof team>>("team_profile",{folder});
+    if(result&&activeId.current===active?.id){setTeam(result);setDialog("team")}
+  }
+  async function saveTeam(reset:boolean){
+    if(!folder||!active)return;
+    const profile:Team={recipient:agent,delivery,brief:active.sharedBrief??"",codexModel:active.codexModel,codexEffort:active.codexEffort,
+      claudeModel:active.claudeModel,claudeEffort:active.claudeEffort};
+    setDialog(null);
+    await changeFolder("save_team_profile",{folder,revision:folderLayout.revision,profile:reset?null:profile});
+  }
+  async function applyTeam(){
+    const profile=team?.profile;if(!active||!profile||!folder)return;
+    setDialog(null);await flushDraft();
+    const session=await run<Session>("apply_team_profile",{id:active.id,folder,revision:folderLayout.revision});
+    if(session){upsert(session);if(activeId.current===active.id)activate(session)}
+  }
+  const workspaceName=currentProject?.path?.split(/[\\/]/).filter(Boolean).at(-1)||"Set workspace";
+  const needs=useMemo(()=>sessions.flatMap(s=>{
+    const unanswered=s.messages.find(m=>m.decision&&!m.decision.resolutionPostId);
+    const hold=s.queue?.find(q=>(q.pendingHandoff&&!q.pendingHandoff.approved)||q.status==="unconfirmed"||q.status==="not-sent");
+    const reason=approvals.some(a=>a.sessionId===s.id)?"Permission request":hold?.pendingHandoff?"Review handoff":unanswered?"Decision needed":hold?.status==="not-sent"?"Not sent":hold?"Delivery unconfirmed":s.queuePaused?"Queue paused":"";
+    return reason?[{id:s.id,title:s.title,reason,message:unanswered?.id,queue:!!hold||s.queuePaused,transfer:!!hold?.pendingHandoff}]:[];
+  }),[sessions,approvals]);
+  const counts=useMemo(()=>{
+    const n:Record<string,number>={};
+    for(const parent of Object.values(folderLayout.rooms))n[parent]=(n[parent]||0)+1;
+    return n;
+  },[folderLayout.rooms]);
+  const attention=new Set(needs.map(n=>n.id));
+  const queue=active?.queue?.filter(q=>["queued","not-sent","running","unconfirmed"].includes(q.status))??[];
+  const transfer=queue.find(q=>q.pendingHandoff&&!q.pendingHandoff.approved);
+  const busy=!!active?.messages.some(m=>["running","streaming","pending","queued"].includes(m.status));
+  const intentLabel=canSteer?"Update":busy||active?.queuePaused||queue.length?"Queue":"Send";
+  const turns=previewRoute?.route?.steps.length;
+  useEffect(()=>{
+    let ok=true;setBranch("");
+    if(active?.id&&currentProject?.path)void invoke<string>("workspace_branch",{id:active.id}).then(v=>{if(ok)setBranch(v)}).catch(()=>{});
+    return ()=>{ok=false};
+  },[active?.id,currentProject?.path,explorerRevision]);
+  useEffect(()=>{
+    const win=getCurrentWindow();
+    const resize=()=>{setCompact(window.innerWidth<=1080);void win.isMaximized().then(setMaximized).catch(()=>{})};
+    resize();window.addEventListener("resize",resize);
+    return ()=>window.removeEventListener("resize",resize);
+  },[]);
+  useEffect(()=>{
+    const action=(e:KeyboardEvent)=>{
+      if(e.defaultPrevented||e.repeat||document.querySelector("dialog[open],.modal-backdrop, .file-preview-surface"))return;
+      if(e.altKey&&e.code==='Space'){e.preventDefault();void invoke('window_menu',{keyboard:true});return}
+      if(e.key==='Escape'&&compact){if(right)setRight(false);else if(window.innerWidth<=850)setLeft(false);return}
+      if(!(e.ctrlKey||e.metaKey)||e.altKey||e.shiftKey)return;
+      const key=e.key.toLowerCase();
+      if(!["n","k",","].includes(key))return;
+      e.preventDefault();
+      if(key==="n")void create();
+      if(key===",")setSettingsOpen(true);
+      if(key==="k"){setLeft(true);if(panelLayout.focused)panelLayout.toggleFocus();if(compact)setRight(false);requestAnimationFrame(()=>searchInput.current?.select())}
+    };
+    window.addEventListener("keydown",action);
+    return ()=>window.removeEventListener("keydown",action);
+  });
+  // Remember wide-layout preferences across temporary drawer breakpoints.
+  const leftSaved=useRef(true),rightSaved=useRef(true);
+  const leftMobile=useRef(window.innerWidth<=850),rightMobile=useRef(window.innerWidth<=1080);
+  useLayoutEffect(()=>{
+    const update=()=>{
+      const narrow=window.innerWidth<=850, overlay=window.innerWidth<=1080;
+      if(leftMobile.current!==narrow){
+        if(narrow)leftSaved.current=left;
+        leftMobile.current=narrow;setLeft(!narrow&&leftSaved.current);
+      }
+      if(rightMobile.current!==overlay){
+        if(overlay)rightSaved.current=right;
+        rightMobile.current=overlay;setRight(!overlay&&rightSaved.current);
+      }
+    };
+    const outside=(e:PointerEvent)=>{
+      const el=e.target as HTMLElement;
+      if(el.closest(".top,.sidebar,.files,[popover],dialog,.modal-backdrop,.file-preview-surface"))return;
+      if(leftMobile.current)setLeft(false);
+      if(rightMobile.current)setRight(false);
+    };
+    window.addEventListener("resize",update);document.addEventListener("pointerdown",outside);
+    return ()=>{window.removeEventListener("resize",update);document.removeEventListener("pointerdown",outside)};
+  },[left,right]);
+  const toggleLeft=()=>{if(panelLayout.focused)panelLayout.toggleFocus();setLeft(!left||panelLayout.focused);if(compact)setRight(false)};
+  const toggleRight=()=>{if(panelLayout.focused)panelLayout.toggleFocus();setRight(!right||panelLayout.focused);if(window.innerWidth<=850)setLeft(false)};
+  const agentControls=(["codex","claude"] as const).map(a=>{
+    const row=accounts.find(r=>r.agent===a);
+    const subtitle=a==="claude"?"Code":active?.desktopDraft||active?.providerSessions?.["codex-desktop"]?"Desktop":"Local";
+    const title=a==="claude"?active?.claudeBinding?.title:active?.providerSessions?.["codex-desktop"];
+    return <button key={a} title={[title,a==="claude"?active?.claudeBinding?.workspace:currentProject?.path,row?.profileLabel,row?.status.summary].filter(Boolean).join("\n")||"Choose "+agentName(a)+" chat"}
+      aria-label={"Choose "+agentName(a)+" chat"} onClick={()=>void openAgent(a)}>
+      <AgentIcon agent={a}/>{agentName(a)}<small data-status={row?.status.state}>{row?.status.state==="signInRequired"?"Sign in":subtitle}</small><i data-status={row?.status.state}/>
+    </button>
+  });
+
   return (
-    <div className="app">
-      <header className="top">
-        <span className="brand">
-          <span className="brand-icon">T</span>Trayvora
-        </span>
-        <span className="subtle">Agent workspace</span>
-        <button onClick={() => void openQuestions("short")}>
-          Quick questions
-        </button>
+    <div className={`app wb ${panelLayout.focused?"panel-focus-mode":""}`}>
+      <header className="top" onContextMenu={e=>{if(!(e.target as HTMLElement).closest("button,[popover]")){e.preventDefault();void invoke("window_menu",{keyboard:false})}}}
+        onMouseDown={e=>{if(e.button===0&&!(e.target as HTMLElement).closest("button,[popover]")) {
+          if(e.detail===2)void getCurrentWindow().toggleMaximize();else void getCurrentWindow().startDragging()
+        }}}>
+        <span className="brand"><span className="brand-icon">T</span>Trayvora</span>
+        <i className="work-vline"/>
+        <button className="work-project" title={currentProject?.path||"Choose a workspace"} onClick={()=>void configureWorkspace()}>
+          <FolderGit2 size={15}/><span className="truncate">{workspaceName}</span><ChevronDown size={12}/></button>
+        {branch&&<span className="work-branch" title={branch}><GitBranch size={14}/><span className="truncate">{branch}</span></span>}
+        <div className="spacer"/>
+                <button popoverTarget="workbench-tools" className="tools-trigger">Tools <ChevronDown size={13}/></button>
+        <div popover="auto" id="workbench-tools" className="workbench-tools" onClick={e => {
+          if ((e.target as HTMLElement).closest("button")) e.currentTarget.hidePopover();
+        }}>
+        <button onClick={panelLayout.restore}><PanelsTopLeft size={15}/>Restore layout</button>
+          <button onClick={()=>void startConsole("codex")}><Terminal size={15}/>Codex terminal</button>
+          <button onClick={()=>void startConsole("claude")}><Terminal size={15}/>Claude terminal</button>
+          <button onClick={()=>setSettingsOpen(true)}><Settings size={15}/>Settings</button>
+                  <button onClick={() => void openQuestions("short")}>Quick questions</button>
         <button onClick={() => void openQuestions("long")}>
           Deep questions
         </button>
@@ -2396,52 +2519,22 @@ export default function App() {
         <button type="button" onClick={() => setShowDiagnostics(true)}>
           Diagnostics
         </button>
-        <div className="spacer" />
-        <button
-          title="Toggle theme"
-          onClick={() =>
-            void save({
-              ...settings,
-              theme: settings.theme === "dark" ? "light" : "dark",
-            })
-          }
-        >
-          {settings.theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-        </button>
-        <button title="Settings" onClick={() => setSettingsOpen(true)}>
-          <Settings size={16} />
-        </button>
-      </header>
-      <div className="workbench">
-        {left && (
-          <aside
-            className="sidebar"
-            style={{ width: paneWidths.sessions ?? settings.sessionsWidth }}
-          >
-            <div className="bar">
-              <strong>Sessions</strong>
-              <div className="spacer" />
               <button
-                title="New folder (F7)"
-                aria-label="New folder"
-                onClick={() => editFolder(null)}
+                onClick={() => {
+                  setAudioText(
+                    draft ||
+                      active?.messages
+                        .filter((message) => message.role === "assistant")
+                        .at(-1)?.content ||
+                      "",
+                  );
+                  setAudioOpen(true);
+                }}
               >
-                <FolderPlus size={16} />
+                <Volume2 size={15} />
+                Audio tools
               </button>
-              <button title="Collapse sessions" onClick={() => setLeft(false)}>
-                <PanelLeftClose size={16} />
-              </button>
-            </div>
-            <button className="primary new" onClick={() => void create()}>
-              <Plus size={16} />
-              New discussion
-            </button>
-            <input
-              placeholder="Search sessions…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <button className="new" onClick={() => void importSession()}>
+                      <button className="new" onClick={() => void importSession()}>
               <Download size={15} />
               Import discussion
             </button>
@@ -2459,15 +2552,48 @@ export default function App() {
                 await refreshFolders();
               }}
             />
-            <DiscussionTree
-              rows={visibleRows?.query === treeQuery ? visibleRows.rows : undefined}
+        </div>
+        <button title="Open terminal" aria-label="Open terminal" onClick={()=>displayedConsole?setConsoleVisible(!consoleVisible):void startConsole(agent==="claude"?"claude":"codex")}><Terminal size={16}/></button>
+        <button onClick={panelLayout.toggleFocus} aria-pressed={panelLayout.focused} title="Focus conversation (Alt+Shift+Enter)" aria-label="Focus conversation"><Maximize2 size={15}/></button>
+        <button title="Toggle theme" aria-label="Toggle theme" onClick={()=>void save({...settings,theme:dark?"light":"dark"})}>{dark?<Sun size={17}/>:<Moon size={16}/>}</button>
+        <i className="work-vline"/>
+        <button title="Toggle discussions" aria-label="Toggle discussions" aria-pressed={left&&!panelLayout.focused} onClick={toggleLeft}><PanelLeft size={16}/></button>
+        <button title="Toggle Files" aria-label="Toggle Files" aria-pressed={right&&!panelLayout.focused} onClick={toggleRight}><PanelRight size={16}/></button>
+        <i className="work-vline"/>
+        <div className="caption">
+         <button aria-label="Minimize" onClick={()=>void getCurrentWindow().minimize()}><Minus size={14}/></button>
+         <button aria-label={maximized?"Restore":"Maximize"} onClick={()=>void getCurrentWindow().toggleMaximize()}>{maximized?<Copy size={12}/>:<Square size={12}/>}</button>
+         <button aria-label="Close window" onClick={()=>void getCurrentWindow().close()}><X size={16}/></button>
+        </div>
+      </header>
+      <div className="workbench">
+        {left && (
+          <aside
+            className="sidebar"
+            style={{ width: paneWidths.sessions ?? settings.sessionsWidth }}
+          >
+            <button className="primary new" onClick={()=>void create()}><Plus size={16}/>New discussion <kbd>Ctrl N</kbd></button>
+            <label className="work-search"><Search size={16}/><input ref={searchInput} aria-label="Search discussions" placeholder="Search sessions" value={search} onChange={e=>setSearch(e.target.value)}/>
+              {search?<button title="Clear search" onClick={()=>setSearch("")}><X size={14}/></button>:<kbd>Ctrl K</kbd>}</label>
+            <div className="inbox-links">
+              <button onClick={()=>setDialog("inbox")}><Bell size={16}/>Needs you {!!needs.length&&<b>{needs.length}</b>}</button>
+              <button title="Since you left" onClick={()=>active?setCatchUpOpen(true):void openRequestHistory()}><History size={16}/>Since you left</button>
+            </div>
+            <div className="work-label">Discussions<div className="spacer"/>
+              <button title="New folder (F7)" aria-label="New folder" onClick={()=>editFolder(null)}><FolderPlus size={15}/></button>
+              <button title="Only discussions that need you" aria-label="Only discussions that need you" aria-pressed={filter} onClick={()=>setFilter(!filter)}><ListFilter size={16}/></button>
+            </div>
+            <DiscussionTree attention={attention} counts={counts}
+              rows={visibleRows?.query===treeQuery ? filter?visibleRows.rows.filter(r=>r.kind==="session"&&attention.has(r.id)):visibleRows.rows : undefined}
               activeId={active?.id}
               searching={Boolean(treeQuery)}
               select={(id) => void select(id)}
               create={(parent) => void create(parent)}
               renameSession={beginRenameSession}
               exportSession={(id) => void exportMarkdown(id)}
-              deleteSession={(id) => void removeSession(id)}
+              deleteSession={(id) => setDeleteTarget({ id, kind: "session" })}
+              workspace={item => item.kind === "folder" ? folderLayout.folders[item.id]?.workspace : sessions.find(s => s.id === item.id)?.workspace}
+              setWorkspace={(item, reset) => void configureWorkspace(item, reset)}
               addFolder={editFolder}
               renameFolder={(id) => editFolder(null, id)}
               collapse={(id, collapsed) =>
@@ -2486,13 +2612,8 @@ export default function App() {
                 })) === true
               }
             />
-            <button
-              className="settings-link"
-              onClick={() => setSettingsOpen(true)}
-            >
-              <Settings size={16} />
-              Settings
-            </button>
+            <div className="work-accounts">{agentControls}</div>
+            <button className="settings-link" onClick={()=>setSettingsOpen(true)}><Settings size={17}/>Settings <kbd>Ctrl ,</kbd></button>
           </aside>
         )}
         {left && (
@@ -2522,65 +2643,30 @@ export default function App() {
         )}
         <main>
           <div className="toolbar">
-            <button
-              disabled={!active}
-              onClick={() => {
-                setBriefDraft(active?.sharedBrief ?? "");
-                setBriefOpen(true);
-              }}
-            >
-              Shared brief
-            </button>
-            {active && (
-              <button type="button" onClick={() => setCatchUpOpen(true)}>
-                Since you left
-                {highlights.length ? ` (${highlights.length})` : ""}
-              </button>
-            )}
-            {active?.parentRoom && (
-              <button
-                type="button"
-                onClick={() => void switchAside("return_from_aside")}
-              >
-                Back to task
-              </button>
-            )}
-            {active?.providerSessions?.["codex-desktop"] && (
-              <button
-                type="button"
-                onClick={() =>
-                  void run("open_original_codex_chat", { id: active.id })
-                }
-              >
-                Open Codex chat
-              </button>
-            )}
-            {!left && (
-              <button title="Show sessions" onClick={() => setLeft(true)}>
-                <PanelLeftClose size={16} />
-              </button>
-            )}
-            <MessageSquare size={16} />
-            <div className="account-readiness-badges">
-              {accounts.map((row) => (
-                <AgentReadiness
-                  key={row.agent}
-                  agent={row.agent}
-                  status={row.status}
-                />
-              ))}
+            <h1 className="truncate" title={active?.title}>{active?.title&&active.title!=="New session"?active.title:"New discussion"}</h1>
+            <div className="spacer"/>
+            {active?.parentRoom&&<button onClick={()=>void switchAside("return_from_aside")}>Back to task</button>}
+            {(!left||panelLayout.focused)&&needs.length>0&&<button onClick={()=>setDialog("inbox")}><Bell size={15}/>{needs.length}</button>}
+            {(queue.some(q=>q.status!=="running")||active?.queuePaused)&&<button title="Queue" onClick={()=>setDialog("queue")}><ListOrdered size={16}/>{active?.queuePaused?"Paused":queue.length}</button>}
+            <button onClick={()=>void openBrief()} title={active?.sharedBrief||"Set a shared goal and constraints"}><NotebookText size={15}/>Shared brief</button>
+            <button aria-label="Discussion options" title="Discussion options" popoverTarget="discussion-tools"><MoreHorizontal size={18}/></button>
+            <div id="discussion-tools" className="workbench-tools" popover="auto" onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
+              <button onClick={openRunPlan}><FlowIcon size={15}/>Workflow plan</button>
+              <button onClick={()=>void configureWorkspace()}><FolderOpen size={15}/>Set workspace…</button>
+              {active?.workspace&&<button onClick={()=>void configureWorkspace(undefined,true)}>Reset to inherited workspace</button>}
+              {folder&&<button onClick={()=>void openTeam()}>Team profile…</button>}
+              <button onClick={()=>void openAgent("codex")}><AgentIcon agent="codex"/>Choose Codex chat</button>
+              <button onClick={()=>void openAgent("claude")}><AgentIcon agent="claude"/>Choose Claude chat</button>
+              {active?.providerSessions?.["codex-desktop"]&&<button onClick={()=>void run("open_original_codex_chat",{id:active.id})}>Open Codex chat</button>}
+              {(active?.desktopDraft||active?.providerSessions?.["codex-desktop"])&&<button onClick={()=>void linkDesktop(null)}>Use local Codex</button>}
+              <button disabled={!active} onClick={()=>setDialog("queue")}>Queue</button>
+              <button disabled={!active} onClick={()=>setCatchUpOpen(true)}>Since you left</button>
+              {active&&<button onClick={()=>setDialog("usage")}>Usage &amp; cost</button>}
+              {active&&<button onClick={()=>void exportMarkdown(active.id)}>Export discussion</button>}
+              {active && <button className="delete-chat-item" onClick={() => setDeleteTarget({ id: active.id, kind: "session" })}>
+                <Trash2 size={15}/>Delete chat and files…
+              </button>}
             </div>
-            <strong className="truncate">
-              {active?.title ?? "New discussion"}
-            </strong>
-            <div className="spacer" />
-            <button onClick={() => void workspace()}>
-              <FolderOpen size={15} />
-              {active?.workspace ? "Workspace" : "Add folder"}
-            </button>
-            <button title="Toggle Files" onClick={() => setRight(!right)}>
-              <PanelRightClose size={16} />
-            </button>
           </div>
           {!!active?.missingLegacyAttachments?.length && (
             <details className="notice">
@@ -2596,6 +2682,11 @@ export default function App() {
               </ul>
             </details>
           )}
+          {active && <RunProgress session={active}
+            onPlan={openRunPlan}
+            onPause={() => void queueAction("set_queue_paused", {paused: !active.queuePaused})}
+            onStop={() => void run("stop_message", {id: active.id})}
+          />}
           <div
             className="conversation"
             ref={scroll}
@@ -2607,408 +2698,379 @@ export default function App() {
             }}
           >
             {!active?.messages.length ? (
-              <div className="welcome">
-                <div className="welcome-icon">
-                  <Terminal size={30} />
-                </div>
-                <h1>Build together.</h1>
-                <p>
-                  One workspace for your conversations with Codex and Claude.
-                </p>
-                <div className="cards">
-                  <div>
-                    <Bot />
-                    <h3>Your agents</h3>
-                    <p>Choose an agent and start a discussion.</p>
-                  </div>
-                  <div>
-                    <FolderOpen />
-                    <h3>Your workspace</h3>
-                    <p>Connect a project folder to give your task context.</p>
-                  </div>
-                </div>
-              </div>
+              <WorkStart agent={agent} delivery={delivery} choose={chooseWorkflow}
+                workspace={workspaceName} origin={currentProject?.origin} onFolder={()=>void configureWorkspace()}
+                brief={()=>void openBrief()} plan={openRunPlan}/>
             ) : (
-              active.messages.map((m) => (
-                <article
-                  key={m.id}
-                  id={"message-" + m.id}
-                  className={"message " + m.role}
-                >
-                  <div className="message-header">
-                    <span className="avatar">
-                      {m.role === "user"
-                        ? "Y"
-                        : m.agent === "claude"
-                          ? "Cl"
-                          : "Cx"}
-                    </span>
-                    <strong>
-                      {m.role === "user"
-                        ? "You"
-                        : m.role === "command"
-                          ? m.agent === "claude"
-                            ? "Claude CLI"
-                            : "Codex CLI"
-                          : m.agent === "claude"
-                            ? "Claude"
-                            : "Codex"}
-                    </strong>
-                    {m.role === "user" &&
-                      ["unconfirmed", "unanswered"].includes(m.status) && (
+              <RunFeed key={active.id} session={active} onReview={reviewChanges}
+                onVerify={verifyPatch} onFixes={requestFixes} onPin={async (messageId) => {
+                  const session = await run<Session>(
+                    "pin_message_to_brief",
+                    { id: active.id, messageId },
+                  );
+                  if (session) {
+                    upsert(session);
+                    if (activeId.current === session.id)
+                      setActive(session);
+                  }
+                }}>
+                {(m, meta) => (
+                  <article id={"message-" + m.id}
+                    className={"message " + m.role + (meta.result ? " result-message" : "")}>
+                    <div className="message-header">
+                      {m.role !== "user" && !meta.result &&
+                        <span className={"avatar " + m.agent} title={agentName(m.agent)}>
+                          <AgentIcon agent={m.agent} size={23}/>
+                        </span>}
+                      <strong>{m.role === "user" ? "You" : agentName(m.agent) + (m.role === "command" ? " CLI" : "")}</strong>
+                      {meta.phase && <span className="run-role">{meta.phase}</span>}
+                      {meta.time && <time>{meta.time}</time>}
+                      {m.role === "user" && ["codex", "claude", "both"].includes(m.agent) && (
+                        <span className="post-recipient" role="img" title={"To " + agentName(m.agent)} aria-label={"To " + agentName(m.agent)}>
+                          → <AgentIcon agent={m.agent} size={16}/>
+                        </span>
+                      )}
+                      {m.role === "user" &&
+                        ["unconfirmed", "unanswered"].includes(m.status) && (
+                          <span className="subtle">
+                            {m.status === "unconfirmed"
+                              ? "Delivery unconfirmed"
+                              : "Update unanswered"}
+                          </span>
+                        )}
+                      {m.role === "user" && ["queued", "not-sent", "failed", "cancelled"].includes(m.status) && (
+                        <span className="subtle">{m.status === "queued" ? "Queued" : m.status === "cancelled" ? "Cancelled" : m.status === "failed" ? "Failed" : "Not sent"}</span>
+                      )}
+                      {m.role === "assistant" && m.status !== "complete" && (
                         <span className="subtle">
-                          {m.status === "unconfirmed"
-                            ? "Delivery unconfirmed"
-                            : "Update unanswered"}
+                          {m.status === "running"
+                            ? "Working…"
+                            : m.status === "cancelled"
+                              ? "Stopped"
+                              : m.status === "failed"
+                                ? "Failed"
+                                : m.status}
                         </span>
                       )}
-                    {m.role === "assistant" && m.status !== "complete" && (
-                      <span className="subtle">
-                        {m.status === "running"
-                          ? "Working…"
-                          : m.status === "cancelled"
-                            ? "Stopped"
-                            : m.status === "failed"
-                              ? "Failed"
-                              : m.status}
-                      </span>
-                    )}
-                  </div>
-                  {m.role === "command" &&
-                    mcpReceipts[m.id] &&
-                    (m.agent === "codex" || m.agent === "claude") && (
-                      <button
-                        type="button"
-                        disabled={consoleStarting}
-                        onClick={() =>
-                          void startConsole(
-                            m.agent as AccountAgent,
-                            mcpReceipts[m.id],
-                          )
-                        }
-                      >
-                        Manage MCP in console
-                      </button>
-                    )}
-                  {m.role === "assistant" &&
-                    m.agent === "codex" &&
-                    m.remoteThreadId && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void run("open_original_codex_chat", {
-                            id: active.id,
-                            messageId: m.id,
-                          })
-                        }
-                      >
-                        Open in Codex Desktop
-                      </button>
-                    )}
-                  {m.role === "assistant" &&
-                    m.remoteThreadId &&
-                    (m.remoteTurnId || m.desktopDeliveryMarker) &&
-                    ["unconfirmed", "failed", "cancelled"].includes(
-                      m.status,
-                    ) && (
-                      <button
-                        onClick={() =>
-                          void queueAction("check_reply", { messageId: m.id })
-                        }
-                      >
-                        Check reply
-                      </button>
-                    )}
-                  {(m.role === "assistant" || m.role === "user") &&
-                    m.status === "complete" &&
-                    m.content.trim() && (
-                      <button
-                        type="button"
-                        title="Pin to shared brief"
-                        aria-label="Pin to shared brief"
-                        onClick={async () => {
-                          const session = await run<Session>(
-                            "pin_message_to_brief",
-                            { id: active.id, messageId: m.id },
-                          );
-                          if (session) {
-                            upsert(session);
-                            if (activeId.current === session.id)
-                              setActive(session);
+                      {m.role === "assistant" && m.status === "running" && ["codex", "claude"].includes(m.agent) &&
+                        <button type="button" className="run-stop-agent" aria-label={"Stop " + agentName(m.agent)}
+                          title={"Stop " + agentName(m.agent)} onClick={() => void run("stop_agent", {id: active.id, agent: m.agent})}>
+                          <Square size={10} fill="currentColor"/>
+                        </button>}
+                      {(m.content.trim() || (m.role === "assistant" && m.agent === "codex" && m.remoteThreadId)) && (
+                        <ReplyActions messageId={m.id} content={m.content}
+                          peer={m.role === "assistant" && m.status === "complete" && !m.decision &&
+                            (m.agent === "claude" || m.agent === "codex") ? (m.agent === "codex" ? "Claude" : "Codex") : undefined}
+                          onPrepare={(forward, excerpt) => void prepareReview(m.id, forward, excerpt)}
+                          onError={setError}>
+                          {m.role === "assistant" &&
+                            m.agent === "codex" &&
+                            m.remoteThreadId && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void run("open_original_codex_chat", {
+                                    id: active.id,
+                                    messageId: m.id,
+                                  })
+                                }
+                              >
+                                Open in Codex Desktop
+                              </button>
+                            )}
+                          {(m.role === "assistant" || m.role === "user") &&
+                            m.status === "complete" &&
+                            m.content.trim() && (
+                              <button
+                                type="button"
+                                title="Pin to shared brief"
+                                aria-label="Pin to shared brief"
+                                onClick={meta.pin}
+                              >
+                                Pin to brief
+                              </button>
+                            )}
+                          {m.role === "assistant" &&
+                            m.status === "complete" &&
+                            m.content.trim() && (
+                              <button
+                                type="button"
+                                title="Read aloud"
+                                aria-label="Read aloud"
+                                onClick={() =>
+                                  void run("speak_text", { text: m.content })
+                                }
+                              >
+                                <Volume2 size={15} /> Read aloud
+                              </button>
+                            )}
+                          {m.role === "assistant" &&
+                            m.status === "complete" &&
+                            m.content.trim() && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void switchAside(
+                                    active.parentRoom
+                                      ? "return_from_aside"
+                                      : "open_aside",
+                                    m.id,
+                                  )
+                                }
+                              >
+                                {active.parentRoom ? "Use in task" : "Ask aside"}
+                              </button>
+                            )}
+                        </ReplyActions>
+                      )}
+                    </div>
+                    {m.role === "command" &&
+                      mcpReceipts[m.id] &&
+                      (m.agent === "codex" || m.agent === "claude") && (
+                        <button
+                          type="button"
+                          disabled={consoleStarting}
+                          onClick={() =>
+                            void startConsole(
+                              m.agent as AccountAgent,
+                              mcpReceipts[m.id],
+                            )
                           }
-                        }}
-                      >
-                        Pin to brief
-                      </button>
-                    )}
-                  {m.role === "assistant" &&
-                    m.status === "complete" &&
-                    m.content.trim() && (
-                      <button
-                        type="button"
-                        title="Read aloud"
-                        aria-label="Read aloud"
-                        onClick={() =>
-                          void run("speak_text", { text: m.content })
-                        }
-                      >
-                        <Volume2 size={15} />
-                      </button>
-                    )}
-                  {m.role === "assistant" &&
-                    m.status === "complete" &&
-                    m.content.trim() && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void switchAside(
-                            active.parentRoom
-                              ? "return_from_aside"
-                              : "open_aside",
-                            m.id,
-                          )
-                        }
-                      >
-                        {active.parentRoom ? "Use in task" : "Ask aside"}
-                      </button>
-                    )}
-                  {m.role === "assistant" &&
-                    m.status === "complete" &&
-                    m.content.trim() &&
-                    (m.agent === "codex" || m.agent === "claude") && (
-                      <button
-                        type="button"
-                        title="Prepare a local draft and review the text before you send it"
-                        onClick={() => void prepareReview(m.id)}
-                      >
-                        Draft review with{" "}
-                        {m.agent === "codex" ? "Claude" : "Codex"}
-                      </button>
-                    )}
-                  {m.content.trim() && (
-                    <button
-                      type="button"
-                      title="Copy original Markdown"
-                      onClick={() =>
-                        void navigator.clipboard
-                          .writeText(m.content)
-                          .catch((error) => setError(String(error)))
-                      }
-                    >
-                      Copy Markdown
-                    </button>
-                  )}
-                  {m.role === "assistant" && (
-                    <WorkLog
-                      agent={m.agent === "claude" ? "Claude" : "Codex"}
-                      steps={m.activityDetails}
-                      legacy={m.activity}
-                      working={m.status === "running"}
-                      askDisabled={askingPreview}
-                      onAsk={(step, selectedText) =>
-                        void askFromActivity(m.id, step.id, selectedText)
-                      }
-                    />
-                  )}
-                  {m.decision && (
-                    <section
-                      className="decision-card"
-                      aria-label="Needs your decision"
-                    >
-                      <strong>Needs your decision</strong>
-                      <p>{m.decision.question}</p>
-                      <p className="subtle">
-                        Reply to{" "}
-                        {m.decision.audience.routes
-                          .map((route) =>
-                            route.agent === "claude"
-                              ? "Claude"
-                              : route.agent === "codex"
-                                ? "Codex"
-                                : route.agent,
-                          )
-                          .join(" and ")}
-                      </p>
-                      {m.decision.resolutionPostId ||
-                      active.messages.some(
-                        (message) => message.resolvesDecision === m.id,
-                      ) ? (
-                        <span role="status" className="subtle">
-                          Choice recorded
-                        </span>
-                      ) : (
-                        <div className="decision-options">
-                          {m.decision.options.map((option, index) => (
-                            <button
-                              key={index}
-                              disabled={decisionSending !== null}
-                              onClick={() => void resolveDecision(m.id, index)}
-                            >
-                              {option}
-                            </button>
-                          ))}
-                        </div>
+                        >
+                          Manage MCP in console
+                        </button>
                       )}
-                      {decisionSending === m.id && (
-                        <span role="status" className="subtle">
-                          Recording your choice…
-                        </span>
+                    {m.role === "assistant" &&
+                      m.remoteThreadId &&
+                      (m.remoteTurnId || m.desktopDeliveryMarker) &&
+                      ["unconfirmed", "failed", "cancelled"].includes(
+                        m.status,
+                      ) && (
+                        <button
+                          onClick={() =>
+                            void queueAction("check_reply", { messageId: m.id })
+                          }
+                        >
+                          Check reply
+                        </button>
                       )}
-                    </section>
-                  )}{" "}
-                  {!m.decision && (
-                    <div className="message-text">
-                      {m.role === "assistant" && settings.plainReplies ? (
-                        <ReadableReply content={m.content} />
-                      ) : m.role === "assistant" ? (
-                        <ReactMarkdown
-                          skipHtml
-                          urlTransform={(value) => value}
-                          components={{
-                            pre: ({ children }) => {
-                              const [element] = Children.toArray(children);
-                              const code = isValidElement<{
-                                className?: string;
-                                children?: ReactNode;
-                              }>(element)
-                                ? element.props
-                                : null;
-                              const source =
-                                code?.className === "language-html" &&
-                                typeof code.children === "string"
-                                  ? code.children
+                    {m.decision && (
+                      <section
+                        className="decision-card"
+                        aria-label="Needs your decision"
+                      >
+                        <strong>Needs your decision</strong>
+                        <p>{m.decision.question}</p>
+                        <p className="subtle">
+                          Reply to{" "}
+                          {m.decision.audience.routes
+                            .map((route) =>
+                              route.agent === "claude"
+                                ? "Claude"
+                                : route.agent === "codex"
+                                  ? "Codex"
+                                  : route.agent,
+                            )
+                            .join(" and ")}
+                        </p>
+                        {m.decision.resolutionPostId ||
+                        active.messages.some(
+                          (message) => message.resolvesDecision === m.id,
+                        ) ? (
+                          <span role="status" className="subtle">
+                            Choice recorded
+                          </span>
+                        ) : (
+                          <div className="decision-options">
+                            {m.decision.options.map((option, index) => (
+                              <button
+                                key={index}
+                                disabled={decisionSending !== null}
+                                onClick={() => void resolveDecision(m.id, index)}
+                              >
+                                {option}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {decisionSending === m.id && (
+                          <span role="status" className="subtle">
+                            Recording your choice…
+                          </span>
+                        )}
+                      </section>
+                    )}{" "}
+                    {!m.decision && (
+                      <div className="message-text">
+                        {m.role === "assistant" && settings.plainReplies ? (
+                          <ReadableReply content={m.content} />
+                        ) : m.role === "assistant" ? (
+                          <ReactMarkdown
+                            skipHtml
+                            urlTransform={(value) => value}
+                            components={{
+                              pre: ({ children }) => {
+                                const [element] = Children.toArray(children);
+                                const code = isValidElement<{
+                                  className?: string;
+                                  children?: ReactNode;
+                                }>(element)
+                                  ? element.props
                                   : null;
-                              return source ? (
-                                <div className="message-html-card">
+                                const source =
+                                  code?.className === "language-html" &&
+                                  typeof code.children === "string"
+                                    ? code.children
+                                    : null;
+                                return source ? (
+                                  <div className="message-html-card">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void previewHtmlSnippet(active.id, source)
+                                      }
+                                    >
+                                      Preview HTML
+                                    </button>
+                                    <pre>{children}</pre>
+                                  </div>
+                                ) : (
+                                  <pre>{children}</pre>
+                                );
+                              },
+                              img: ({ alt, src }) =>
+                                src && /^https?:\/\//i.test(src) ? (
                                   <button
                                     type="button"
+                                    className="markdown-link"
                                     onClick={() =>
-                                      void previewHtmlSnippet(active.id, source)
+                                      void openMessageLink(active.id, src)
                                     }
                                   >
-                                    Preview HTML
+                                    {alt
+                                      ? "Open image: " + alt
+                                      : "Open image in browser"}
                                   </button>
-                                  <pre>{children}</pre>
-                                </div>
-                              ) : (
-                                <pre>{children}</pre>
-                              );
-                            },
-                            img: ({ alt, src }) =>
-                              src && /^https?:\/\//i.test(src) ? (
-                                <button
-                                  type="button"
-                                  className="markdown-link"
-                                  onClick={() =>
-                                    void openMessageLink(active.id, src)
-                                  }
-                                >
-                                  {alt
-                                    ? "Open image: " + alt
-                                    : "Open image in browser"}
-                                </button>
-                              ) : src && explorerData ? (
-                                <MediaThumbnail
-                                  sessionId={active.id}
-                                  target={{
-                                    kind: "link",
-                                    reference: src,
-                                    messageId: m.id,
-                                  }}
-                                  label={alt || "Image from " + m.agent}
-                                  onOpen={() =>
-                                    void openImage(active.id, {
+                                ) : src && explorerData ? (
+                                  <MediaThumbnail
+                                    sessionId={active.id}
+                                    target={{
                                       kind: "link",
                                       reference: src,
                                       messageId: m.id,
-                                    })
+                                    }}
+                                    label={alt || "Image from " + m.agent}
+                                    onOpen={() =>
+                                      void openImage(active.id, {
+                                        kind: "link",
+                                        reference: src,
+                                        messageId: m.id,
+                                      })
+                                    }
+                                  />
+                                ) : (
+                                  <span className="subtle">{alt || "Image"}</span>
+                                ),
+                              a: ({ children, href }) =>
+                                href ? (
+                                  <button
+                                    type="button"
+                                    className="markdown-link"
+                                    title={href}
+                                    onClick={() =>
+                                      void openMessageLink(active.id, href, m.id)
+                                    }
+                                  >
+                                    {children}
+                                  </button>
+                                ) : (
+                                  <span>{children}</span>
+                                ),
+                            }}
+                          >
+                            {m.content}
+                          </ReactMarkdown>
+                        ) : (
+                          m.content
+                        )}
+                        {Boolean(m.attachmentIds?.length) && (
+                          <div className="message-attachments">
+                            {m.attachmentIds?.map((attachmentId) => {
+                              const file = attachments.find(
+                                (attachment) => attachment.id === attachmentId,
+                              );
+                              if (!file) return null;
+                              return file.mime.startsWith("image/") ? (
+                                <MediaThumbnail
+                                  key={attachmentId}
+                                  sessionId={active.id}
+                                  target={{ kind: "attachment", attachmentId }}
+                                  label={file.name}
+                                  onOpen={() =>
+                                    void previewAttachment(attachmentId)
                                   }
                                 />
                               ) : (
-                                <span className="subtle">{alt || "Image"}</span>
-                              ),
-                            a: ({ children, href }) =>
-                              href ? (
                                 <button
-                                  type="button"
-                                  className="markdown-link"
-                                  title={href}
+                                  key={attachmentId}
                                   onClick={() =>
-                                    void openMessageLink(active.id, href, m.id)
+                                    void previewAttachment(attachmentId)
                                   }
                                 >
-                                  {children}
+                                  {file.name}
                                 </button>
-                              ) : (
-                                <span>{children}</span>
-                              ),
-                          }}
-                        >
-                          {m.content}
-                        </ReactMarkdown>
-                      ) : (
-                        m.content
-                      )}
-                      {Boolean(m.attachmentIds?.length) && (
-                        <div className="message-attachments">
-                          {m.attachmentIds?.map((attachmentId) => {
-                            const file = attachments.find(
-                              (attachment) => attachment.id === attachmentId,
-                            );
-                            if (!file) return null;
-                            return file.mime.startsWith("image/") ? (
-                              <MediaThumbnail
-                                key={attachmentId}
-                                sessionId={active.id}
-                                target={{ kind: "attachment", attachmentId }}
-                                label={file.name}
-                                onOpen={() =>
-                                  void previewAttachment(attachmentId)
-                                }
-                              />
-                            ) : (
-                              <button
-                                key={attachmentId}
-                                onClick={() =>
-                                  void previewAttachment(attachmentId)
-                                }
-                              >
-                                {file.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {m.role === "assistant" &&
-                    !m.decision &&
-                    m.content &&
-                    !["running", "streaming", "queued", "pending"].includes(
-                      m.status,
-                    ) && (
-                      <button
-                        className="forward-reply"
-                        onClick={() => {
-                          setAgent(m.agent === "codex" ? "claude" : "codex");
-                          setDraft(
-                            "Please review this response from " +
-                              m.agent +
-                              ":\n\n" +
-                              m.content +
-                              "\n\n",
-                          );
-                        }}
-                      >
-                        Ask {m.agent === "codex" ? "Claude" : "Codex"} about
-                        this reply
-                      </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     )}
-                  {m.error && <div className="error">{m.error}</div>}
-                </article>
-              ))
+                    {meta.findings}
+                    {m.role === "assistant" && (
+                      <WorkLog
+                        agent={m.agent === "claude" ? "Claude" : "Codex"}
+                        steps={m.activityDetails}
+                        legacy={m.activity}
+                        working={m.status === "running"}
+                        askDisabled={askingPreview}
+                        onAsk={(step, selectedText) =>
+                          void askFromActivity(m.id, step.id, selectedText)
+                        }
+                      />
+                    )}
+                    {meta.result}
+                    {meta.comparison && comparisons.has(m.id) && (
+                      <CompareReplies first={comparisons.get(m.id)!} second={m} label={meta.comparison}/>
+                    )}
+                    {m.usage&&<UsageLine usage={m.usage}/>}
+                    {m.error && <div className="error">{m.error}
+                      {m.role==="assistant"&&<div className="health-actions">
+                        <button onClick={()=>void configureWorkspace()}>Choose workspace</button>
+                        <button onClick={()=>showSettings("agentAccounts")}>Agents &amp; accounts</button>
+                        {m.deliveryId&&["codex","claude"].includes(m.agent)&&active?.messages.some(p=>p.role==="user"&&p.deliveryId===m.deliveryId&&p.content&&!p.attachmentIds?.length&&!p.resolvesDecision)&&
+                          <button disabled={!!activeLane||sending||steering} onClick={()=>{
+                            const original=active.messages.find(p=>p.role==="user"&&p.deliveryId===m.deliveryId);
+                            if(original)prepareFollowUp(m.agent,original.content,{next:"reply",explicit:true});
+                          }}>Copy request to {agentName(m.agent)} draft</button>}
+                      </div>}
+                    </div>}
+                  </article>
+                )}
+              </RunFeed>
             )}
           </div>
+          {notices.length>0&&<div role="alert" className="history-alert">
+            <span>{notices[0]}{notices.length>1&&" (+"+(notices.length-1)+" more)"}</span>
+            <button onClick={()=>showSettings("storage")}>Storage</button>
+            <button onClick={()=>setNotices([])}>Dismiss</button>
+          </div>}
+          {sendIssue&&sendIssue.room===active?.id&&sendIssue.agent===agent&&<div role="alert" className="history-alert">
+            <span>Not sent. {sendIssue.message==="workspace"?"Workspace is unavailable.":sendIssue.message}</span>
+            {sendIssue.message==="workspace"?<button onClick={()=>void configureWorkspace()}>Choose workspace</button>:
+             <button onClick={()=>showSettings("agentAccounts")}>Agents &amp; accounts</button>}
+            <button onClick={()=>setSendIssue(undefined)}>Dismiss</button>
+          </div>}
+          <FileCleanupNotice key={cleanup.version} initial={cleanup.pending}/>
           {error && (
             <div className="error notice">
               {error}
@@ -3071,21 +3133,36 @@ export default function App() {
               )}
             </div>
           )}
+          {transfer?.pendingHandoff&&<div className="handoff-notice"><FlowIcon size={17}/>Handoff paused · {agentName(transfer.pendingHandoff.from)} → {agentName(transfer.pendingHandoff.to)}
+          <button onClick={()=>setDialog("handoff")}>Review handoff</button></div>}
           <div className="composer">
             <div className="composer-tabs">
               {(["chat", "codex", "claude"] as const).map((mode) => (
                 <button
                   key={mode}
+                  title={mode === "chat" ? "Chat" : agentName(mode) + " CLI"}
+                  aria-label={mode === "chat" ? "Chat" : agentName(mode) + " CLI"}
+                  aria-pressed={composerMode === mode}
                   className={"tab " + (composerMode === mode ? "active" : "")}
                   onClick={() => changeComposerMode(mode)}
                 >
-                  {mode === "chat"
-                    ? "Chat"
-                    : mode === "codex"
-                      ? "Command Codex"
-                      : "Command Claude"}
+                  {mode==="chat"?<><MessageSquare size={14}/>Chat</>:<><AgentIcon agent={mode} size={16}/><Terminal size={12}/></>}
                 </button>
               ))}
+              {composerMode === "chat" && <button className="tab-utility"
+                title="Attach files" aria-label="Attach files" onClick={() => void addAttachments()}>
+                <Paperclip size={16}/>
+              </button>}
+              {composerMode === "chat" && <button className="tab-utility" title="Templates" aria-label="Templates"
+                onClick={async () => {
+                  const value = await run<string[]>("get_prompt_templates");
+                  if (value) setTemplates(value);
+                }}><Files size={16}/></button>}
+              <div className="spacer"/>
+              {composerMode==="chat"&&<button className="turn-count" onClick={openRunPlan} title="Workflow plan">
+                <FlowIcon size={14}/>{previewRoute?.error?"Check route":!turns?"Plan":turns+" turn"+(turns>1?"s":"")}{previewRoute?.route?.inferred?" · inferred":""}
+              </button>}
+              <PanelSizing target=".composer" label="composer"/>
               {composerMode !== "chat" && (
                 <button
                   type="button"
@@ -3101,15 +3178,7 @@ export default function App() {
                   Show consoles
                 </button>
               )}
-              {composerMode === "chat" && (
-                <span
-                  className="subtle composer-shortcuts"
-                  title="Enter sends or updates · Ctrl + Enter queues · Shift + Enter adds a line"
-                >
-                  Enter sends or updates · Ctrl + Enter queues · Shift + Enter
-                  adds a line
-                </span>
-              )}
+
             </div>
             <textarea
               ref={composerInput}
@@ -3118,7 +3187,7 @@ export default function App() {
                   ? "Type / for " +
                     (composerMode === "codex" ? "Codex" : "Claude") +
                     " commands…"
-                  : "Message " +
+                  : canSteer?"Add a correction to this task…":"Message " +
                     (agent === "codex"
                       ? "Codex"
                       : agent === "claude"
@@ -3144,6 +3213,7 @@ export default function App() {
                   : editCommand(e.target.value)
               }
               onKeyDown={(e) => {
+                if (e.altKey && e.shiftKey && e.key === "Enter") return;
                 if (composerMode !== "chat") {
                   if (e.nativeEvent.isComposing) return;
                   if (e.key === "Escape") {
@@ -3224,103 +3294,7 @@ export default function App() {
                 {steerStatus}
               </p>
             )}
-            {active && (
-              <div className="queue-controls">
-                <button
-                  onClick={() =>
-                    void queueAction("set_queue_paused", {
-                      paused: !active.queuePaused,
-                    })
-                  }
-                >
-                  {active.queuePaused ? "Resume queue" : "Pause queue"}
-                </button>
-                {busy &&
-                  ["codex", "claude"].map((provider) => (
-                    <button
-                      key={provider}
-                      onClick={() =>
-                        void run("stop_agent", {
-                          id: active.id,
-                          agent: provider,
-                        })
-                      }
-                    >
-                      Stop {provider === "codex" ? "Codex" : "Claude"}
-                    </button>
-                  ))}
-                {(active.queue ?? [])
-                  .filter((entry) => entry.status !== "complete")
-                  .map((entry) => (
-                    <div className="queue-entry" key={entry.id}>
-                      <span>
-                        {entry.recipient} · {entry.status}
-                      </span>
-                      <span title={entry.text}>
-                        {entry.decisionRoute ? "Decision · " : ""}
-                        {entry.text}
-                      </span>
-                      {entry.status === "queued" && (
-                        <>
-                          {!entry.decisionRoute && (
-                            <button
-                              onClick={() => {
-                                const text = prompt(
-                                  "Edit queued message",
-                                  entry.text,
-                                );
-                                if (text !== null)
-                                  void queueAction("edit_queued", {
-                                    entryId: entry.id,
-                                    text,
-                                  });
-                              }}
-                            >
-                              Edit
-                            </button>
-                          )}
-                          <button
-                            onClick={() =>
-                              void queueAction("remove_queued", {
-                                entryId: entry.id,
-                              })
-                            }
-                          >
-                            Remove
-                          </button>
-                        </>
-                      )}
-                      {entry.status === "not-sent" && (
-                        <button
-                          onClick={() =>
-                            void queueAction("retry_unsent", {
-                              entryId: entry.id,
-                            })
-                          }
-                        >
-                          Retry unsent
-                        </button>
-                      )}
-                      {entry.status === "unconfirmed" && (
-                        <button
-                          onClick={() => {
-                            if (
-                              confirm(
-                                "Release this queue hold? This lets later messages continue and does not resend this message.",
-                              )
-                            )
-                              void queueAction("resolve_unconfirmed", {
-                                entryId: entry.id,
-                              });
-                          }}
-                        >
-                          Release queue hold
-                        </button>
-                      )}
-                    </div>
-                  ))}
-              </div>
-            )}{" "}
+            {previewRoute?.error&&composerMode==="chat"&&<button className="route-error" onClick={openRunPlan}>{previewRoute.error}</button>}
             {draftFiles.length > 0 && (
               <div className="attachment-list">
                 {draftFiles.map((file) => (
@@ -3365,129 +3339,41 @@ export default function App() {
               </div>
             )}
             <div className="composer-bottom">
-              <button
-                disabled={!active}
-                title={
-                  active?.claudeBinding
-                    ? active.claudeBinding.title +
-                      "\n" +
-                      active.claudeBinding.workspace +
-                      "\nProfile: " +
-                      active.claudeBinding.profile
-                    : "Choose a Claude Code session"
-                }
-                onClick={() => void findClaude()}
-              >
-                {active?.claudeBinding
-                  ? "Claude · " + active.claudeBinding.title
-                  : "Claude chats"}
-              </button>
-              <button
-                disabled={!active}
-                title={
-                  active?.desktopDraft
-                    ? "Your first message creates the Codex Desktop chat in the selected workspace."
-                    : "Choose a Codex chat"
-                }
-                onClick={() => void findDesktop()}
-              >
-                {active?.desktopDraft
-                  ? "Codex Desktop · New chat"
-                  : active?.providerSessions?.["codex-desktop"]
-                    ? "Codex Desktop · Linked chat"
-                    : "Codex chats"}
-              </button>
-              {(active?.desktopDraft ||
-                active?.providerSessions?.["codex-desktop"]) && (
-                <button onClick={() => void linkDesktop(null)}>
-                  Use local Codex
-                </button>
-              )}
-              {canSteer && (
-                <button
-                  disabled={!draft.trim() || steering || sending}
-                  onClick={() => void submit("update")}
-                >
-                  {steering ? "Sending update…" : "Update current task"}
-                </button>
-              )}{" "}
-              <button
-                disabled={!active}
-                title="Attach files"
-                onClick={() => void addAttachments()}
-              >
-                <Plus size={15} />
-              </button>
-              {agent !== "both" && (
-                <>
-                  <select
-                    aria-label="Response routing"
-                    className="delivery-select"
-                    value={nextRecipient}
-                    onChange={(event) => {
-                      const next = event.target.value as typeof nextRecipient;
-                      setNextRecipient(next);
-                      saveDraft(draft, {
-                        delivery: { next, rounds: discussionRounds },
-                      });
-                    }}
-                  >
-                    <option value="reply">Reply to me</option>
-                    <option value="relay">
-                      Ask {agent === "codex" ? "Claude" : "Codex"}
-                    </option>
-                    <option value="discuss">Discuss together</option>
-                  </select>
-                  {nextRecipient === "discuss" && (
-                    <input
-                      aria-label="Discussion rounds"
-                      className="rounds-input"
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={discussionRounds}
-                      onChange={(event) => {
-                        const value = event.currentTarget.valueAsNumber;
-                        if (
-                          Number.isInteger(value) &&
-                          value >= 1 &&
-                          value <= 10
-                        ) {
-                          setDiscussionRounds(value);
-                          saveDraft(draft, {
-                            delivery: { next: nextRecipient, rounds: value },
-                          });
-                        }
-                      }}
-                    />
-                  )}
-                </>
-              )}
-              <span className="subtle">Send to</span>
+              {composerMode==="chat"&&<div className="routing-row" role="group" aria-label="Send to">
+              <div className="work-recipients">
               {["codex", "claude", "both"].map((a) => (
                 <button
                   key={a}
+                  aria-label={agentName(a)}
+                  title={"Send to " + agentName(a)}
+                  aria-pressed={agent === a}
                   className={agent === a ? "selected" : ""}
-                  onClick={() => {
-                    setAgent(a);
-                    saveDraft(draft, { recipient: a });
-                  }}
+                  onClick={()=>changeRecipient(a)}
                 >
-                  {a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Both"}
+                  <AgentIcon agent={a} size={19}/>
                 </button>
-              ))}
+              ))}</div>
+              {agent!=="both"&&<label className="work-route">
+                <select aria-label="Response routing" className="delivery-select" value={nextRecipient} onChange={e=>{
+                  const next=e.target.value as Delivery["next"];
+                  chooseRoute({next,explicit:true,rounds:1});
+                }}>
+                <option value="reply">{delivery.verifyEntryId?"Verify patch":"Reply to me"}</option>
+                <option value="relay">Ask {agent==="codex"?"Claude":"Codex"}</option>
+                <option value="discuss">Discuss together</option>
+                </select><ChevronDown size={12}/>
+              </label>}
+              <div className="inline-models">
+                {(["codex", "claude"] as const).filter(a => agent === "both" || agent === a).map(a => (
+                  <InlineModelPicker key={[active?.id, a, settings.codexPath].join(":")}
+                    agent={a} session={active} paired={agent === "both"}
+                    disabled={Boolean(commandBusy || busy || sending || steering)}
+                    onCommand={setModelOption} onError={setError} />
+                ))}
+              </div>
+              </div>}
+
               <div className="spacer" />
-              {composerMode === "chat" && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const value = await run<string[]>("get_prompt_templates");
-                    if (value) setTemplates(value);
-                  }}
-                >
-                  Templates
-                </button>
-              )}
               {composerMode === "chat" && (
                 <>
                   <button
@@ -3504,62 +3390,20 @@ export default function App() {
                   >
                     {discussionMic ? <Square size={15} /> : <Mic size={15} />}
                   </button>
-                  <button
-                    type="button"
-                    title="Send dictated messages and read completed replies aloud"
-                    className={voiceMode ? "selected" : ""}
-                    aria-pressed={voiceMode}
-                    disabled={discussionMic || discussionMicBusy}
-                    onClick={() => setVoiceMode(!voiceMode)}
-                  >
-                    Voice mode
-                  </button>
                 </>
               )}
-              <button
-                onClick={() => {
-                  setAudioText(
-                    draft ||
-                      active?.messages
-                        .filter((message) => message.role === "assistant")
-                        .at(-1)?.content ||
-                      "",
-                  );
-                  setAudioOpen(true);
-                }}
-              >
-                <Volume2 size={15} />
-                Audio tools
-              </button>
-              {busy && (
-                <button
-                  onClick={() =>
-                    active && void run("stop_message", { id: active.id })
-                  }
-                >
-                  <Square size={14} />
-                  Stop session
-                </button>
-              )}
-              <button
-                className="primary"
-                disabled={
-                  composerMode === "chat"
-                    ? !draft.trim() || sending || steering
-                    : !commandInput.trim() || commandBusy
-                }
-                onClick={() =>
-                  composerMode === "chat" ? void submit("queue") : void runCommand()
-                }
-              >
-                <Send size={16} />
-                {composerMode !== "chat"
-                  ? "Run command"
-                  : busy
-                    ? "Queue message"
-                    : "Send"}
+              <button className="primary work-send"
+                aria-label={composerMode==="chat"?intentLabel:"Run command"}
+                title={composerMode!=="chat"?"Run command":intentLabel+" · Enter / Ctrl+Enter to queue"}
+                disabled={composerMode==="chat"?!draft.trim()||sending||steering||commandBusy:!commandInput.trim()||commandBusy}
+                onClick={()=>composerMode==="chat"?void submit("automatic"):void runCommand()}>
+                <span>{composerMode!=="chat"?"Run command":intentLabel}</span><ArrowUp size={16}/>
               </button>
             </div>
+          </div>
+          <div className="work-footer" title={live?.key===laneKey?live.reason:""}>
+            <span>{composerMode!=="chat"?"Enter to select or run · Esc to dismiss":canSteer?"Enter to update "+agentName(agent)+"   ·   Ctrl + Enter to queue":busy||intentLabel==="Queue"?"Enter to queue   ·   Shift + Enter for a new line":"Enter to send   ·   Shift + Enter for a new line"}</span>
+            {composerMode==="chat"&&<button onClick={openRunPlan}>{options.verifyEntryId?"Verify latest patch":previewRoute?.route?.workspaceConflict?"Review workspaces":agent==="both"?(options.compareFresh?"Compare · fresh contexts":"Compare · selected chats"):"Review plan"} ↗</button>}
           </div>
         </main>
         {right && (
@@ -3594,13 +3438,11 @@ export default function App() {
             width: paneWidths.files ?? settings.filesWidth,
           }}
         >
-          <div className="bar">
-            <strong>Files</strong>
-            <div className="spacer" />
-            <button title="Collapse Files" onClick={() => setRight(false)}>
-              <PanelRightClose size={16} />
-            </button>
-          </div>
+          <SessionChanges draft={draft} attachments={selectedAttachments.length} active={active} visible={right&&!panelLayout.focused} revision={explorerRevision} roots={workspaceRoots}
+            onWorkspace={()=>void configureWorkspace()} onBrief={()=>void openBrief()}
+            onAsk={text=>saveDraft([draftText.current.trimEnd(),text].filter(Boolean).join("\n\n"))}
+            onAgent={a=>void openAgent(a)} onPlan={openRunPlan} onCollapse={()=>setRight(false)}
+            onWorkspaceCreated={path=>void openWorktree(path)}>
           {explorerData?.warnings.map((warning) => (
             <p key={warning} className="subtle workspace-warning" role="status">
               {warning}
@@ -3619,8 +3461,38 @@ export default function App() {
               void openFile(rootId, path, showDiff ? "unified" : undefined)
             }
           />
+          </SessionChanges>
         </aside>
       </div>
+      {dialog==="usage"&&active&&<UsageDialog key={active.id} id={active.id} close={()=>setDialog(null)}/>}
+      {dialog==="plan"&&<RunPlan route={previewRoute?.route} error={previewRoute?.error} delivery={delivery}
+        agent={agent} set={d=>chooseRoute(d)} close={()=>setDialog(null)} profiles={folder?()=>void openTeam():undefined}
+        workspace={currentProject?.path||"Default workspace"} attachmentCount={selectedAttachments.length}
+        models={<AgentModels session={active} disabled={Boolean(commandBusy||busy||sending||steering)} onCommand={setModelOption}/>}/>}
+      {deleteTarget && <DeleteChatDialog key={deleteTarget.kind + deleteTarget.id}
+        target={deleteTarget} close={() => setDeleteTarget(null)} onDeleted={applyDiscussionDeletion}/>}
+      {dialog==="team"&&folder&&active&&team&&<WorkDialog title="Team profile" close={()=>setDialog(null)}>
+        <p>New discussions in <strong>{folderLayout.folders[folder]?.name}</strong> and its subfolders inherit the nearest team profile. Existing discussions keep their settings.</p>
+        {team.profile?<div className="plan-turn"><AgentIcon agent={team.profile.recipient}/><div>
+          <strong>{team.name} · {agentName(team.profile.recipient)} · {team.profile.delivery.next}</strong>
+          <small>{team.profile.codexModel||"Codex auto"} · {team.profile.claudeModel||"Claude auto"}</small>
+          {team.profile.brief&&<pre>{team.profile.brief}</pre>}</div></div>:<small>No saved team profile.</small>}
+        <p>Use this discussion’s recipient, workflow, models, reasoning levels and shared brief as the folder defaults. No chat history or credentials are included.</p>
+        <footer>{team.local&&<button onClick={()=>void saveTeam(true)}>Reset folder</button>}
+        {team.profile&&<button disabled={busy||!!draft.trim()||!!selectedAttachments.length} onClick={()=>void applyTeam()}>Apply to discussion</button>}
+        <button className="primary" onClick={()=>void saveTeam(false)}>Save defaults</button></footer>
+      </WorkDialog>}
+      {dialog==="inbox"&&<WorkDialog title="Needs you" close={()=>setDialog(null)}>
+       {!needs.length&&<p>You're all caught up. Decisions, approvals and interrupted deliveries appear here.</p>}
+       {needs.map(n=><button key={n.id} className="inbox-item" onClick={async()=>{
+         setDialog(null);await select(n.id);if(activeId.current!==n.id)return;
+         if(n.transfer)setDialog("handoff");else if(n.queue)setDialog("queue");else if(n.message)requestAnimationFrame(()=>revealMessage(n.message!))
+       }}><Bell size={16}/><span className="truncate">{n.title}</span><small>{n.reason}</small></button>)}
+      </WorkDialog>}
+      {dialog==="handoff"&&transfer?.pendingHandoff&&<HandoffDialog transfer={transfer.pendingHandoff} close={()=>setDialog(null)} resolve={approve=>{
+         setDialog(null);void queueAction("resolve_handoff",{entryId:transfer.id,step:transfer.pendingHandoff?.step,approve})
+      }}/>}
+      {dialog==="queue"&&active&&<TaskQueue active={active} queue={queue} queueAction={queueAction} close={()=>setDialog(null)} review={()=>setDialog("handoff")} error={error}/>}
       {preview && (
         <div
           className={preview.rootId ? "file-preview-surface" : "modal-backdrop"}
@@ -4345,9 +4217,7 @@ export default function App() {
                     await select(row.sessionId);
                     if (activeId.current === row.sessionId)
                       requestAnimationFrame(() =>
-                        document
-                          .getElementById("message-" + row.messageId)
-                          ?.scrollIntoView({ block: "center" }),
+                        revealMessage(row.messageId),
                       );
                   }}
                 >
@@ -4371,22 +4241,23 @@ export default function App() {
             {highlights.length === 0 && (
               <p className="subtle">No new activity since your last visit.</p>
             )}
-            {highlights.map((item) => (
+            {["Blockers","Decisions needed","Updates"].map(section=>{
+              const rows=highlights.filter(h=>h.section===section);
+              if(!rows.length)return null;
+              return <div className="visit-section" key={section}><strong>{section}</strong>{rows.map((item) => (
               <button
                 key={item.messageId}
                 type="button"
                 onClick={() => {
                   setCatchUpOpen(false);
                   requestAnimationFrame(() =>
-                    document
-                      .getElementById("message-" + item.messageId)
-                      ?.scrollIntoView({ block: "center" }),
+                    revealMessage(item.messageId),
                   );
                 }}
               >
                 {item.label}
               </button>
-            ))}
+            ))}</div>})}
           </section>
         </div>
       )}
@@ -4450,6 +4321,12 @@ export default function App() {
           </section>
         </div>
       )}
+      {recoveredVoice[0]&&<WorkDialog title="Recovered transcript" close={()=>setRecoveredVoice(list=>list.slice(1))}>
+        <p>{recoveredVoice[0].reason}</p>
+        <pre>{recoveredVoice[0].text}</pre>
+        <footer><button onClick={()=>setRecoveredVoice(list=>list.slice(1))}>Dismiss</button>
+          <button className="primary" onClick={()=>void navigator.clipboard.writeText(recoveredVoice[0].text)}>Copy transcript</button></footer>
+      </WorkDialog>}
       {briefOpen && (
         <div className="modal-backdrop">
           <form
@@ -4497,6 +4374,7 @@ export default function App() {
             setSettingsOpen(false);
             setSettingsSection(undefined);
           }}
+          storage={<StorageSettings/>}
           general={
             <>
               <label>
@@ -4591,27 +4469,13 @@ export default function App() {
           }
           appearance={
             <>
-              <label>
-                <input type="checkbox" checked={settings.plainReplies ?? false}
-                  onChange={(event) => void save({ ...settings, plainReplies: event.target.checked })} />
-                Plain text replies
-              </label>
-              <label>
-                Theme
-                <select
-                  value={settings.theme}
-                  onChange={(e) =>
-                    void save({
-                      ...settings,
-                      theme: e.target.value as Preferences["theme"],
-                    })
-                  }
-                >
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
-                  <option value="system">System</option>
-                </select>
-              </label>
+              <strong>Theme</strong>
+              <div className="work-theme-pick" role="group" aria-label="Theme">
+                {(["dark","light","system"] as const).map(t=><button key={t} aria-pressed={settings.theme===t} onClick={()=>void save({...settings,theme:t})}>
+                  {t==="dark"?<Moon size={15}/>:t==="light"?<Sun size={15}/>:<PanelsTopLeft size={15}/>}{t[0].toUpperCase()+t.slice(1)}
+                </button>)}
+              </div>
+              <label className="work-plain"><input type="checkbox" checked={settings.plainReplies??false} onChange={e=>void save({...settings,plainReplies:e.target.checked})}/>Plain text replies</label>
               {appearanceSchema ? (
                 <AppearanceSettings
                   schema={appearanceSchema}

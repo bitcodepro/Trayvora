@@ -1,0 +1,16 @@
+.wb .usage-line { color:var(--muted); font-variant-numeric:tabular-nums; font-size:12px; line-height:1.6; }
+.wb .health-card {
+  padding:15px 18px; background:var(--side); border:1px solid var(--stroke);
+  border-radius:12px; overflow-wrap:anywhere;
+}
+.wb .health-card b {display:flex;gap:8px;align-items:center;color:var(--text)}
+.wb .health-card dl {display:grid; grid-template-columns:minmax(0,1fr) auto;gap:9px;color:var(--body);margin:14px 0}
+.wb .health-card dd {margin:0;text-align:right;font-variant-numeric:tabular-nums;color:var(--text)}
+.wb .storage-settings p {line-height:1.5;color:var(--body);overflow-wrap:anywhere}
+.wb .storage-settings [role=alert] {color:var(--red)}
+.wb .storage-settings button,.wb .health-actions button {padding:6px 12px; border:1px solid var(--strong);background:var(--lift);border-radius:7px;color:var(--text)}
+.wb .storage-settings button:hover,.wb .health-actions button:hover {border-color:var(--purple)}
+.wb .health-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.wb .history-alert {display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--amberbg);color:var(--amber);border:1px solid var(--amberline);margin:5px var(--gutter);border-radius:8px;padding:7px 12px}
+.wb .history-alert button{color:inherit;font-weight:600}
+.wb .history-alert span {flex:1;min-width:12ch;overflow-wrap:anywhere}

@@ -60,7 +60,7 @@ pub fn capture(session: &Session, settings: &Settings, agents: &[String]) -> Aud
             let workspace = if claude {
                 claude_binding::workspace(session).map(|path| path.to_string_lossy().into_owned())
             } else {
-                session.workspace.clone()
+                session.effective_workspace().map(str::to_owned)
             };
             Route {
                 agent: agent.clone(),

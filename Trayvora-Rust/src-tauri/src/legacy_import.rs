@@ -268,6 +268,7 @@ impl LegacyImport {
                 .unwrap_or(&journal.root_id)
                 .clone();
             journal.planned_folders.entry(target).or_insert(Folder {
+                workspace: None,
                 name: folder.name.clone(),
                 parent: Some(parent),
                 collapsed: folder.collapsed,
@@ -390,6 +391,7 @@ fn placement(j: &Journal, owned: &BTreeMap<String, String>) -> Placement {
     folders.insert(
         j.root_id.clone(),
         Folder {
+            workspace: None,
             name: "Imported Trayvora".into(),
             parent: None,
             collapsed: false,

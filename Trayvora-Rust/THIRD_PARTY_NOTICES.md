@@ -1,5 +1,9 @@
 MIT License
 
+Lobe Icons (OpenAI and Claude SVG assets)
+Copyright (c) 2023 LobeHub
+https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons
+
 Copyright (c) 2026 Revqora contributors
 
 xterm.js
@@ -9,6 +13,18 @@ Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/)
 
 xterm.js fit addon
 Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+
+rusqlite 0.44.0 and libsqlite3-sys 0.41.0
+Copyright (c) 2014 The rusqlite developers
+
+fallible-iterator 0.3.0
+Copyright (c) 2015 The rust-openssl-verify Developers
+
+fallible-streaming-iterator 0.1.9
+Copyright (c) 2016 The fallible-streaming-iterator Developers
+
+vcpkg 0.2.15
+Copyright (c) 2017 Jim McGrath
 
 portable-pty
 Copyright (c) 2018 Wez Furlong
@@ -30,3 +46,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+SQLite (bundled with libsqlite3-sys)
+Public domain, https://sqlite.org/copyright.html

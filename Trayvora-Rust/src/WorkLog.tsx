@@ -158,38 +158,55 @@ export default function WorkLog({
   onAsk,
   askDisabled = false,
 }: WorkLogProps) {
-  const [expanded, setExpanded] = useState(working);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  // Undefined follows the latest activity. Null deliberately hides the details.
+  const [selectedId, setSelectedId] = useState<string | null>();
   const uid = useId();
   const entries: AgentActivity[] = [
     ...legacy.map((label, index) => ({
-      id: "legacy-" + index,
-      kind: "legacy",
-      label,
-      status: "recorded",
+      id: "legacy-" + index, kind: "legacy", label, status: "recorded",
     })),
     ...steps,
   ];
-  const selected = entries.find((step) => step.id === selectedId);
   if (!entries.length) return null;
+  const failures = steps.filter(step =>
+    step.status === "failed" || step.status === "error" || (step.exitCode != null && step.exitCode !== 0));
+  const failed = failures.at(-1);
+  const latest = entries[entries.length - 1];
+  const live = working && [...steps].reverse().find(step =>
+    ["running", "started", "working", "pending"].includes(step.status));
+  const featured = live || failed || latest;
+  const selected = selectedId === undefined ? featured : entries.find(step => step.id === selectedId);
+  const stepCount = entries.length + (entries.length === 1 ? " step" : " steps");
+  const label = featured.command || featured.summary || featured.label;
+  const error = failed && (failed.error || failed.output || (failed.exitCode != null ? "Exit " + failed.exitCode : ""));
+  const summary = working && !live && !failed && !latest.command
+    ? latest.summary || latest.label : label;
   return (
-    <section className="work-log" aria-label={agent + " work log"}>
-      <button
-        type="button"
-        className="work-log-toggle"
-        aria-expanded={expanded}
-        aria-controls={uid}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-        <span>Work log</span>
-        <span className="work-log-count">
-          {entries.length} {entries.length === 1 ? "step" : "steps"}
-        </span>
-        {working && <span className="work-log-live">Live</span>}
+    <section className={"work-log" + (working ? " is-working" : "")}
+      aria-label={agent + " work log"}>
+      <button type="button" className="work-log-toggle" aria-expanded={expanded}
+        aria-controls={expanded ? uid : undefined} title={["Work log · " + stepCount, summary, error].filter(Boolean).join("\n")}
+        onClick={() => setExpanded(value => !value)}>
+        {working ? <LoaderCircle size={14} className="work-log-spinner" /> :
+          expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {!working && <span className={"work-log-status-" + featured.status}>
+          <StateIcon status={featured.status}/>
+        </span>}
+        <span className={"work-log-current" + (featured.command ? " is-command" : "")}>{summary}</span>
+        {failed && <span className="work-log-failure" title={error || failed.label}>
+          {failures.length} failed{!live && failed.exitCode != null && " · Exit " + failed.exitCode}
+        </span>}
+        {!working && entries.length > 1 && <span className="work-log-count">· {stepCount}</span>}
+        {working && (expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
       </button>
       {expanded && (
         <div id={uid} className="work-log-body">
+          <div className="work-log-caption">
+            <strong>Work log</strong><span>{stepCount}</span>
+            {working && <span className="work-log-live">Live</span>}
+            {selectedId !== undefined && <button type="button" onClick={() => setSelectedId(undefined)}>Follow current step</button>}
+          </div>
           <div className="work-log-list" role="list" aria-label="Agent steps">
             {entries.map((step) => (
               <div role="listitem" key={step.id}>
@@ -203,7 +220,7 @@ export default function WorkLog({
                   aria-controls={uid + "-details"}
                   onClick={() =>
                     setSelectedId((previous) =>
-                      previous === step.id ? null : step.id,
+                      (previous === undefined ? featured.id : previous) === step.id ? null : step.id,
                     )
                   }
                 >
@@ -214,8 +231,8 @@ export default function WorkLog({
                   >
                     <StateIcon status={step.status} />
                   </span>
-                  <span className="work-log-step-label" title={step.label}>
-                    {step.label}
+                  <span className="work-log-step-label" title={step.command || step.label}>
+                    {step.command || step.label}
                   </span>
                   <span
                     className={"work-log-status work-log-status-" + step.status}
@@ -230,7 +247,7 @@ export default function WorkLog({
             ))}
           </div>
           {selected && (
-            <div id={uid + "-details"}>
+            <div id={uid + "-details"} onMouseDownCapture={() => setSelectedId(selected.id)} onFocusCapture={() => setSelectedId(selected.id)}>
               <ToolDetails
                 key={selected.id}
                 step={selected}

@@ -32,6 +32,11 @@ pub struct Route {
     pub room: String,
     pub recipient: String,
     pub generation: String,
+    #[serde(default)]
+    pub delivery: crate::collaboration::Delivery,
+    /// Process-local UI revision. A committed queue item no longer follows focus.
+    #[serde(skip)]
+    pub selection: u64,
 }
 impl Route {
     pub fn validate(&self) -> Result<(), String> {
@@ -163,6 +168,12 @@ impl VoiceRoutes {
             expires_at: review.expires_at,
         })
     }
+    pub fn captured_route(&self, id: &str) -> Option<Route> {
+        self.active
+            .as_ref()
+            .filter(|c| c.id == id)
+            .and_then(|c| c.route.clone())
+    }
     pub fn active_id(&self) -> Option<&str> {
         self.active.as_ref().map(|capture| capture.id.as_str())
     }
@@ -197,7 +208,12 @@ impl VoiceRoutes {
             return Err("The recognized text is empty or exceeds the voice limit.".into());
         }
         match capture.mode {
-            Mode::Dictate => Ok(Completion::Composer { text: text.into() }),
+            Mode::Dictate => {
+                if capture.route.as_ref() != current_route {
+                    return Err("The dictation target changed during recording.".into());
+                }
+                Ok(Completion::Composer { text: text.into() })
+            }
             Mode::Anywhere | Mode::DesktopDictation => Ok(Completion::External {
                 text: text.into(),
                 codex_only: capture.mode == Mode::DesktopDictation,
@@ -325,7 +341,10 @@ fn validate_current(captured: &Route, current: Option<&Route>) -> Result<(), Str
     let current = current.ok_or("The voice discussion is no longer selected.")?;
     current.validate()?;
     if captured != current {
-        return Err("The voice discussion or agent route changed. Record again.".into());
+        return Err(
+            "The discussion, recipient, workspace or delivery plan changed during recording."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -337,6 +356,8 @@ mod tests {
             room: "room-a".into(),
             recipient: "codex".into(),
             generation: "binding-a/thread-a".into(),
+            delivery: Default::default(),
+            selection: 1,
         }
     }
     fn begin(state: &mut VoiceRoutes, mode: Mode) -> String {
@@ -403,6 +424,37 @@ mod tests {
             assert!(state.active_id().is_none());
         }
     }
+    #[test]
+    fn a_plan_change_or_switch_away_and_back_never_retargets_speech() {
+        for mode in [Mode::AutoSend, Mode::Review, Mode::Dictate] {
+            for change in [0, 1, 2] {
+                let mut state = VoiceRoutes::default();
+                let capture = begin(&mut state, mode);
+                let mut changed = route();
+                match change {
+                    0 => changed.selection += 1,
+                    1 => changed.delivery.pause_before_handoff = true,
+                    _ => changed.delivery.next = crate::collaboration::Next::Discuss,
+                }
+                assert_eq!(state.captured_route(&capture), Some(route()));
+                assert!(state
+                    .complete(&capture, "preserve text", Some(&changed), 0)
+                    .is_err());
+                assert!(state.active_id().is_none());
+            }
+        }
+        let mut state = VoiceRoutes::default();
+        let StartAction::Started { capture_id } = state
+            .start(Mode::Dictate, Source::Microphone, None, 0)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(state
+            .complete(&capture_id, "text", Some(&route()), 0)
+            .is_err());
+    }
+
     #[test]
     fn review_is_editable_expiring_and_one_shot() {
         let mut state = VoiceRoutes::default();
@@ -486,7 +538,7 @@ mod tests {
             .is_err());
         state.request_stop(&capture).unwrap();
         assert!(matches!(
-            state.complete(&capture, "transcript", None, 0),
+            state.complete(&capture, "transcript", Some(&route()), 0),
             Ok(Completion::Composer { .. })
         ));
         assert!(state.active_id().is_none());

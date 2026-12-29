@@ -17,12 +17,18 @@ pub struct GitChange {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStatus {
+    #[serde(skip)]
+    pub(crate) repositories: Vec<PathBuf>,
     pub changes: Vec<GitChange>,
     pub warnings: Vec<String>,
     pub truncated: bool,
 }
 
-async fn git(directory: &Path, args: &[&std::ffi::OsStr], limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn git(
+    directory: &Path,
+    args: &[&std::ffi::OsStr],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new(git_executable()?);
     command
         .arg("--literal-pathspecs")
@@ -74,7 +80,13 @@ async fn git(directory: &Path, args: &[&std::ffi::OsStr], limit: usize) -> Resul
             return Err("Git output exceeded its preview limit.".into());
         }
         let status = child.wait().await.map_err(|error| error.to_string())?;
-        if !status.success() {
+        if !(status.success()
+            || (status.code() == Some(1)
+                && args.starts_with(&[
+                    std::ffi::OsStr::new("diff"),
+                    std::ffi::OsStr::new("--no-index"),
+                ])))
+        {
             return Err(format!(
                 "Git could not read this repository (exit {}).",
                 status.code().unwrap_or(-1)
@@ -122,7 +134,11 @@ fn git_executable() -> Result<PathBuf, String> {
 fn args(values: &[&str]) -> Vec<std::ffi::OsString> {
     values.iter().map(std::ffi::OsString::from).collect()
 }
-async fn run(directory: &Path, values: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn run(
+    directory: &Path,
+    values: &[&str],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let values = args(values);
     git(
         directory,
@@ -139,7 +155,7 @@ fn path_text(path: &Path) -> Result<String, String> {
         .map(|value| value.replace('\\', "/"))
         .ok_or("Path is not UTF-8.".into())
 }
-fn selected(root: &Path, relative: &str) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn selected(root: &Path, relative: &str) -> Result<(PathBuf, PathBuf), String> {
     let base = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let relative_path = Path::new(relative);
     if relative.is_empty()
@@ -175,7 +191,7 @@ async fn repository(folder: &Path) -> Result<PathBuf, String> {
         .trim();
     std::fs::canonicalize(path).map_err(|error| error.to_string())
 }
-async fn safe_status(folder: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+pub(crate) async fn safe_status(folder: &Path) -> Result<(PathBuf, Vec<u8>), String> {
     let root = repository(folder).await?;
     // Git status may invoke configured clean/process filters. Refuse them before inspection.
     let config = run(&root, &["config", "--null", "--list"], 128 * 1024).await?;
@@ -245,6 +261,7 @@ pub async fn status(root: &Path) -> Result<GitStatus, String> {
     if !root.is_dir() {
         return Err("Choose a workspace directory.".into());
     }
+    let mut repositories = Vec::new();
     let mut warnings = Vec::new();
     let mut changes = BTreeMap::new();
     let mut truncated = false;
@@ -312,6 +329,7 @@ pub async fn status(root: &Path) -> Result<GitStatus, String> {
                     warnings.push("Git returned an unrelated repository root.".into());
                     continue;
                 }
+                repositories.push(owner.clone());
                 if folder != root {
                     if let Ok(prefix) = folder
                         .strip_prefix(&root)
@@ -339,6 +357,7 @@ pub async fn status(root: &Path) -> Result<GitStatus, String> {
         }
     }
     Ok(GitStatus {
+        repositories,
         changes: changes.into_values().collect(),
         warnings,
         truncated,

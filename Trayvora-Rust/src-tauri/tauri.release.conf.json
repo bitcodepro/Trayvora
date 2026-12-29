@@ -4,6 +4,7 @@
   "identifier": "dev.trayvora.rust.preview",
   "bundle": {
     "active": true,
+    "useLocalToolsDir": true,
     "targets": [
       "nsis"
     ],

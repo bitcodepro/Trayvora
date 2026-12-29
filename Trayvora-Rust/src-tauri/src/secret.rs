@@ -68,7 +68,7 @@ pub fn get(root: &Path) -> Result<Zeroizing<String>, String> {
 }
 
 #[cfg(windows)]
-fn transform(input: &mut [u8], protect: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn transform(input: &mut [u8], protect: bool) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
@@ -132,7 +132,7 @@ fn transform(input: &mut [u8], protect: bool) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn transform(_input: &mut [u8], _protect: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn transform(_input: &mut [u8], _protect: bool) -> Result<Vec<u8>, String> {
     Err("API key storage requires Windows DPAPI.".into())
 }
 

@@ -23,7 +23,8 @@ pub enum Command {
     CliHelp,
 }
 const EFFORT: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
-const MODELS: &[&str] = &["auto", "haiku", "sonnet", "opus"];
+pub const CODEX_EFFORT: &[&str] = &["auto", "minimal", "low", "medium", "high", "xhigh"];
+pub(crate) const CLAUDE_MODELS: &[&str] = &["auto", "haiku", "sonnet", "opus"];
 
 fn known(agent: &str) -> bool {
     matches!(agent, "codex" | "claude")
@@ -40,12 +41,12 @@ fn menu(agent: &str) -> Vec<(&'static str, &'static str)> {
         ("/help", "Trayvora command help"),
         ("/cli-help", "Installed CLI help"),
     ];
+    items.extend([
+        ("/effort", "Choose reasoning effort"),
+        ("/model", "Choose a model"),
+    ]);
     if agent == "claude" {
-        items.extend([
-            ("/effort", "Choose reasoning effort"),
-            ("/model", "Choose a model"),
-            ("/plugins", "Installed plugins"),
-        ]);
+        items.push(("/plugins", "List installed plugins"));
     }
     items
 }
@@ -57,25 +58,28 @@ pub fn suggestions(agent: &str, input: &str) -> Vec<Suggestion> {
     let choices = if input.starts_with("/effort ") {
         Some(("/effort", EFFORT))
     } else if input.starts_with("/model ") {
-        Some(("/model", MODELS))
+        Some(("/model", CLAUDE_MODELS))
     } else {
         None
     };
-    if agent == "claude" {
-        if let Some((command, values)) = choices {
-            return values
-                .iter()
-                .map(|value| Suggestion {
-                    command: format!("{command} {value}"),
-                    description: if *value == "auto" {
-                        "CLI default".into()
-                    } else {
-                        value.to_string()
-                    },
-                })
-                .filter(|item| item.command.starts_with(&input))
-                .collect();
-        }
+    if let Some((command, values)) = choices {
+        let values = match (agent, command) {
+            ("codex", "/effort") => CODEX_EFFORT,
+            ("codex", "/model") => &["auto"][..],
+            _ => values,
+        };
+        return values
+            .iter()
+            .map(|value| Suggestion {
+                command: format!("{command} {value}"),
+                description: if *value == "auto" {
+                    "CLI default".into()
+                } else {
+                    value.to_string()
+                },
+            })
+            .filter(|item| item.command.starts_with(&input))
+            .collect();
     }
     menu(agent)
         .into_iter()
@@ -95,12 +99,33 @@ pub fn parse(agent: &str, input: &str) -> Result<Command, String> {
         return Err("Choose a supported slash command.".into());
     }
     if words.len() == 2 {
-        let value = words[1].to_ascii_lowercase();
+        let value = if agent == "codex" && words[0] == "/model" {
+            words[1].to_owned()
+        } else {
+            words[1].to_ascii_lowercase()
+        };
         return match (agent, words[0]) {
-            ("claude", "/effort") if EFFORT.contains(&value.as_str()) => {
+            (_, "/effort")
+                if (if agent == "claude" {
+                    EFFORT
+                } else {
+                    CODEX_EFFORT
+                })
+                .contains(&value.as_str()) =>
+            {
                 Ok(Command::SetEffort((value != "auto").then_some(value)))
             }
-            ("claude", "/model") if MODELS.contains(&value.as_str()) => {
+            ("claude", "/model") if CLAUDE_MODELS.contains(&value.as_str()) => {
+                Ok(Command::SetModel((value != "auto").then_some(value)))
+            }
+            ("codex", "/model")
+                if value == "auto"
+                    || (value.len() <= 128
+                        && !value.starts_with('-')
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))) =>
+            {
                 Ok(Command::SetModel((value != "auto").then_some(value)))
             }
             _ => Err("Choose one of the offered command values.".into()),
@@ -114,8 +139,8 @@ pub fn parse(agent: &str, input: &str) -> Result<Command, String> {
         "/version" => Ok(Command::Version),
         "/cli-help" => Ok(Command::CliHelp),
         "/plugins" if agent == "claude" => Ok(Command::Plugins),
-        "/effort" if agent == "claude" => Ok(Command::Choices("effort")),
-        "/model" if agent == "claude" => Ok(Command::Choices("model")),
+        "/effort" => Ok(Command::Choices("effort")),
+        "/model" => Ok(Command::Choices("model")),
         _ => Err("Unknown command. Use /help.".into()),
     }
 }
@@ -353,13 +378,22 @@ mod tests {
             parse("claude", "/model auto").unwrap(),
             Command::SetModel(None)
         );
-        assert!(parse("codex", "/effort low").is_err());
+        assert_eq!(
+            parse("codex", "/effort low").unwrap(),
+            Command::SetEffort(Some("low".into()))
+        );
+        assert!(parse("codex", "/effort max").is_err());
+        assert_eq!(
+            parse("codex", "/model auto").unwrap(),
+            Command::SetModel(None)
+        );
+        assert!(parse("codex", "/model --dangerous").is_err());
     }
     #[test]
     fn suggestions_filter_and_keep_argument_choices() {
         assert_eq!(suggestions("claude", "/effort l")[0].command, "/effort low");
         assert_eq!(suggestions("claude", "/effort ").len(), EFFORT.len());
-        assert_eq!(suggestions("claude", "/model ").len(), MODELS.len());
+        assert_eq!(suggestions("claude", "/model ").len(), CLAUDE_MODELS.len());
         assert_eq!(suggestions("codex", "/stat")[0].command, "/status");
     }
     #[test]

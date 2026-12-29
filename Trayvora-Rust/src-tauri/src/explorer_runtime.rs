@@ -47,7 +47,7 @@ pub(crate) struct Listing {
 }
 
 fn desktop_lookup(session: &Session, settings: &Settings) -> Option<DesktopLookup> {
-    if session.workspace.is_some() {
+    if session.effective_workspace().is_some() {
         return None;
     }
     let thread = session.provider_sessions.get("codex-desktop")?;
@@ -108,7 +108,7 @@ fn add_root(list: &mut RootList, path: &Path, source: &'static str) {
 
 fn roots(engine: &Engine, session: &Session, settings: &Settings) -> Result<RootList, String> {
     let mut list = RootList::default();
-    if let Some(path) = &session.workspace {
+    if let Some(path) = session.effective_workspace() {
         add_root(&mut list, Path::new(path), "workspace");
     } else {
         if let Some(key) = desktop_lookup(session, settings) {

@@ -7,6 +7,7 @@ import {
   Unplug,
 } from "lucide-react";
 import "./account-readiness.css";
+import { AgentIcon } from "./AgentIcon";
 
 export type AccountAgent = "codex" | "claude";
 export interface AccountStatus {
@@ -39,7 +40,7 @@ export function AgentReadiness({ agent, status }: AgentReadinessProps) {
   return (
     <span
       className={"agent-readiness agent-readiness-" + status.state}
-      title={status.summary}
+      title={names[agent] + " · " + status.summary}
       role="status"
       aria-label={
         names[agent] + ": " + labels[status.state] + ". " + status.summary
@@ -47,7 +48,7 @@ export function AgentReadiness({ agent, status }: AgentReadinessProps) {
     >
       <span className="agent-readiness-dot" aria-hidden="true" />
       <span>
-        {names[agent]}{" "}
+        <AgentIcon agent={agent} size={15}/>
         <span className="agent-readiness-state">{labels[status.state]}</span>
       </span>
     </span>
@@ -103,7 +104,7 @@ export function AccountReadiness({
                 <StatusIcon state={status.state} />
               </span>
               <div className="account-readiness-copy">
-                <h3>{names[agent]}</h3>
+                <h3><AgentIcon agent={agent}/> {names[agent]}</h3>
                 <div className="account-readiness-label" role="status">
                   {labels[status.state]}
                 </div>

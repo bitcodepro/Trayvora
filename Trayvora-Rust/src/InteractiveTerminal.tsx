@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import "./interactive-terminal.css";
+import { PanelSizing } from "./usePanelLayout";
 
 export interface InteractiveTerminalRoute {
   id: string;
@@ -324,6 +325,7 @@ export default function InteractiveTerminal({
             : (terminal?.status ?? "Not started")}
         </span>
         <div className="interactive-terminal-controls">
+          <PanelSizing target=".discussion-consoles" label="terminal" />
           {terminal && (
             <>
               <button

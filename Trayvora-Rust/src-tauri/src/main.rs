@@ -36,6 +36,7 @@ mod legacy_import;
 mod legacy_preferences;
 mod legacy_preferences_runtime;
 mod loopback;
+mod maintenance;
 mod mcp;
 mod media_encoding;
 mod media_image;
@@ -55,12 +56,15 @@ mod queue;
 mod queue_runtime;
 mod reconciliation;
 mod secret;
+mod session_changes;
 mod storage;
+mod team_profiles;
 mod terminal_commands;
 mod terminal_pty;
 mod terminal_runtime;
 mod update_apply;
 mod update_runtime;
+mod usage;
 mod voice;
 mod voice_model_runtime;
 mod voice_preferences;
@@ -166,6 +170,7 @@ struct Engine {
     accounts: account_runtime::Accounts,
     terminals: terminal_runtime::TerminalRuntime,
     attachments: attachments::AttachmentStore,
+    pending_cleanup: Mutex<std::collections::BTreeSet<String>>,
     working_directory: PathBuf,
     jobs: Mutex<queue_runtime::Jobs>,
     approvals: Mutex<HashMap<String, delivery_runtime::PendingApproval>>,
@@ -298,13 +303,9 @@ async fn delete_session(
     id: String,
 ) -> Result<folder_runtime::Deletion, String> {
     let engine = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let deletion = folder_runtime::delete_session(&engine, &id)?;
-        let _ = engine.terminals.revoke_session(&id);
-        Ok(deletion)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || folder_runtime::delete_session(&engine, &id))
+        .await
+        .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 fn set_workspace(
@@ -321,19 +322,41 @@ fn set_workspace(
         }
         if session.workspace != workspace {
             require_empty_queue(session)?;
+            let old = session.effective_workspace().map(str::to_owned);
+            session.workspace = workspace;
+            if old.as_deref() == session.effective_workspace() {
+                return Ok(());
+            }
             // A provider session belongs to the workspace where it was started.
-            session
-                .provider_sessions
-                .retain(|agent, _| agent == "claude" && session.claude_binding.is_some());
-            decision_runtime::rotate_binding(session, "codex");
+            session.provider_sessions.remove("codex");
+            session.provider_sessions.remove("codex-app");
+            if !session.provider_sessions.contains_key("codex-desktop") {
+                decision_runtime::rotate_binding(session, "codex");
+            }
             if session.claude_binding.is_none() {
+                session.provider_sessions.remove("claude");
                 session.claude_run_profile = None;
                 decision_runtime::rotate_binding(session, "claude");
             }
-            session.workspace = workspace;
         }
         Ok(())
     })
+}
+
+fn window_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "system" => None,
+        "light" => Some(tauri::Theme::Light),
+        _ => Some(tauri::Theme::Dark),
+    }
+}
+
+fn sync_window_theme(app: &AppHandle, theme: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.set_theme(window_theme(theme)) {
+            eprintln!("Trayvora: could not update the window theme: {error}");
+        }
+    }
 }
 
 fn current_settings(engine: &Engine) -> Result<Settings, String> {
@@ -344,7 +367,11 @@ fn get_settings(engine: AppState<'_>) -> Result<Settings, String> {
     current_settings(&engine)
 }
 #[tauri::command]
-fn save_settings(engine: AppState<'_>, settings: Settings) -> Result<Settings, String> {
+fn save_settings(
+    app: AppHandle,
+    engine: AppState<'_>,
+    settings: Settings,
+) -> Result<Settings, String> {
     let _route_settings = lock(&engine.route_settings)?;
     if let Some(profile) = settings.claude_profile.as_deref() {
         if !profile.is_absolute() || !profile.is_dir() {
@@ -409,6 +436,8 @@ fn save_settings(engine: AppState<'_>, settings: Settings) -> Result<Settings, S
         }
         Ok(stored)
     })?;
+    drop(_route_settings);
+    sync_window_theme(&app, &settings.theme);
     serde_json::from_value(updated).map_err(|error| error.to_string())
 }
 
@@ -769,7 +798,8 @@ fn workspace_root(engine: &Engine, id: &str) -> Result<String, String> {
     engine
         .store
         .get_session(id)?
-        .workspace
+        .effective_workspace()
+        .map(str::to_owned)
         .ok_or_else(|| "Choose a workspace folder first.".into())
 }
 #[tauri::command]
@@ -817,6 +847,7 @@ async fn read_diff(engine: AppState<'_>, id: String, relative: String) -> Result
 fn message(role: &str, agent: &str, content: String, status: &str) -> Message {
     Message {
         id: Uuid::new_v4().to_string(),
+        usage: None,
         role: role.into(),
         agent: agent.into(),
         content,
@@ -1007,6 +1038,90 @@ fn permits_live_update(
         && delivery.reply_only()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveTarget {
+    id: String,
+    agent: String,
+    delivery_id: String,
+    enabled: bool,
+    reason: &'static str,
+}
+
+/// Keep Alt+Space and right-click window commands with the custom caption.
+#[tauri::command]
+fn window_menu(window: tauri::WebviewWindow, keyboard: bool) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Main window only.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
+        let mut point = POINT { x: 0, y: 0 };
+        // HWND is the live main WebView window, and the system owns its menu.
+        unsafe {
+            let menu = GetSystemMenu(hwnd, 0);
+            if menu.is_null() {
+                return Ok(());
+            }
+            if keyboard {
+                if let Ok(pos) = window.outer_position() {
+                    point.x = pos.x + 12;
+                    point.y = pos.y + 42;
+                }
+            } else if GetCursorPos(&mut point) == 0 {
+                return Ok(());
+            }
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            if command > 0 {
+                PostMessageW(hwnd, WM_SYSCOMMAND, command as usize, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn live_target(
+    engine: AppState<'_>,
+    id: String,
+    agent: String,
+    delivery_id: String,
+    bytes: usize,
+    attachments: bool,
+    verification: bool,
+) -> Result<LiveTarget, String> {
+    let reason = if attachments {
+        "Attachments require a new message."
+    } else if verification {
+        "Patch verification needs its own turn."
+    } else if bytes > 32 * 1024 {
+        "Live updates are limited to 32 KiB."
+    } else if !steering_sender(&engine, &id, &agent, Some(&delivery_id))?
+        .is_some_and(|tx| !tx.is_closed())
+    {
+        "This turn cannot receive live updates. Send a separate message."
+    } else {
+        ""
+    };
+    Ok(LiveTarget {
+        id,
+        agent,
+        delivery_id,
+        enabled: reason.is_empty(),
+        reason,
+    })
+}
+
 #[tauri::command]
 async fn submit_message(
     app: AppHandle,
@@ -1020,9 +1135,10 @@ async fn submit_message(
     expected_delivery: Option<String>,
 ) -> Result<SubmitOutcome, String> {
     let text = text.trim();
-    let delivery = if agent == "both" {
-        collaboration::Delivery::default()
-    } else if matches!(intent, SubmitIntent::Update) {
+    if matches!(intent, SubmitIntent::Update) && expected_delivery.is_none() {
+        return Err("Choose a running task to update.".into());
+    }
+    let delivery = if agent == "both" || matches!(intent, SubmitIntent::Update) {
         delivery
     } else {
         delivery.with_phrase(|| key_phrases::detect(&engine.data_root, &agent, text))
@@ -1046,10 +1162,7 @@ async fn submit_message(
                 deliver_steering(sender, name, text).await?;
                 let _ = engine.store.update_session(id, |session| {
                     if let Some(draft) = session.draft.as_mut() {
-                        if draft.recipient == agent
-                            && draft.delivery.reply_only()
-                            && draft.attachment_ids.is_empty()
-                        {
+                        if draft.recipient == agent && draft.attachment_ids.is_empty() {
                             draft.consume(&entry);
                         }
                     }
@@ -2312,6 +2425,7 @@ fn maintain_desktop_settings(app: AppHandle, engine: Arc<Engine>) {
                 if previous.as_ref() != Some(&settings) {
                     previous = Some(settings.clone());
                     if let Ok(view) = serde_json::from_value::<Settings>(settings) {
+                        sync_window_theme(&app, &view.theme);
                         let _ = app.emit("appearance-settings-changed", view);
                     }
                 }
@@ -2329,21 +2443,17 @@ fn data_directory() -> Result<PathBuf, String> {
 
 fn setup_engine(root: PathBuf) -> Result<Engine, String> {
     let store = Store::new(root.clone())?;
-    let layout_path = root.join("folders.json");
-    let saved_layout = discussion_folders::load(&layout_path)?;
+    let saved_layout = store.initial_layout()?;
     let (session_ids, deletion_ids) = store.folder_session_ids()?;
     let folder_layout = saved_layout.clone().normalize(&session_ids);
     if folder_layout != saved_layout {
-        discussion_folders::save(&layout_path, &folder_layout)?;
+        store.install_normalized_layout(&folder_layout)?;
     }
     let attachments = attachments::AttachmentStore::new(root.join("attachments"))?;
     let working_directory = root.join("scratch");
     std::fs::create_dir_all(&working_directory).map_err(|error| error.to_string())?;
     let recording_directory = root.join("recordings");
     std::fs::create_dir_all(&recording_directory).map_err(|error| error.to_string())?;
-    for id in deletion_ids {
-        let _ = attachments.delete_session(&id);
-    }
     for mut session in store.list_sessions()? {
         let mut interrupted = queue::recover_interrupted(&mut session.queue);
         if !session.queue_paused
@@ -2368,7 +2478,7 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
             store.save_session(&session)?;
         }
     }
-    Ok(Engine {
+    let engine = Engine {
         store,
         recovery: reconciliation::Recovery::default(),
         route_settings: Mutex::new(()),
@@ -2381,6 +2491,7 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
         accounts: account_runtime::Accounts::default(),
         terminals: terminal_runtime::TerminalRuntime::default(),
         attachments,
+        pending_cleanup: Mutex::new(deletion_ids),
         shortcuts: Mutex::new(hotkeys::Shortcuts::default()),
         working_directory,
         jobs: Mutex::new(HashMap::new()),
@@ -2393,7 +2504,9 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
         updates: update_runtime::Runtime::default(),
         power_subscription: Mutex::new(0),
         question_stop: Mutex::new(None),
-    })
+    };
+    folder_runtime::retry_cleanup(&engine)?;
+    Ok(engine)
 }
 
 fn show_workspace(app: &AppHandle) {
@@ -2521,10 +2634,13 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data = data_directory().map_err(io::Error::other)?;
-            app.manage(Arc::new(
-                setup_engine(data.clone()).map_err(io::Error::other)?,
-            ));
+            maintenance::before_webview(&data);
+            let engine = Arc::new(setup_engine(data.clone()).map_err(io::Error::other)?);
+            let theme = window_theme(&current_settings(&engine).unwrap_or_default().theme);
+            app.manage(engine);
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .theme(theme)
+                .decorations(false)
                 .data_directory(data.join("webview"))
                 .visible(!std::env::args_os().any(|arg| arg == "--start-hidden"))
                 .build()?;
@@ -2559,6 +2675,13 @@ fn main() {
             folder_runtime::import_legacy_organizer,
             legacy_preferences_runtime::import_legacy_preferences,
             folder_runtime::get_discussion_folders,
+            folder_runtime::effective_session_workspace,
+            folder_runtime::set_discussion_folder_workspace,
+            folder_runtime::history_warnings,
+            maintenance::space_report,
+            maintenance::clear_cache,
+            usage::discussion_usage,
+            folder_runtime::discussion_index,
             folder_runtime::discussion_rows,
             folder_runtime::add_discussion_folder,
             folder_runtime::rename_discussion_folder,
@@ -2567,6 +2690,7 @@ fn main() {
             folder_runtime::move_discussion_items,
             folder_runtime::remove_discussion_folder,
             folder_runtime::plan_discussion_deletion,
+            folder_runtime::retry_discussion_cleanup,
             folder_runtime::delete_discussion_subtree,
             set_workspace,
             get_settings,
@@ -2576,6 +2700,7 @@ fn main() {
             get_appearance_schema,
             patch_appearance,
             account_runtime::agent_readiness,
+            account_runtime::delivery_check,
             account_runtime::begin_account_login,
             account_runtime::cancel_account_login,
             get_shortcuts,
@@ -2670,6 +2795,20 @@ fn main() {
             search_discussions,
             export_discussion_markdown,
             workbench::draft_peer_review,
+            workbench::preview_route,
+            session_changes::session_changes,
+            session_changes::mark_finding,
+            session_changes::session_patch,
+            session_changes::isolate_worktree,
+            session_changes::take_worktree_file,
+            queue_runtime::resolve_handoff,
+            team_profiles::team_profile,
+            team_profiles::save_team_profile,
+            team_profiles::apply_team_profile,
+            team_profiles::workspace_branch,
+            live_target,
+            window_menu,
+            command_runtime::agent_models,
             workbench::open_aside,
             workbench::return_from_aside,
             workbench::visit_discussion,

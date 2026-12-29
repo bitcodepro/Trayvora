@@ -189,8 +189,44 @@ export default function AppearanceSettings({
 }: AppearanceSettingsProps) {
   const [theme, setTheme] = useState<"dark" | "light">(currentTheme);
   const current = appearance[theme];
+  useEffect(()=>setTheme(currentTheme),[currentTheme]);
+  const [pending,setPending]=useState(false);
+  const [failure,setFailure]=useState("");
+  const groups=[
+    {name:"Conversation",areas:["agent-replies","user-messages"],size:15},
+    {name:"Sidebars",areas:["sidebar","workspace"],size:13},
+    {name:"Controls",areas:["buttons","menus","dropdowns","tabs"],size:13},
+    {name:"Code & diff",areas:["code"],size:12},
+  ];
+  async function update(areas:string[],value:string){
+    setPending(true);setFailure("");
+    try{await onPatch({theme:currentTheme,typography:Object.fromEntries(areas.map(a=>[a,{size:value?Number(value):null}]))})}
+    catch(e){setFailure(String(e))}finally{setPending(false)}
+  }
+  const specs=appearance[currentTheme]?.typography??{};
   return (
     <div className="appearance-settings">
+      <strong>Typography</strong>
+      <div className="work-type">
+        {groups.map(({name,areas,size})=>{
+          const spec=specs[areas[0]];
+          const fallback=specs.interface?.size||size;
+          const value=spec?.size??fallback;
+          const mixed=areas.some(a=>(specs[a]?.size??fallback)!==value);
+          const choices=[...new Set([value,10,11,12,13,14,15,16,17,18,19,20,21,22,24,26,28,32,36,40])].filter(n=>n>=schema.minFontSize&&n<=schema.maxFontSize).sort((a,b)=>a-b);
+          return <label key={name}>{name}
+            <small>{spec?.font|| (areas[0]==="code"?"JetBrains Mono":specs.interface?.font||"Inter")}</small>
+            <select aria-label={name+" size"} disabled={pending} value={mixed?"mixed":value} onChange={e=>void update(areas,e.target.value)}>
+              {mixed&&<option disabled value="mixed">Mixed</option>}
+              {choices.map(n=><option value={n} key={n}>{n} px</option>)}
+              <option value="">Reset</option>
+            </select>
+          </label>
+        })}
+      </div>
+      {failure&&<p role="alert">{failure}</p>}
+      <p className="work-type-preview">This is how an agent reply will look in the discussion.</p>
+      <details><summary>Customize individual fonts, sizes and colors</summary>
       <div className="appearance-edit-theme">
         <span>Customize theme</span>
         <div role="group" aria-label="Theme to customize">
@@ -290,6 +326,7 @@ export default function AppearanceSettings({
           ))}
         </div>
       </section>
+      </details>
     </div>
   );
 }

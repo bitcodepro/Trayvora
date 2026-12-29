@@ -20,6 +20,47 @@ pub(crate) struct CommandOutcome {
 }
 
 #[tauri::command]
+pub(crate) async fn agent_models(
+    engine: AppState<'_>,
+    agent: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    match agent.as_deref().unwrap_or("codex") {
+        "claude" => {
+            // Claude accepts the same stable aliases as the /model command.
+            return Ok(provider_commands::CLAUDE_MODELS
+                .iter()
+                .filter(|&&model| model != "auto")
+                .map(|model| serde_json::json!({ "model": model }))
+                .collect());
+        }
+        "codex" => {}
+        _ => return Err("Choose Codex or Claude.".into()),
+    }
+    let settings = current_settings(&engine)?;
+    let executable = providers::native_codex(settings.codex_path.as_deref())?;
+    let models = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut client = codex_desktop::Client::connect(&executable, None).await?;
+        client.list_models().await
+    })
+    .await
+    .map_err(|_| "Codex model discovery timed out.")??;
+    let data = models["data"]
+        .as_array()
+        .ok_or("Codex returned an invalid model catalog.")?;
+    Ok(data.iter().filter(|item| {
+        item["hidden"] != true && item["model"].as_str().is_some_and(|id|
+            matches!(provider_commands::parse("codex", &format!("/model {id}")), Ok(Command::SetModel(Some(parsed))) if parsed == id))
+    }).map(|item| {
+        let efforts: Vec<_> = item["supportedReasoningEfforts"].as_array().into_iter().flatten()
+            .filter_map(|level| level["reasoningEffort"].as_str())
+            .filter(|level| provider_commands::CODEX_EFFORT.contains(level))
+            .collect();
+        serde_json::json!({"model": item["model"], "displayName": item["displayName"].as_str(),
+            "isDefault": item["isDefault"] == true, "efforts": efforts})
+    }).collect())
+}
+
+#[tauri::command]
 pub(crate) fn command_suggestions(agent: String, input: String) -> Vec<Suggestion> {
     provider_commands::suggestions(&agent, &input)
 }
@@ -31,8 +72,23 @@ pub(crate) async fn run_provider_command(
     id: String,
     agent: String,
     input: String,
+    from_menu: Option<bool>,
+    effort: Option<String>,
 ) -> Result<CommandOutcome, String> {
     let command = provider_commands::parse(&agent, &input)?;
+    // Validate both values before changing the session. "auto" explicitly clears effort.
+    let paired_effort = match effort {
+        Some(level) if from_menu == Some(true) && matches!(command, Command::SetModel(_)) => {
+            let Command::SetEffort(value) =
+                provider_commands::parse(&agent, &format!("/effort {level}"))?
+            else {
+                return Err("Choose a reasoning effort.".into());
+            };
+            Some(value)
+        }
+        Some(_) => return Err("Only model selections can include reasoning effort.".into()),
+        None => None,
+    };
     let session = engine.store.get_session(&id)?;
     match &command {
         Command::Resume => {
@@ -45,8 +101,20 @@ pub(crate) async fn run_provider_command(
         }
         Command::Choices(kind) => {
             let selected = match *kind {
-                "model" => session.claude_model.as_deref(),
-                "effort" => session.claude_effort.as_deref(),
+                "model" => {
+                    if agent == "claude" {
+                        session.claude_model.as_deref()
+                    } else {
+                        session.codex_model.as_deref()
+                    }
+                }
+                "effort" => {
+                    if agent == "claude" {
+                        session.claude_effort.as_deref()
+                    } else {
+                        session.codex_effort.as_deref()
+                    }
+                }
                 _ => None,
             };
             return Ok(CommandOutcome {
@@ -63,16 +131,28 @@ pub(crate) async fn run_provider_command(
             let is_model = matches!(&command, Command::SetModel(_));
             let field = if is_model { "model" } else { "effort" };
             let output = format!(
-                "Claude {field} for this discussion: {}.",
+                "{agent} {field} for this discussion: {}.",
                 value.as_deref().unwrap_or("CLI default")
             );
             let session = crate::edit_session(&engine, &id, |session| {
-                if is_model {
-                    session.claude_model = value.clone();
+                let (model, effort) = if agent == "codex" {
+                    (&mut session.codex_model, &mut session.codex_effort)
                 } else {
-                    session.claude_effort = value.clone();
+                    (&mut session.claude_model, &mut session.claude_effort)
+                };
+                if is_model {
+                    if let Some(level) = paired_effort {
+                        *effort = level;
+                    } else if model != value {
+                        *effort = None;
+                    }
+                    model.clone_from(value);
+                } else {
+                    effort.clone_from(value);
                 }
-                append_output(session, &agent, input.trim(), &output);
+                if !from_menu.unwrap_or(false) {
+                    append_output(session, &agent, input.trim(), &output);
+                }
                 Ok(())
             })?;
             publish_session(&app, &session);
@@ -88,7 +168,12 @@ pub(crate) async fn run_provider_command(
     let output = match &command {
         Command::Help => provider_commands::help(&agent),
         Command::Status => account_runtime::command_status(&engine, &id, &agent).await?,
-        Command::Mcp if agent == "codex" && route.linked && route.thread.is_some() => {
+        Command::Mcp
+            if agent == "codex"
+                && codex_desktop::AppRoute::selected(&session)
+                    .and_then(|selected| selected.thread())
+                    .is_some() =>
+        {
             let executable = providers::native_codex(route.executable.as_deref())?;
             codex_desktop::mcp_status(
                 &executable,

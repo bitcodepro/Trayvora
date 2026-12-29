@@ -23,11 +23,77 @@ impl Job {
 pub type Jobs = HashMap<String, HashMap<String, Job>>;
 
 struct Ready {
-    entry_id: String,
+    entry: Entry,
     prompt: String,
     initial: Vec<delivery_runtime::Scheduled>,
     follow: Vec<collaboration::Step>,
-    lanes: Vec<String>,
+}
+
+fn validate_route(
+    entry: &Entry,
+    session: &Session,
+    settings: &crate::Settings,
+    fallback: &std::path::Path,
+    prompt: &str,
+    fresh: bool,
+) -> Result<queue::Bindings, String> {
+    entry.delivery.check_task(prompt)?;
+    let current = queue::Bindings::capture(session, settings, &entry.touches);
+    if fresh {
+        if let Some(id) = entry.delivery.plan_id.as_deref() {
+            if id
+                != crate::workbench::plan_id(
+                    &session.id,
+                    &entry.recipient,
+                    &entry.delivery,
+                    prompt,
+                    &current,
+                )?
+            {
+                return Err("The task, attachments, chat, settings or shared brief changed. Preview the route again.".into());
+            }
+        }
+    }
+    if let Some(bindings) = &entry.bindings {
+        bindings.validate(&current)?;
+    }
+    if current.workspace_conflict(fallback, &entry.recipient, &entry.delivery)?
+        && !entry.delivery.allow_different_workspaces
+    {
+        return Err("The linked chat uses a different folder. Confirm the working folders in the route preview before sending.".into());
+    }
+    if let Some(source) = &entry.delivery.verify_entry_id {
+        if !session.messages.iter().any(|reply| {
+            reply.delivery_id.as_ref() == Some(source)
+                && reply.role == "assistant"
+                && reply.status == "complete"
+        }) {
+            return Err("The original task is missing or incomplete in this discussion.".into());
+        }
+    }
+    if let Some(paused) = &entry.pending_handoff {
+        if paused.task != prompt || paused.brief != session.shared_brief {
+            return Err(
+                "The task, attachments or brief changed during the pause. Prepare a new handoff."
+                    .into(),
+            );
+        }
+        let previous = session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.delivery_id.as_ref() == Some(&entry.id) && m.role == "assistant");
+        if !previous.is_some_and(|m| {
+            m.status == "complete"
+                && m.agent == paused.from
+                && (paused.answer.is_empty() || paused.answer == m.content)
+        }) {
+            return Err(
+                "The preceding reply changed during the pause. Prepare a new handoff.".into(),
+            );
+        }
+    }
+    Ok(current)
 }
 
 pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, String> {
@@ -39,6 +105,7 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
         .flat_map(|jobs| jobs.values())
         .flat_map(|job| job.stops.keys().cloned())
         .collect::<Vec<_>>();
+    let mut held = Vec::new();
     let (snapshot, prepared) = engine.store.update_session(id, |session| {
         let mut prepared = Vec::new();
         if session.queue_paused {
@@ -47,6 +114,9 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
         for index in 0..session.queue.len() {
             if session.queue[index].status != Status::Queued {
                 continue;
+            }
+            if session.queue[index].pending_handoff.is_some() {
+                held.push(session.queue[index].id.clone());
             }
             if let Err(error) = session.queue[index].validate() {
                 mark_not_sent(session, index, error);
@@ -60,7 +130,7 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
             for index in runnable {
                 let mut entry = session.queue[index].clone();
                 if let Some(pinned) = &entry.voice_route {
-                    let actual = crate::voice_runtime::route(session, &settings, &entry.recipient);
+                    let actual = crate::voice_runtime::route(session, &settings, &entry.recipient,&pinned.delivery);
                     if actual.as_ref() != Ok(pinned) {
                         mark_not_sent(session, index, "The recorded voice route changed. Review the transcript before resending.".into());
                         continue;
@@ -86,8 +156,32 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                         continue;
                     }
                 };
-                let plan = collaboration::plan(&entry.recipient, Some(entry.delivery))?;
+                let mut plan = collaboration::plan(&entry.recipient, Some(entry.delivery.clone()))?;
+                // Decision and voice entries also have dedicated checks above.
+                let dispatch = validate_route(&entry, session, &settings, &engine.working_directory, &prompt, false)
+                    .and_then(|bindings| {
+                        if let Some(paused) = &entry.pending_handoff {
+                            paused.resume(&mut plan)?;
+                        }
+                        Ok(bindings)
+                    });
+                let bindings = match dispatch {
+                    Ok(bindings) => bindings,
+                    Err(error) => {
+                        mark_not_sent(session, index, error);
+                        continue;
+                    }
+                };
+                entry.bindings = Some(bindings.clone());
+                session.queue[index].bindings = Some(bindings);
+                session.queue[index].pending_handoff = None;
+                // The voice route pins the original dispatch only. A successful
+                // initial turn can materialize a brand-new chat before a pause.
+                // Subsequent turns are protected by the captured, updated bindings.
+                session.queue[index].voice_route = None;
+                session.queue[index].error = None;
                 session.queue[index].status = Status::Running;
+                session.queue[index].resume_started_at = Some(storage::now());
                 if let Some(post) = session
                     .messages
                     .iter_mut()
@@ -110,11 +204,10 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                     })
                     .collect();
                 prepared.push(Ready {
-                    entry_id: entry.id,
+                    entry,
                     prompt,
                     initial,
                     follow: plan.follow,
-                    lanes: entry.touches,
                 });
             }
         }
@@ -124,16 +217,25 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
         Ok(prepared)
     })?;
 
+    for entry in held {
+        if snapshot
+            .queue
+            .iter()
+            .any(|e| e.id == entry && e.status == Status::Cancelled)
+        {
+            crate::session_changes::abandon(engine, id, &entry);
+        }
+    }
     for next in prepared {
         let mut stops = HashMap::new();
         let mut receivers = HashMap::new();
-        for lane in next.lanes {
+        for lane in next.entry.touches.iter().cloned() {
             let (stop, receive) = watch::channel(false);
             receivers.insert(lane.clone(), receive);
             stops.insert(lane, stop);
         }
         jobs.entry(id.into()).or_default().insert(
-            next.entry_id.clone(),
+            next.entry.id.clone(),
             Job {
                 stops,
                 steering: HashMap::new(),
@@ -145,7 +247,7 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
             settings.clone(),
             next.prompt,
             id.to_owned(),
-            next.entry_id,
+            next.entry,
             snapshot.shared_brief.clone(),
             receivers,
         );
@@ -156,14 +258,22 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
 }
 
 fn mark_not_sent(session: &mut Session, index: usize, reason: String) {
-    session.queue[index].status = Status::NotSent;
+    // A handoff has already delivered one or more messages. Never offer a retry
+    // that would dispatch the initial task a second time.
+    let after_turn = session.queue[index].pending_handoff.take().is_some();
+    session.queue[index].status = if after_turn {
+        Status::Cancelled
+    } else {
+        Status::NotSent
+    };
+    session.queue[index].error = Some(reason.clone());
     let post_id = session.queue[index].post_id.clone();
     if let Some(post) = session
         .messages
         .iter_mut()
         .find(|message| message.id == post_id)
     {
-        post.status = "not-sent".into();
+        post.status = if after_turn { "complete" } else { "not-sent" }.into();
         post.error = Some(reason);
     }
     if session.queue[index].decision_route.is_some() {
@@ -184,14 +294,24 @@ pub(crate) fn enqueue_checked(
     app: &AppHandle,
     engine: &Arc<Engine>,
     id: &str,
-    entry: Entry,
+    mut entry: Entry,
     validate: impl FnOnce(&Session) -> Result<(), String>,
 ) -> Result<Session, String> {
+    let settings = current_settings(engine)?;
     {
         let _jobs = lock(&engine.jobs)?;
-        attachment_prompt(engine, id, &entry.text, &entry.attachment_ids)?;
+        let prompt = attachment_prompt(engine, id, &entry.text, &entry.attachment_ids)?;
         engine.store.update_session(id, |session| {
             validate(session)?;
+            entry.bindings = Some(validate_route(
+                &entry,
+                session,
+                &settings,
+                &engine.working_directory,
+                &prompt,
+                true,
+            )?);
+            entry.delivery.plan_id = None;
             if session
                 .queue
                 .iter()
@@ -223,8 +343,10 @@ pub(crate) fn enqueue_checked(
             post.id = entry.post_id.clone();
             post.delivery_id = Some(entry.id.clone());
             post.attachment_ids = entry.attachment_ids.clone();
-            if let Some(draft) = session.draft.as_mut() {
-                draft.consume(&entry);
+            if entry.voice_route.is_none() {
+                if let Some(draft) = session.draft.as_mut() {
+                    draft.consume(&entry);
+                }
             }
             session.messages.push(post);
             session.queue.push(entry);
@@ -282,6 +404,10 @@ pub fn edit_queued(
             if entry.decision_route.is_some() {
                 return Err("A recorded decision cannot be edited in the queue.".into());
             }
+            if entry.pending_handoff.is_some() {
+                return Err("A handoff already has a completed turn. Cancel it before composing a new request.".into());
+            }
+            entry.delivery.check_task(text)?;
             entry.text = text.to_owned();
             if let Some(post) = session
                 .messages
@@ -295,6 +421,65 @@ pub fn edit_queued(
         .0;
     publish_session(app, &snapshot);
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn resolve_handoff(
+    app: AppHandle,
+    engine: crate::AppState<'_>,
+    id: String,
+    entry_id: String,
+    approve: bool,
+    step: Option<usize>,
+) -> Result<Session, String> {
+    let settings = current_settings(&engine)?;
+    {
+        let _jobs = lock(&engine.jobs)?;
+        engine.store.update_session(&id, |session| {
+            let index = session
+                .queue
+                .iter()
+                .position(|entry| entry.id == entry_id && entry.status == Status::Queued)
+                .ok_or("This handoff is no longer waiting.")?;
+            let entry = &session.queue[index];
+            let pending = entry
+                .pending_handoff
+                .as_ref()
+                .ok_or("No handoff is waiting here.")?;
+            if pending.approved || step.is_some_and(|expected| expected != pending.step) {
+                return Err(
+                    "This handoff has already been resolved. Check the current step.".into(),
+                );
+            }
+            if approve {
+                entry.validate()?;
+                let prompt = attachment_prompt(&engine, &id, &entry.text, &entry.attachment_ids)?;
+                validate_route(
+                    entry,
+                    session,
+                    &settings,
+                    &engine.working_directory,
+                    &prompt,
+                    false,
+                )?;
+                if let Some(pending) = session.queue[index].pending_handoff.as_mut() {
+                    pending.approved = true;
+                }
+            } else {
+                mark_not_sent(
+                    session,
+                    index,
+                    "Handoff cancelled. Completed replies were kept.".into(),
+                );
+            }
+            session.updated_at = storage::now();
+            Ok(())
+        })?;
+    }
+    if !approve {
+        crate::session_changes::abandon(&engine, &id, &entry_id);
+    }
+    pump(&app, engine.inner(), &id)
 }
 
 pub fn remove_queued(
@@ -319,6 +504,7 @@ pub fn remove_queued(
             Ok(())
         })?;
     }
+    crate::session_changes::abandon(engine, id, entry_id);
     pump(app, engine, id)
 }
 
@@ -354,11 +540,9 @@ pub fn retry_unsent(
                 decision_runtime::refresh_post(session, &entry.post_id);
                 return Ok(true);
             }
-            if session
-                .draft
-                .as_ref()
-                .is_some_and(|draft| !draft.text.trim().is_empty())
-            {
+            if session.draft.as_ref().is_some_and(|draft| {
+                !draft.text.trim().is_empty() || !draft.attachment_ids.is_empty()
+            }) {
                 return Err(
                     "Finish or clear the current draft before restoring another message.".into(),
                 );
@@ -400,9 +584,13 @@ pub fn resolve_unconfirmed(
 
 pub fn stop_session(app: &AppHandle, engine: &Engine, id: &str) -> Result<(), String> {
     let jobs = lock(&engine.jobs)?;
+    let mut held = Vec::new();
     let snapshot = engine.store.update_session(id, |session| {
         for index in 0..session.queue.len() {
             if session.queue[index].status == Status::Queued {
+                if session.queue[index].pending_handoff.is_some() {
+                    held.push(session.queue[index].id.clone());
+                }
                 mark_not_sent(session, index, "Stopped before sending.".into());
             }
         }
@@ -414,22 +602,62 @@ pub fn stop_session(app: &AppHandle, engine: &Engine, id: &str) -> Result<(), St
         }
     }
     delivery_runtime::cancel_approvals(app, engine, id, None);
-    publish_session(app, &snapshot?.0);
+    let (snapshot, ()) = snapshot?;
+    for entry in held {
+        crate::session_changes::abandon(engine, id, &entry);
+    }
+    publish_session(app, &snapshot);
     Ok(())
 }
 
-pub fn finish(app: &AppHandle, engine: &Arc<Engine>, id: &str, entry_id: &str, status: Status) {
+#[derive(Default)]
+pub struct Outcome {
+    pub bindings: Option<queue::Bindings>,
+    pub elapsed_ms: u64,
+    pub pending: Option<queue::PendingHandoff>,
+    pub error: Option<String>,
+    pub last_review: Option<String>,
+}
+
+pub fn finish(
+    app: &AppHandle,
+    engine: &Arc<Engine>,
+    id: &str,
+    entry_id: &str,
+    status: Status,
+    mut outcome: Outcome,
+) {
     {
         let Ok(mut jobs) = engine.jobs.lock() else {
             return;
         };
-        let snapshot = engine.store.update_session(id, |session| {
+        let cancelled = jobs
+            .get(id)
+            .and_then(|map| map.get(entry_id))
+            .is_some_and(|job| job.stops.values().any(|stop| *stop.borrow()));
+        let was_pending = status == Status::Queued;
+        let status = if was_pending && (cancelled || outcome.pending.is_none()) {
+            outcome.pending = None;
+            outcome.error = Some("The handoff was stopped before sending.".into());
+            Status::Cancelled
+        } else {
+            status
+        };
+        let snapshot = engine.store.update_session_preserving_reply(id, |session| {
             let entry = session
                 .queue
                 .iter_mut()
                 .find(|entry| entry.id == entry_id && entry.status == Status::Running)
                 .ok_or("The active delivery is missing.")?;
             entry.status = status;
+            entry.elapsed_ms = outcome.elapsed_ms;
+            entry.resume_started_at = None;
+            if let Some(bindings) = outcome.bindings {
+                entry.bindings = Some(bindings);
+            }
+            entry.last_review = outcome.last_review;
+            entry.pending_handoff = outcome.pending;
+            entry.error = outcome.error.clone();
             let post_id = entry.post_id.clone();
             if entry.decision_route.is_some() {
                 if status == Status::NotSent {
@@ -453,7 +681,7 @@ pub fn finish(app: &AppHandle, engine: &Arc<Engine>, id: &str, entry_id: &str, s
                 decision_runtime::refresh_post(session, &post_id);
                 return Ok(());
             }
-            let not_sent_error = (status == Status::NotSent)
+            let not_sent_error = matches!(status, Status::NotSent | Status::Failed)
                 .then(|| {
                     session
                         .messages
@@ -466,6 +694,7 @@ pub fn finish(app: &AppHandle, engine: &Arc<Engine>, id: &str, entry_id: &str, s
                         .and_then(|reply| reply.error.clone())
                 })
                 .flatten();
+            entry.error = entry.error.clone().or(not_sent_error);
             if let Some(post) = session
                 .messages
                 .iter_mut()
@@ -477,10 +706,13 @@ pub fn finish(app: &AppHandle, engine: &Arc<Engine>, id: &str, entry_id: &str, s
                     _ => "complete",
                 }
                 .into();
-                post.error = not_sent_error;
+                post.error = entry.error.clone();
             }
             Ok(())
         });
+        if was_pending && (status == Status::Cancelled || snapshot.is_err()) {
+            crate::session_changes::abandon(engine, id, entry_id);
+        }
         if let Some(active) = jobs.get_mut(id) {
             active.remove(entry_id);
             if active.is_empty() {

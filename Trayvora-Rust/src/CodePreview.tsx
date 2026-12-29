@@ -37,6 +37,9 @@ export interface CodePreviewProps {
     action: "draft" | "what" | "how",
   ) => void;
   askDisabled?: boolean;
+  review?: boolean;
+  initialLine?: number;
+  onSelection?: (selection:PreviewSelection|null)=>void;
 }
 
 export default function CodePreview({
@@ -44,6 +47,7 @@ export default function CodePreview({
   mode,
   onAsk,
   askDisabled = false,
+  review, initialLine, onSelection,
 }: CodePreviewProps) {
   const container = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<PreviewSelection | null>(null);
@@ -74,6 +78,11 @@ export default function CodePreview({
     setLineNotice("");
     setNavigation(null);
   }, [snapshot.id, mode]);
+
+  useEffect(() => {onSelection?.(selection)},[selection,onSelection]);
+  useEffect(() => {
+    if(initialLine) locate(initialLine);
+  }, [initialLine, snapshot.id, mode]);
 
   function endpoint(node: Node | null, offset: number) {
     const element = node instanceof Element ? node : node?.parentElement;
@@ -169,7 +178,9 @@ export default function CodePreview({
   }
   function goToLine(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const line = Number(lineInput);
+    locate(Number(lineInput));
+  }
+  function locate(line:number) {
     if (!Number.isSafeInteger(line) || line < 1) {
       setLineNotice("Enter a positive line number.");
       return;
@@ -321,7 +332,7 @@ export default function CodePreview({
       className="code-preview"
       aria-label={"Read-only " + mode + " preview of " + snapshot.path}
     >
-      <div className="code-preview-actions">
+      {!review && <div className="code-preview-actions">
         <span className="code-preview-language">
           {snapshot.language || "Plain text"} · Read only
         </span>
@@ -351,7 +362,7 @@ export default function CodePreview({
             How does it work?
           </button>
         </div>
-      </div>
+      </div>}
       <div className="code-preview-navigation">
         <form onSubmit={goToLine} aria-label="Go to file line">
           <label>
@@ -405,13 +416,13 @@ export default function CodePreview({
         {mode === "split" ? (
           <div className="code-preview-split">
             <div className="code-preview-pane">
-              <div className="code-preview-pane-heading">Base</div>
+              <div className="code-preview-pane-heading">{review?"Before":"Base"}</div>
               {snapshot.split.map((row, index) =>
                 code(row.left, index, "left"),
               )}
             </div>
             <div className="code-preview-pane">
-              <div className="code-preview-pane-heading">On disk</div>
+              <div className="code-preview-pane-heading">{review?"After":"On disk"}</div>
               {snapshot.split.map((row, index) =>
                 code(row.right, index, "right"),
               )}

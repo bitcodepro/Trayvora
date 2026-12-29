@@ -19,7 +19,63 @@ pub struct ThreadPage {
     pub threads: Vec<DesktopThread>,
     pub next_cursor: Option<String>,
 }
+/// Use the same App Server transport for local and explicitly linked conversations.
+/// Keep local IDs in the original binding slot so a folder change invalidates them.
+/// An existing CLI session without the transport marker must keep using exec resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppRoute<'a> {
+    Local(Option<&'a str>),
+    Linked(Option<&'a str>),
+}
+
+impl<'a> AppRoute<'a> {
+    pub(crate) fn selected(session: &'a crate::Session) -> Option<Self> {
+        let ids = &session.provider_sessions;
+        if let Some(id) = ids.get("codex-desktop") {
+            return Some(Self::Linked(Some(id)));
+        }
+        if session.desktop_draft {
+            return Some(Self::Linked(None));
+        }
+        match ids.get("codex") {
+            None => Some(Self::Local(None)),
+            Some(id) if ids.get("codex-app") == Some(id) => Some(Self::Local(Some(id))),
+            Some(_) => None,
+        }
+    }
+
+    pub(crate) fn thread(self) -> Option<&'a str> {
+        match self {
+            Self::Local(id) | Self::Linked(id) => id,
+        }
+    }
+
+    pub(crate) fn bind(self, session: &mut crate::Session, id: &str) -> Result<(), String> {
+        if AppRoute::selected(session) != Some(self) || self.thread().is_some_and(|old| old != id) {
+            return Err("The selected Codex chat changed before sending.".into());
+        }
+        let ids = &mut session.provider_sessions;
+        match self {
+            Self::Local(_) => {
+                ids.insert("codex".into(), id.into());
+                ids.insert("codex-app".into(), id.into());
+            }
+            Self::Linked(_) => {
+                ids.insert("codex-desktop".into(), id.into());
+                session.desktop_draft = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_response(event: &Value, id: u64) -> bool {
+    event.get("method").is_none() && event.get("id").and_then(Value::as_u64) == Some(id)
+}
+
 pub struct Client {
+    #[cfg(windows)]
+    _process_job: crate::providers::ProcessJob,
     child: Child,
     input: ChildStdin,
     output: tokio::io::Lines<BufReader<ChildStdout>>,
@@ -46,10 +102,17 @@ impl Client {
         let mut child = command
             .spawn()
             .map_err(|error| format!("Could not start Codex App Server: {error}"))?;
+        #[cfg(windows)]
+        let process_job = crate::providers::ProcessJob::attach(
+            child.id().ok_or("Codex process ID unavailable.")?,
+        )
+        .map_err(|error| format!("Could not isolate the Codex App Server process tree: {error}"))?;
         let input = child.stdin.take().ok_or("Codex input is unavailable.")?;
         let output =
             BufReader::new(child.stdout.take().ok_or("Codex output is unavailable.")?).lines();
         let mut client = Self {
+            #[cfg(windows)]
+            _process_job: process_job,
             child,
             input,
             output,
@@ -98,12 +161,14 @@ impl Client {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let value = self.read().await?;
-                if value.get("id").and_then(Value::as_u64) == Some(id) {
+                if is_response(&value, id) {
                     if let Some(error) = value.get("error") { return Err(format!("Codex rejected {method}: {error}")); }
                     return value.get("result").cloned().ok_or_else(|| "Codex response omitted its result.".into());
                 }
-                // Reject provider permission requests explicitly so the subprocess cannot wait forever.
-                if value.get("id").is_some() && value.get("method").is_some() {
+                // Each direction has its own ID sequence. A concurrent approval must
+                // reach the active turn's handler, where thread and turn IDs are checked.
+                if value.get("id").is_some() && value.get("method").is_some()
+                    && !matches!(method, "turn/start" | "turn/steer") {
                     self.write(json!({"id":value["id"],"error":{"code":-32601,"message":"Use the interactive CLI for approval requests."}})).await?;
                 } else {
                     if self.events.len() >= 1024 { return Err("Codex event queue is full.".into()); }
@@ -111,6 +176,9 @@ impl Client {
                 }
             }
         }).await.map_err(|_| format!("Codex {method} timed out."))?
+    }
+    pub async fn list_models(&mut self) -> Result<Value, String> {
+        self.request("model/list", json!({"limit":100})).await
     }
     pub async fn list_threads(&mut self, cursor: Option<String>) -> Result<ThreadPage, String> {
         let value = self.request("thread/list", json!({"limit":50,"cursor":cursor,"sortKey":"updated_at","sourceKinds":["cli","vscode","appServer","unknown"]})).await?;
@@ -123,7 +191,8 @@ impl Client {
 
     pub async fn resume_with_workspace(&mut self, thread: &str) -> Result<Option<String>, String> {
         let value = self.resume_thread(thread).await?;
-        Ok(reported_workspace(&value, thread))
+        parse_thread_workspace(&value, thread)
+            .map(|workspace| workspace.map(|path| path.to_string_lossy().into_owned()))
     }
 
     async fn resume_thread(&mut self, thread: &str) -> Result<Value, String> {
@@ -134,13 +203,25 @@ impl Client {
         )
         .await
     }
-    pub async fn start_turn(&mut self, thread: &str, text: &str) -> Result<String, String> {
+    pub async fn start_turn(
+        &mut self,
+        thread: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String, String> {
         valid_id(thread)?;
         if text.trim().is_empty() {
             return Err("Enter a message.".into());
         }
-        let input =
+        let mut input =
             json!({"threadId":thread,"input":[{"type":"text","text":text,"text_elements":[]}]});
+        if let Some(model) = model {
+            input["model"] = json!(model);
+        }
+        if let Some(effort) = effort {
+            input["effort"] = json!(effort);
+        }
         let value = self.request("turn/start", input).await?;
         value
             .pointer("/turn/id")
@@ -296,14 +377,16 @@ fn approval_response(method: &str, decision: &str) -> Value {
     json!({"decision":decision})
 }
 
-pub async fn run_turn_on_client(
+pub async fn run_turn_on_client<F: std::future::Future<Output = bool> + Send>(
     mut client: Client,
     thread: &str,
     text: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut steering: tokio::sync::mpsc::Receiver<Steering>,
     emit: impl Fn(crate::providers::ProviderEvent) + Send + Sync,
-    approve: impl Fn(ApprovalRequest) -> tokio::sync::oneshot::Receiver<bool> + Send + Sync,
+    approve: impl Fn(ApprovalRequest) -> F + Send + Sync,
 ) -> Result<crate::providers::ProviderResult, String> {
     use crate::providers::{ProviderEvent, ProviderResult};
 
@@ -315,7 +398,7 @@ pub async fn run_turn_on_client(
             cancelled: true,
         });
     }
-    let turn = client.start_turn(thread, text).await?;
+    let turn = client.start_turn(thread, text, model, effort).await?;
     emit(ProviderEvent {
         details: None,
         kind: "turn-id".into(),
@@ -344,6 +427,8 @@ pub async fn run_turn_on_client(
                 }
             }
             Some(update) = steering.recv() => {
+                // An update may expire in the UI while an approval is being read.
+                if update.ack.is_closed() { continue; }
                 let result = client.steer(thread, &turn, &update.text).await;
                 if result.is_ok() {
                     emit(ProviderEvent { details: None, kind: "steering".into(), text: update.text, session_id: None });
@@ -364,8 +449,7 @@ pub async fn run_turn_on_client(
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => if method == "mcpServer/elicitation/request" { "cancel" } else { negative },
-                                answer = tokio::time::timeout(Duration::from_secs(120), pending) =>
-                                    if matches!(answer, Ok(Ok(true))) { "accept" } else { negative },
+                                answer = pending => if answer { "accept" } else { negative },
                             }
                         } else {
                             negative
@@ -381,6 +465,7 @@ pub async fn run_turn_on_client(
                 let event_turn = params.get("turnId").and_then(Value::as_str)
                     .or_else(||params.pointer("/turn/id").and_then(Value::as_str));
                 if event_turn != Some(turn.as_str()) { continue; }
+                if let Some(usage) = crate::usage::event(&event) { emit(usage); }
                 for detail in crate::agent_activity::parse("codex-desktop", &event) {
                     emit(ProviderEvent::activity(detail, Some(thread.into())));
                 }
@@ -406,7 +491,12 @@ pub async fn run_turn_on_client(
                         return match status {
                             "completed" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:false }),
                             "interrupted" => Ok(ProviderResult { text: answer, session_id:Some(thread.into()),cancelled:true }),
-                            _ => Err(format!("Codex turn ended with status {status}")),
+                            _ => {
+                                let reason = params.pointer("/turn/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("No further details were provided.");
+                                Err(crate::providers::codex_error(&format!("Codex turn ended with status {status}. {reason}")))
+                            },
                         };
                     }
                     _ => continue,
@@ -416,6 +506,88 @@ pub async fn run_turn_on_client(
                 emit(ProviderEvent { details: None, kind:"replace".into(),text:answer.clone(),session_id:Some(thread.into()) });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod app_route_tests {
+    use super::*;
+    use crate::queue::Bindings;
+
+    #[test]
+    fn local_thread_materializes_once_without_invalidating_queued_replies() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = crate::setup_engine(root.path().to_owned()).unwrap();
+        let mut session = engine.store.create_session("Local".into(), None).unwrap();
+        let capture = |s: &crate::Session| {
+            Bindings::capture(s, &crate::Settings::default(), &["codex".to_owned()])
+        };
+        let queued = capture(&session);
+        assert_eq!(AppRoute::selected(&session), Some(AppRoute::Local(None)));
+        let id = uuid::Uuid::new_v4().to_string();
+        AppRoute::Local(None).bind(&mut session, &id).unwrap();
+        engine.store.save_session(&session).unwrap();
+        let mut restored = engine.store.get_session(&session.id).unwrap();
+        let current = capture(&restored);
+        queued.validate(&current).unwrap();
+        assert_eq!(
+            current.audience.routes[0].thread.as_deref(),
+            Some(id.as_str())
+        );
+        assert!(!current.audience.routes[0].linked);
+        assert!(!restored.provider_sessions.contains_key("codex-desktop"));
+        assert_eq!(
+            AppRoute::selected(&restored),
+            Some(AppRoute::Local(Some(&id)))
+        );
+        let other = uuid::Uuid::new_v4().to_string();
+        assert!(AppRoute::Local(None).bind(&mut restored, &other).is_err());
+        assert!(AppRoute::Local(Some(&id))
+            .bind(&mut restored, &other)
+            .is_err());
+        assert_eq!(restored.provider_sessions["codex"], id);
+        restored.desktop_draft = true;
+        assert_eq!(AppRoute::selected(&restored), Some(AppRoute::Linked(None)));
+        assert!(AppRoute::Local(Some(&id)).bind(&mut restored, &id).is_err());
+        AppRoute::Linked(None).bind(&mut restored, &other).unwrap();
+        assert_eq!(
+            AppRoute::selected(&restored),
+            Some(AppRoute::Linked(Some(&other)))
+        );
+        assert!(current.validate(&capture(&restored)).is_err());
+        restored.provider_sessions.remove("codex-desktop");
+        assert_eq!(
+            AppRoute::selected(&restored),
+            Some(AppRoute::Local(Some(&id)))
+        );
+    }
+
+    #[test]
+    fn legacy_exec_is_not_reinterpreted_as_a_local_app_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = crate::setup_engine(root.path().to_owned()).unwrap();
+        let mut session = engine.store.create_session("Legacy".into(), None).unwrap();
+        session
+            .provider_sessions
+            .insert("codex".into(), uuid::Uuid::new_v4().to_string());
+        assert_eq!(AppRoute::selected(&session), None);
+        session
+            .provider_sessions
+            .insert("codex-app".into(), "different".into());
+        assert_eq!(AppRoute::selected(&session), None);
+        session.provider_sessions.remove("codex");
+        assert_eq!(AppRoute::selected(&session), Some(AppRoute::Local(None)));
+    }
+
+    #[test]
+    fn server_requests_can_share_a_numeric_id_with_an_in_flight_client_request() {
+        let approval = json!({"id":7, "method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"t", "turnId":"u", "command":"whoami"}});
+        assert!(!is_response(&approval, 7));
+        assert!(approval_request(&approval, "t", "u").is_some());
+        assert!(approval_request(&approval, "t", "other").is_none());
+        assert!(is_response(&json!({"id":7, "result":{}}), 7));
+        assert!(!is_response(&json!({"id":8, "result":{}}), 7));
     }
 }
 
@@ -581,7 +753,8 @@ impl Client {
         Ok(DesktopThread {
             id: id.into(),
             title: thread["name"].as_str().unwrap_or("New Codex chat").into(),
-            workspace: reported_workspace(&value, id)
+            workspace: parse_thread_workspace(&value, id)?
+                .map(|path| path.to_string_lossy().into_owned())
                 .or_else(|| workspace.to_str().map(str::to_owned)),
         })
     }
@@ -826,15 +999,6 @@ mod mcp_status_tests {
     }
 }
 
-fn reported_workspace(value: &Value, thread: &str) -> Option<String> {
-    let reported = value.get("thread")?;
-    if reported.get("id")?.as_str()? != thread {
-        return None;
-    }
-    let path = reported.get("cwd")?.as_str()?;
-    (path.len() <= 16_384 && Path::new(path).is_absolute()).then(|| path.to_owned())
-}
-
 fn parse_thread_workspace(
     value: &Value,
     expected: &str,
@@ -848,8 +1012,8 @@ fn parse_thread_workspace(
     }
     match thread.get("cwd") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(path)) if !path.is_empty() => {
-            let path = std::path::PathBuf::from(path);
+        Some(Value::String(path)) if !path.is_empty() && path.len() <= 16_384 => {
+            let path = Path::new(path);
             if !path.is_absolute() {
                 return Err("Codex thread workspace is not an absolute directory.".into());
             }
@@ -892,12 +1056,12 @@ mod thread_workspace_tests {
         let path = fixture.path().to_str().unwrap();
         let response = json!({"thread":{"id":"thread","cwd":path}});
         assert_eq!(
-            reported_workspace(&response, "thread").as_deref(),
-            Some(path)
+            parse_thread_workspace(&response, "thread").unwrap(),
+            Some(fixture.path().canonicalize().unwrap())
         );
-        assert_eq!(reported_workspace(&response, "other"), None);
+        assert!(parse_thread_workspace(&response, "other").is_err());
         let relative = json!({"thread":{"id":"thread","cwd":"relative/folder"}});
-        assert_eq!(reported_workspace(&relative, "thread"), None);
+        assert!(parse_thread_workspace(&relative, "thread").is_err());
     }
 
     #[test]

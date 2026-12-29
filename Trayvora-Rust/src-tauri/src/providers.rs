@@ -46,9 +46,46 @@ pub struct ProviderResult {
     pub cancelled: bool,
 }
 
+/// Apply these flags to a *fresh* local invocation in an empty review directory.
+/// The linked App Server thread must never inherit this turn or its permissions.
+/// Reject unsupported options instead of falling back to the selected profile.
+fn review_flags(command: &mut Command) {
+    command.args([
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "-c",
+        "approval_policy=\"never\"",
+        "-c",
+        "project_root_markers=[]",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.shell_tool=false",
+        "-c",
+        "features.unified_exec=false",
+        "-c",
+        "features.multi_agent=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "features.memories=false",
+    ]);
+}
+
 /// Runs an existing authenticated CLI. Arguments and UTF-8 stdin never pass through a shell.
 pub async fn run(
     request: ProviderRequest,
+    isolated: bool,
     mut stop: watch::Receiver<bool>,
     emit: impl Fn(ProviderEvent) + Send + Sync,
 ) -> Result<ProviderResult, String> {
@@ -78,12 +115,21 @@ pub async fn run(
         command.current_dir(workspace);
     }
     command.arg("exec");
+    if isolated {
+        if request.session_id.is_some() {
+            return Err("An isolated review cannot resume an existing Codex chat.".into());
+        }
+        review_flags(&mut command);
+    }
     if let Some(id) = &request.session_id {
         command.args(["resume", id]);
     }
     command.arg("--json");
     if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
         command.args(["--model", model]);
+    }
+    if let Some(effort) = request.effort.as_deref() {
+        command.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
     }
     command.arg("-");
     command
@@ -151,6 +197,7 @@ pub async fn run(
                     text.push_str(answer);
                     emit(ProviderEvent { details: None, kind: "replace".into(), text: text.clone(), session_id: session_id.clone() });
                 }
+                if let Some(usage) = crate::usage::event(&value) { emit(usage); }
                 let details = crate::agent_activity::parse("codex", &value);
                 if details.is_empty() {
                     for summary in activity_summaries(&value) {
@@ -201,16 +248,16 @@ pub async fn run(
     let input_result = writer.await.map_err(|e| e.to_string())?;
     input_result.map_err(|e| format!("Could not send prompt: {e}"))?;
     if let Some(error) = protocol_error {
-        return Err(error);
+        return Err(codex_error(&error));
     }
     let error = errors.await.unwrap_or_default();
     if !status.success() {
-        return Err(format!(
+        return Err(codex_error(&format!(
             "{} exited with {}. {}",
             request.provider,
             status,
             error.trim()
-        ));
+        )));
     }
     if text.is_empty() {
         return Err(format!(
@@ -236,6 +283,26 @@ pub(crate) async fn terminate(child: &mut tokio::process::Child) {
         let _ = command.output().await;
     }
     let _ = child.kill().await;
+}
+
+pub(crate) fn codex_error(message: &str) -> String {
+    let normalized = message.to_ascii_lowercase();
+    if normalized.contains("not inside a trusted directory")
+        || normalized.contains("not a git repository")
+        || normalized.contains("untrusted workspace")
+    {
+        return "Codex cannot run in this folder. Choose a workspace with a trusted Git repository, then retry.".into();
+    }
+    crate::agent_activity::sanitize(message, 2048)
+}
+
+#[test]
+fn legacy_codex_trust_errors_recommend_workspace_selection() {
+    let error =
+        codex_error("Not inside a trusted directory and --skip-git-repo-check was not specified.");
+    assert!(error.contains("Choose a workspace"));
+    assert!(!error.contains("--skip"));
+    assert!(codex_error("Out of quota").contains("Out of quota"));
 }
 
 pub fn native_codex(configured: Option<&str>) -> Result<std::path::PathBuf, String> {
@@ -362,6 +429,7 @@ mod tests {
                 model: None,
                 effort: None,
             },
+            false,
             receiver,
             |_| panic!("No event expected before dispatch"),
         )
@@ -493,5 +561,32 @@ mod activity_tests {
             ),
             vec!["Read · running"]
         );
+    }
+}
+
+#[cfg(test)]
+mod restricted_review_tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_codex_cannot_inherit_a_user_config_or_write_sandbox() {
+        let mut cmd = Command::new("codex");
+        review_flags(&mut cmd);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|a| a == ["--sandbox", "read-only"]));
+        for flag in [
+            "--ephemeral",
+            "--ignore-user-config",
+            "mcp_servers={}",
+            "features.apps=false",
+            "features.shell_tool=false",
+            "features.plugins=false",
+        ] {
+            assert!(args.iter().any(|a| a == flag));
+        }
     }
 }

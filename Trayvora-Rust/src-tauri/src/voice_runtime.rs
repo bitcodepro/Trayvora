@@ -1,13 +1,15 @@
 use crate::{
-    begin_recording_for, configured_shortcuts, current_settings, decision_runtime,
-    finish_recording_for, lock, openai_questions, queue, queue_runtime, shortcut_event,
-    show_workspace,
+    begin_recording_for, configured_shortcuts, current_settings, finish_recording_for, lock,
+    openai_questions, queue, queue_runtime, shortcut_event, show_workspace,
     voice_routes::{Completion, Mode, Route, Source, StartAction, VoiceRoutes},
     AppState, CaptureSource, Engine, Session, Settings,
 };
 use serde::Serialize;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
@@ -16,16 +18,18 @@ use tauri::{
 use tokio::sync::watch;
 
 const REVIEW: &str = "voice-review";
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     room: String,
     recipient: String,
     voice_mode: bool,
+    delivery: crate::collaboration::Delivery,
 }
 #[derive(Default)]
 pub(crate) struct Runtime {
     routes: Mutex<VoiceRoutes>,
     target: Mutex<Option<Target>>,
+    selection: AtomicU64,
     review: Mutex<Option<String>>,
     external: Mutex<Option<(String, Option<crate::external_dictation::Target>)>>,
     capture_gate: tokio::sync::Mutex<()>,
@@ -53,6 +57,7 @@ pub(crate) fn set_voice_target(
     id: Option<String>,
     recipient: String,
     voice_mode: Option<bool>,
+    delivery: Option<crate::collaboration::Delivery>,
 ) -> Result<(), String> {
     require_window(&window, "main")?;
     if !matches!(recipient.as_str(), "codex" | "claude" | "both") {
@@ -74,11 +79,21 @@ pub(crate) fn set_voice_target(
         }
         audio.reply_room = None;
     }
-    *target = id.map(|room| Target {
+    let mut delivery = delivery.unwrap_or_default();
+    delivery.plan_id = None;
+    let selected = id.map(|room| Target {
         room,
         recipient,
         voice_mode,
+        delivery,
     });
+    if *target != selected {
+        *target = selected;
+        engine
+            .voice_runtime
+            .selection
+            .fetch_add(1, Ordering::AcqRel);
+    }
     Ok(())
 }
 
@@ -127,17 +142,41 @@ pub(crate) fn route(
     session: &Session,
     settings: &Settings,
     recipient: &str,
+    delivery: &crate::collaboration::Delivery,
 ) -> Result<Route, String> {
-    let agents = if recipient == "both" {
-        vec!["codex".into(), "claude".into()]
-    } else {
-        vec![recipient.into()]
-    };
-    let audience = decision_runtime::capture(session, settings, &agents);
+    use sha2::{Digest, Sha256};
+    let mut delivery = delivery.clone();
+    // A typed draft's preview hashes its own text. Voice has a separate snapshot.
+    delivery.plan_id = None;
+    let plan = crate::collaboration::plan(recipient, Some(delivery.clone()))?;
+    let mut agents = Vec::new();
+    for step in plan.initial.iter().chain(&plan.follow) {
+        let agent = step.agent.id().to_owned();
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    // The transcript is not available at microphone start. Pin a potential
+    // phrase-based reviewer as well, so inference cannot pick up a changed chat.
+    if delivery.reply_only() && !delivery.explicit && recipient != "both" {
+        agents.push(
+            if recipient == "claude" {
+                "codex"
+            } else {
+                "claude"
+            }
+            .into(),
+        );
+    }
+    let bindings = queue::Bindings::capture(session, settings, &agents);
+    let key = serde_json::to_vec(&(bindings, settings.follow_active_ide))
+        .map_err(|error| error.to_string())?;
     let route = Route {
         room: session.id.clone(),
         recipient: recipient.into(),
-        generation: serde_json::to_string(&audience).map_err(|error| error.to_string())?,
+        generation: format!("{:x}", Sha256::digest(key)),
+        delivery,
+        selection: 0,
     };
     route.validate()?;
     Ok(route)
@@ -152,29 +191,33 @@ async fn capture_route(engine: &Engine, mode: Mode) -> Result<Option<Route>, Str
     current_route(engine)
 }
 
+fn selected(engine: &Engine) -> Result<(Option<Target>, u64), String> {
+    let target = lock(&engine.voice_runtime.target)?;
+    Ok((
+        target.clone(),
+        engine.voice_runtime.selection.load(Ordering::Acquire),
+    ))
+}
+
 fn current_route(engine: &Engine) -> Result<Option<Route>, String> {
-    let Some(Target {
-        room: id,
-        recipient,
-        ..
-    }) = lock(&engine.voice_runtime.target)?.clone()
-    else {
+    let (target, selection) = selected(engine)?;
+    let Some(target) = target else {
         return Ok(None);
     };
     let _settings = lock(&engine.route_settings)?;
-    route(
-        &engine.store.get_session(&id)?,
+    let mut route = route(
+        &engine.store.get_session(&target.room)?,
         &current_settings(engine)?,
-        &recipient,
-    )
-    .map(Some)
+        &target.recipient,
+        &target.delivery,
+    )?;
+    route.selection = selection;
+    Ok(Some(route))
 }
 
 fn ide_route(engine: &Engine, ide: crate::ide_bridge::Target) -> Result<Route, String> {
     use crate::ide_bridge::Agent;
-    let active = lock(&engine.voice_runtime.target)?
-        .as_ref()
-        .map(|target| target.room.clone());
+    let (active, selection) = selected(engine)?;
     let _guard = lock(&engine.route_settings)?;
     let settings = current_settings(engine)?;
     let (key, recipient) = match ide.agent {
@@ -182,7 +225,7 @@ fn ide_route(engine: &Engine, ide: crate::ide_bridge::Target) -> Result<Route, S
         Agent::Claude => ("claude", "claude"),
     };
     let id = ide.id.to_string();
-    let mut matches = engine
+    let matches = engine
         .store
         .list_sessions()?
         .into_iter()
@@ -193,23 +236,131 @@ fn ide_route(engine: &Engine, ide: crate::ide_bridge::Target) -> Result<Route, S
                 .is_some_and(|value| value.eq_ignore_ascii_case(&id))
         })
         .collect::<Vec<_>>();
-    if let Some(session) = matches
+    let session = matches
         .iter()
-        .find(|session| Some(&session.id) == active.as_ref())
-    {
-        return route(session, &settings, recipient);
+        .find(|s| active.as_ref().is_some_and(|t| t.room == s.id))
+        .or_else(|| {
+            if matches.len() == 1 {
+                matches.first()
+            } else {
+                None
+            }
+        })
+        .ok_or(
+            "Link the exact IDE chat in a single Trayvora discussion before sending voice input.",
+        )?;
+    if let Some(target) = active.filter(|t| t.room == session.id && t.recipient == recipient) {
+        let mut pinned = route(session, &settings, recipient, &target.delivery)?;
+        pinned.selection = selection;
+        return Ok(pinned);
     }
-    if matches.len() != 1 {
-        return Err(
-            "Link the exact IDE chat in a single Trayvora discussion before sending voice input."
-                .into(),
-        );
-    }
+    // Following an external IDE thread must not import a different discussion's workflow.
     route(
-        &matches.pop().expect("single matched discussion"),
+        session,
         &settings,
         recipient,
+        &crate::collaboration::Delivery {
+            explicit: true,
+            ..Default::default()
+        },
     )
+}
+
+fn voice_entry(
+    pinned: &Route,
+    text: String,
+    infer: impl FnOnce() -> Option<crate::collaboration::Next>,
+) -> Result<queue::Entry, String> {
+    let delivery = if pinned.recipient == "both" {
+        pinned.delivery.clone()
+    } else {
+        pinned.delivery.clone().with_phrase(infer)
+    };
+    let mut entry = queue::Entry::new(pinned.recipient.clone(), text, vec![], delivery)?;
+    // After a durable commit, changing the visible discussion must not invalidate
+    // an otherwise correct queued turn. Bindings and models remain pinned.
+    entry.voice_route = Some(Route {
+        selection: 0,
+        ..pinned.clone()
+    });
+    Ok(entry)
+}
+
+fn store_transcript(
+    session: &mut Session,
+    pinned: &Route,
+    text: &str,
+    reason: &str,
+) -> Result<(), String> {
+    if pinned.room != session.id {
+        return Err("The original voice discussion is no longer available.".into());
+    }
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err("No recoverable transcript.".into());
+    }
+    // NotSent has no scheduler reservation and requires an explicit Restore
+    // draft. In particular, neither a typed draft nor its attachments are consumed.
+    let mut entry = queue::Entry::new(
+        pinned.recipient.clone(),
+        text.into(),
+        vec![],
+        pinned.delivery.clone(),
+    )
+    .or_else(|_| {
+        queue::Entry::new(
+            pinned.recipient.clone(),
+            text.into(),
+            vec![],
+            crate::collaboration::Delivery {
+                explicit: true,
+                ..Default::default()
+            },
+        )
+    })?;
+    entry.status = queue::Status::NotSent;
+    entry.error = Some(reason.into());
+    let mut message = crate::message("user", &entry.recipient, text.into(), "not-sent");
+    message.id = entry.post_id.clone();
+    message.delivery_id = Some(entry.id.clone());
+    message.error = entry.error.clone();
+    session.messages.push(message);
+    session.queue.push(entry);
+    session.updated_at = crate::storage::now();
+    Ok(())
+}
+
+/// Failure does not insert text into the current composer or revive a deleted room.
+fn preserve_transcript(
+    app: &AppHandle,
+    engine: &Engine,
+    pinned: Option<&Route>,
+    text: &str,
+    error: &str,
+) -> String {
+    if text.trim().is_empty() {
+        return error.into();
+    }
+    let reason = format!("Voice message not sent. {error}");
+    if let Some(original) = pinned {
+        if let Ok((saved, ())) = engine
+            .store
+            .update_session_preserving_reply(&original.room, |s| {
+                store_transcript(s, original, text, &reason)
+            })
+        {
+            crate::publish_session(app, &saved);
+            return format!("{reason} Use Restore draft in the original discussion.");
+        }
+    }
+    show_workspace(app);
+    let _ = app.emit_to(
+        "main",
+        "voice-transcript-recovery",
+        serde_json::json!({
+            "text":text,"reason":reason,"room":pinned.map(|p|p.room.as_str())
+        }),
+    );
+    reason
 }
 
 fn deliver(
@@ -220,12 +371,19 @@ fn deliver(
 ) -> Result<(), String> {
     let settings_guard = lock(&engine.route_settings)?;
     let settings = current_settings(engine)?;
-    let mut entry = queue::Entry::new(pinned.recipient.clone(), text, vec![], Default::default())?;
-    entry.voice_route = Some(pinned.clone());
+    let entry = voice_entry(pinned, text.clone(), || {
+        crate::key_phrases::detect(&engine.data_root, &pinned.recipient, text.trim())
+    })?;
     let entry_id = entry.id.clone();
     let result = queue_runtime::enqueue_checked(app, engine, &pinned.room, entry, |session| {
-        if route(session, &settings, &pinned.recipient)? != *pinned {
-            return Err("The voice discussion or agent route changed. Record again.".into());
+        let mut actual = route(session, &settings, &pinned.recipient, &pinned.delivery)?;
+        if pinned.selection != 0 {
+            actual.selection = engine.voice_runtime.selection.load(Ordering::Acquire);
+        }
+        if actual != *pinned {
+            return Err(
+                "The voice discussion, selected agent, or plan changed before sending.".into(),
+            );
         }
         Ok(())
     });
@@ -313,7 +471,7 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
         .capture_gate
         .try_lock()
         .map_err(|_| "An audio action is already starting or processing.")?;
-    let directed = matches!(mode, Mode::AutoSend | Mode::Review);
+    let directed = matches!(mode, Mode::AutoSend | Mode::Review | Mode::Dictate);
     let source = if mode == Mode::System {
         Source::SystemLoopback
     } else {
@@ -392,17 +550,49 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
             } else {
                 None
             };
-            let result = lock(&engine.voice_runtime.routes)?.complete(
-                &capture_id,
-                &text,
-                current.as_ref(),
-                now(),
-            )?;
+            let (captured, result) = {
+                let mut routes = lock(&engine.voice_runtime.routes)?;
+                if routes.active_id() != Some(&capture_id) {
+                    return Ok(());
+                }
+                let pinned = routes.captured_route(&capture_id);
+                let completed = routes.complete(&capture_id, &text, current.as_ref(), now());
+                (pinned, completed)
+            };
+            let result = match result {
+                Ok(done) => done,
+                Err(error) if directed => {
+                    return Err(preserve_transcript(
+                        app,
+                        engine,
+                        captured.as_ref(),
+                        &text,
+                        &error,
+                    ))
+                }
+                Err(error) => return Err(error),
+            };
             match result {
                 Completion::Composer { text } => {
                     show_workspace(app);
-                    shortcut_event(app, "finished", Some(text));
-                    Ok(())
+                    app.emit_to(
+                        "main",
+                        "voice-shortcut",
+                        serde_json::json!({
+                            "phase":"finished", "text":text,"discussion":true,
+                            "room":captured.as_ref().map(|p|p.room.as_str()),
+                            "recipient":captured.as_ref().map(|p|p.recipient.as_str())
+                        }),
+                    )
+                    .map_err(|error| {
+                        preserve_transcript(
+                            app,
+                            engine,
+                            captured.as_ref(),
+                            &text,
+                            &error.to_string(),
+                        )
+                    })
                 }
                 Completion::External { text, codex_only } => {
                     let target = lock(&engine.voice_runtime.external)?
@@ -428,8 +618,12 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
                     }
                     Ok(())
                 }
-                Completion::Send { route, text } => deliver(app, engine, &route, text),
-                Completion::Review { token, .. } => present_review(app, engine, token),
+                Completion::Send { route, text } => deliver(app, engine, &route, text.clone())
+                    .map_err(|error| preserve_transcript(app, engine, Some(&route), &text, &error)),
+                Completion::Review {
+                    token, text, route, ..
+                } => present_review(app, engine, token)
+                    .map_err(|error| preserve_transcript(app, engine, Some(&route), &text, &error)),
                 Completion::Quick { text } => {
                     question(app, engine, openai_questions::Mode::Short, text).await
                 }
@@ -543,7 +737,14 @@ pub(crate) fn get_voice_review(
     Ok(Some(ReviewView {
         id,
         text,
-        target_label: format!("{recipient} · {title}"),
+        target_label: match route.delivery.next {
+            crate::collaboration::Next::Relay => format!("{recipient} → review · {title}"),
+            crate::collaboration::Next::Discuss => format!("{recipient} → discussion · {title}"),
+            crate::collaboration::Next::Reply if route.delivery.verify_latest => {
+                format!("{recipient} · verify patch · {title}")
+            }
+            _ => format!("{recipient} · {title}"),
+        },
         send_shortcut: configured_shortcuts(&engine)?.send_review,
         theme: settings["theme"].clone(),
         appearance: settings["appearance"].clone(),
@@ -559,22 +760,38 @@ pub(crate) fn send_voice_review(
     text: String,
 ) -> Result<(), String> {
     require_window(&window, REVIEW)?;
-    let current = current_route(&engine)?
-        .ok_or("The voice discussion changed. Discard this review and record again.")?;
+    let current = current_route(&engine).ok().flatten();
     let mut token = lock(&engine.voice_runtime.review)?;
     if token.as_deref() != Some(id.as_str()) {
         return Err("This voice review is no longer active.".into());
     }
-    lock(&engine.voice_runtime.routes)?.commit_review(
-        &id,
-        &text,
-        &current,
-        now(),
-        |route, text| deliver(&app, engine.inner(), &route, text),
-    )?;
+    let mut routes = lock(&engine.voice_runtime.routes)?;
+    let captured = match routes.review_payload(&id, now()) {
+        Some(Completion::Review { route, .. }) => Some(route),
+        _ => None,
+    };
+    if text.trim().is_empty()
+        || text.len() > crate::voice_routes::MAX_TEXT_BYTES
+        || text.contains('\0')
+    {
+        return Err("Enter a non-empty review within the voice text limit.".into());
+    }
+    let sent = match current {
+        Some(current) => routes.commit_review(&id, &text, &current, now(), |route, text| {
+            deliver(&app, engine.inner(), &route, text)
+        }),
+        None => Err("The selected discussion changed before sending.".into()),
+    };
+    routes.dismiss_review(&id);
     *token = None;
+    drop(routes);
+    drop(token);
     let _ = window.hide();
-    Ok(())
+    sent.map_err(|error| {
+        let reason = preserve_transcript(&app, &engine, captured.as_ref(), &text, &error);
+        shortcut_event(&app, "error", Some(reason.clone()));
+        reason
+    })
 }
 
 #[tauri::command]
@@ -607,5 +824,138 @@ pub(crate) fn submit_shortcut(app: &AppHandle) {
         .is_some_and(|window| window.is_visible().unwrap_or(false))
     {
         let _ = app.emit_to(REVIEW, "voice-review-send", ());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collaboration::{Delivery, Next, ReviewMode};
+
+    fn room() -> Session {
+        serde_json::from_value(serde_json::json!({
+            "id":"a","title":"First","updatedAt":0,"workspace":"project",
+            "claudeBinding":{"profile":"test-profile","workspace":"project","title":"Test","threadId":"reviewer"}
+        })).unwrap()
+    }
+
+    #[test]
+    fn voice_plan_includes_both_chats_and_settings_and_does_not_import_a_draft_stamp() {
+        let settings = Settings::default();
+        let mut session = room();
+        let delivery = Delivery {
+            next: Next::Discuss,
+            rounds: Some(2),
+            pause_before_handoff: true,
+            review_mode: ReviewMode::Independent,
+            plan_id: Some("typed input".into()),
+            ..Default::default()
+        };
+        let mut pinned = route(&session, &settings, "codex", &delivery).unwrap();
+        pinned.selection = 12;
+        let item = voice_entry(&pinned, "hello".into(), || panic!("explicit discussion")).unwrap();
+        assert_eq!(item.touches, ["codex", "claude"]);
+        assert_eq!(item.delivery.rounds, Some(2));
+        assert!(item.delivery.pause_before_handoff);
+        assert_eq!(item.delivery.review_mode, ReviewMode::Independent);
+        assert!(item.delivery.plan_id.is_none());
+        let committed = item.voice_route.unwrap();
+        assert_eq!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+        session.claude_effort = Some("low".into());
+        assert_ne!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+        session.claude_effort = None;
+        session.codex_model = Some("test-model".into());
+        assert_ne!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+        session.codex_model = None;
+        session.shared_brief = Some("new instructions".into());
+        assert_ne!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+        session.shared_brief = None;
+        session.workspace = Some("another".into());
+        assert_ne!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+        session.workspace = Some("project".into());
+        session.claude_binding.as_mut().unwrap().thread_id = "another".into();
+        assert_ne!(
+            committed,
+            route(&session, &settings, "codex", &delivery).unwrap()
+        );
+    }
+
+    #[test]
+    fn voice_uses_shared_phrase_logic_unless_the_user_made_an_explicit_choice() {
+        let session = room();
+        let mut pinned = route(
+            &session,
+            &Settings::default(),
+            "codex",
+            &Delivery::default(),
+        )
+        .unwrap();
+        let item = voice_entry(&pinned, "ask Claude".into(), || Some(Next::Relay)).unwrap();
+        assert_eq!(item.delivery.next, Next::Relay);
+        pinned.delivery.explicit = true;
+        let item = voice_entry(&pinned, "ask Claude".into(), || {
+            panic!("explicit direct route")
+        })
+        .unwrap();
+        assert_eq!(item.touches, ["codex"]);
+    }
+
+    #[test]
+    fn failed_voice_delivery_is_a_recoverable_record_not_a_runnable_turn() {
+        let mut session = room();
+        let pinned = route(
+            &session,
+            &Settings::default(),
+            "codex",
+            &Delivery {
+                next: Next::Relay,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.draft = Some(queue::Draft {
+            text: "my typed message".into(),
+            recipient: "claude".into(),
+            delivery: Default::default(),
+            attachment_ids: vec!["attachment".into()],
+        });
+        store_transcript(
+            &mut session,
+            &pinned,
+            "voice message",
+            "destination changed",
+        )
+        .unwrap();
+        let recovered: Session =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        let draft = recovered.draft.as_ref().unwrap();
+        assert_eq!(draft.text, "my typed message");
+        assert_eq!(draft.attachment_ids, ["attachment"]);
+        assert_eq!(draft.recipient, "claude");
+        assert!(queue::select_ready(&recovered.queue, &[]).is_empty());
+        assert_eq!(recovered.queue[0].status, queue::Status::NotSent);
+        assert_eq!(recovered.messages[0].status, "not-sent");
+        let restore = queue::Draft::from(&recovered.queue[0]);
+        assert_eq!(restore.text, "voice message");
+        assert_eq!(restore.delivery.next, Next::Relay);
+        assert_eq!(restore.recipient, "codex");
+        session.id = "other".into();
+        assert!(store_transcript(&mut session, &pinned, "private", "stale").is_err());
+        assert_eq!(session.messages.len(), 1);
     }
 }

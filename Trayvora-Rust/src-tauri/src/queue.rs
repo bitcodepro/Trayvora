@@ -30,7 +30,11 @@ impl Draft {
     pub(crate) fn consume(&mut self, entry: &Entry) {
         if self.text.trim() == entry.text {
             self.text.clear();
-            self.attachment_ids.retain(|id| !entry.attachment_ids.contains(id));
+            if self.delivery.verify_entry_id.is_some() {
+                self.delivery = Delivery::default();
+            }
+            self.attachment_ids
+                .retain(|id| !entry.attachment_ids.contains(id));
         }
     }
 }
@@ -40,9 +44,218 @@ impl From<&Entry> for Draft {
         Self {
             text: entry.text.clone(),
             recipient: entry.recipient.clone(),
-            delivery: entry.delivery.clone(),
+            // A restored draft must obtain a fresh preview stamp before its next send.
+            delivery: Delivery {
+                plan_id: None,
+                ..entry.delivery.clone()
+            },
             attachment_ids: entry.attachment_ids.clone(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Participant {
+    pub agent: String,
+    pub chat: Option<String>,
+    pub linked: bool,
+    pub profile: Option<String>,
+    pub workspace: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: String,
+}
+
+/// Immutable route constraints captured when the user queues a request.
+/// A new thread may be bound once, but an existing one must never be replaced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bindings {
+    pub audience: crate::decisions::Audience,
+    pub brief: Option<String>,
+    pub models: Vec<(Option<String>, Option<String>)>,
+    pub workspace: Option<String>,
+}
+
+impl Bindings {
+    pub fn capture(
+        session: &crate::Session,
+        settings: &crate::Settings,
+        agents: &[String],
+    ) -> Self {
+        let audience = crate::decision_runtime::capture(session, settings, agents);
+        let models = agents
+            .iter()
+            .map(|agent| match agent.as_str() {
+                "claude" => (session.claude_model.clone(), session.claude_effort.clone()),
+                _ => (session.codex_model.clone(), session.codex_effort.clone()),
+            })
+            .collect();
+        Self {
+            audience,
+            models,
+            brief: session.shared_brief.clone(),
+            workspace: session.effective_workspace().map(str::to_owned),
+        }
+    }
+
+    pub fn validate(&self, current: &Self) -> Result<(), String> {
+        let changed = |name: &str| {
+            format!("The {name} changed after this request was prepared. Review the route and send again.")
+        };
+        if self.brief != current.brief {
+            return Err(changed("shared brief"));
+        }
+        if self.workspace != current.workspace {
+            return Err(changed("workspace"));
+        }
+        if self.models != current.models {
+            return Err(changed("model or reasoning level"));
+        }
+        if self.audience.routes.len() != current.audience.routes.len() {
+            return Err(changed("recipient list"));
+        }
+        for (saved, actual) in self.audience.routes.iter().zip(&current.audience.routes) {
+            if saved.workspace != actual.workspace {
+                return Err(changed("agent workspace"));
+            }
+            if saved.profile != actual.profile || saved.executable != actual.executable {
+                return Err(changed("agent profile or executable"));
+            }
+            if saved.agent != actual.agent
+                || saved.binding != actual.binding
+                || saved.linked != actual.linked
+                || saved.thread.is_some() && saved.thread != actual.thread
+            {
+                return Err(changed("selected chat"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn participant(
+        &self,
+        agent: &str,
+        isolated: bool,
+        fallback: &std::path::Path,
+    ) -> Option<Participant> {
+        let (route, model) = self
+            .audience
+            .routes
+            .iter()
+            .zip(&self.models)
+            .find(|(r, _)| r.agent == agent)?;
+        let permissions = match (isolated, agent) {
+            (true, "claude") => "Fresh Claude review, built-in and MCP tools denied",
+            (true, _) => "Ephemeral Codex CLI, read-only sandbox without user configuration",
+            (false, _) => "Existing agent permissions, including configured tools",
+        };
+        let folder = if isolated {
+            "Temporary review folder".into()
+        } else {
+            route
+                .workspace
+                .clone()
+                .unwrap_or_else(|| fallback.to_string_lossy().into_owned())
+        };
+        Some(Participant {
+            agent: route.agent.clone(),
+            chat: if isolated { None } else { route.thread.clone() },
+            linked: !isolated && route.linked,
+            profile: route.profile.clone(),
+            workspace: folder,
+            model: model.0.clone(),
+            effort: model.1.clone(),
+            permissions: permissions.into(),
+        })
+    }
+
+    pub fn workspace_conflict(
+        &self,
+        fallback: &std::path::Path,
+        recipient: &str,
+        delivery: &Delivery,
+    ) -> Result<bool, String> {
+        let local = self
+            .workspace
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or(fallback);
+        let plan = collaboration::plan(recipient, Some(delivery.clone()))?;
+        // A restricted reviewer never resumes the selected chat or uses that
+        // chat's folder, even if a normal review by the same agent preceded it.
+        let conflict = self.audience.routes.iter().any(|route| {
+            plan.initial
+                .iter()
+                .chain(&plan.follow)
+                .any(|step| step.agent.id() == route.agent && !step.isolated(delivery))
+                && route
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|path| !same_workspace(local, std::path::Path::new(path)))
+        });
+        Ok(conflict)
+    }
+}
+
+pub fn same_workspace(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Ok(a), Ok(b)) = (left.canonicalize(), right.canonicalize()) else {
+        return false;
+    };
+    a == b || cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingHandoff {
+    pub from: String,
+    pub to: String,
+    pub step: usize,
+    pub kind: collaboration::StepKind,
+    pub reason: String,
+    pub task: String,
+    pub answer: String,
+    pub brief: Option<String>,
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub participant: Option<Participant>,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+impl PendingHandoff {
+    pub fn validate(&self, plan: &collaboration::Plan) -> Result<(), String> {
+        let valid = self.step.checked_sub(2).and_then(|i| {
+            let previous = plan.initial.iter().chain(&plan.follow).nth(i)?;
+            let next = plan.follow.get(i)?;
+            Some(
+                previous.agent.id() == self.from
+                    && next.agent.id() == self.to
+                    && next.kind == self.kind,
+            )
+        });
+        if plan.initial.len() != 1 || valid != Some(true) {
+            return Err("This handoff no longer matches the original route.".into());
+        }
+        Ok(())
+    }
+
+    pub fn resume(&self, plan: &mut collaboration::Plan) -> Result<(), String> {
+        self.validate(plan)?;
+        if !self.approved {
+            return Err("Review the handoff before continuing.".into());
+        }
+        // Never repeat an already completed turn, even after a restart.
+        let next = plan.follow[self.step - 2];
+        plan.follow.drain(..self.step - 1);
+        plan.initial = vec![next];
+        Ok(())
     }
 }
 
@@ -65,6 +278,18 @@ pub struct Entry {
     pub decision_route: Option<crate::decisions::Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_route: Option<crate::voice_routes::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<Bindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_handoff: Option<PendingHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review: Option<String>,
 }
 
 impl Entry {
@@ -78,6 +303,7 @@ impl Entry {
             return Err("Enter a message up to 256 KB.".into());
         }
         let plan = collaboration::plan(&recipient, Some(delivery.clone()))?;
+        delivery.check_task(&text)?;
         let mut touches = Vec::new();
         for step in plan.initial.iter().chain(plan.follow.iter()) {
             let agent = step.agent.id().to_string();
@@ -96,6 +322,12 @@ impl Entry {
             touches,
             decision_route: None,
             voice_route: None,
+            bindings: None,
+            pending_handoff: None,
+            elapsed_ms: 0,
+            resume_started_at: None,
+            last_review: None,
+            error: None,
         })
     }
 
@@ -103,6 +335,13 @@ impl Entry {
         Uuid::parse_str(&self.id).map_err(|_| "Invalid queued request ID.")?;
         Uuid::parse_str(&self.post_id).map_err(|_| "Invalid queued message ID.")?;
         let plan = collaboration::plan(&self.recipient, Some(self.delivery.clone()))?;
+        if let Some(pending) = &self.pending_handoff {
+            pending.validate(&plan)?;
+            if self.bindings.is_none() {
+                return Err("The original handoff bindings are missing.".into());
+            }
+        }
+        self.delivery.check_task(&self.text)?;
         let mut expected = Vec::new();
         for step in plan.initial.iter().chain(plan.follow.iter()) {
             let agent = step.agent.id().to_string();
@@ -139,7 +378,11 @@ pub fn select_ready(entries: &[Entry], busy_agents: &[String]) -> Vec<usize> {
         }
         let valid = entry.validate().is_ok();
         let blocked = entry.touches.iter().any(|agent| occupied.contains(agent));
-        if valid && entry.status == Status::Queued && !blocked {
+        let released = entry
+            .pending_handoff
+            .as_ref()
+            .is_none_or(|pending| pending.approved);
+        if valid && entry.status == Status::Queued && !blocked && released {
             selected.push(index);
         }
         // Running and uncertain deliveries block their original lanes until
@@ -160,6 +403,7 @@ pub fn recover_interrupted(entries: &mut [Entry]) -> bool {
     for entry in entries {
         if entry.status == Status::Running {
             entry.status = Status::Unconfirmed;
+            entry.resume_started_at = None;
             changed = true;
         }
     }
@@ -203,6 +447,121 @@ mod tests {
         entries[0].touches = vec!["claude".into()];
         assert!(entries[0].validate().is_err());
         assert!(select_ready(&entries, &[]).is_empty());
+    }
+
+    #[test]
+    fn paused_handoff_survives_restart_and_starts_at_reviewer_not_the_lead() {
+        let delivery: Delivery =
+            serde_json::from_str(r#"{"next":"discuss","pauseBeforeHandoff":true}"#).unwrap();
+        let mut held =
+            Entry::new("codex".into(), "question".into(), vec![], delivery.clone()).unwrap();
+        held.bindings = Some(Bindings {
+            audience: crate::decisions::Audience { routes: vec![] },
+            brief: None,
+            models: vec![],
+            workspace: None,
+        });
+        held.pending_handoff = Some(PendingHandoff {
+            from: "codex".into(),
+            to: "claude".into(),
+            step: 2,
+            kind: collaboration::StepKind::Review,
+            reason: "pause".into(),
+            task: held.text.clone(),
+            answer: "done".into(),
+            brief: None,
+            patch: None,
+            revision: None,
+            participant: None,
+            approved: false,
+        });
+        let mut entries: Vec<Entry> =
+            serde_json::from_str(&serde_json::to_string(&[held, entry("codex")]).unwrap()).unwrap();
+        assert!(!recover_interrupted(&mut entries));
+        assert!(select_ready(&entries, &[]).is_empty());
+        entries[0].pending_handoff.as_mut().unwrap().approved = true;
+        assert_eq!(select_ready(&entries, &[]), [0]);
+        let mut plan = collaboration::plan("codex", Some(delivery)).unwrap();
+        entries[0]
+            .pending_handoff
+            .as_ref()
+            .unwrap()
+            .resume(&mut plan)
+            .unwrap();
+        assert_eq!(plan.initial[0].agent.id(), "claude");
+        assert_eq!(plan.follow.len(), 1);
+        assert_eq!(plan.follow[0].kind, collaboration::StepKind::Final);
+        entries[0].pending_handoff.as_mut().unwrap().step = 0;
+        assert!(entries[0].validate().is_err());
+    }
+
+    #[test]
+    fn bindings_only_materialize_a_new_thread_under_the_same_identity() {
+        let route = crate::decisions::Route {
+            agent: "claude".into(),
+            binding: "generation".into(),
+            profile: None,
+            thread: None,
+            linked: false,
+            workspace: None,
+            executable: None,
+        };
+        let saved = Bindings {
+            audience: crate::decisions::Audience {
+                routes: vec![route],
+            },
+            brief: None,
+            models: vec![(None, None)],
+            workspace: None,
+        };
+        let mut current = saved.clone();
+        current.audience.routes[0].thread = Some("new chat".into());
+        assert!(saved.validate(&current).is_ok());
+        assert!(current.validate(&saved).is_err());
+        current.models[0].1 = Some("high".into());
+        assert!(saved.validate(&current).unwrap_err().contains("reasoning"));
+        current.models = saved.models.clone();
+        current.brief = Some("new brief".into());
+        assert!(saved.validate(&current).unwrap_err().contains("brief"));
+        current.brief = None;
+        current.audience.routes[0].profile = Some("other".into());
+        assert!(saved.validate(&current).unwrap_err().contains("profile"));
+    }
+
+    #[test]
+    fn permissions_and_workspace_conflict_are_checked_per_step() {
+        let route = crate::decisions::Route {
+            agent: "claude".into(),
+            binding: "generation".into(),
+            profile: None,
+            thread: Some("existing".into()),
+            linked: true,
+            workspace: Some("other".into()),
+            executable: None,
+        };
+        let binding = Bindings {
+            audience: crate::decisions::Audience {
+                routes: vec![route],
+            },
+            brief: None,
+            models: vec![(None, None)],
+            workspace: Some("selected".into()),
+        };
+        let path = std::path::Path::new("fallback");
+        let mut d = Delivery {
+            next: collaboration::Next::Discuss,
+            verify_latest: true,
+            ..Default::default()
+        };
+        assert!(binding.workspace_conflict(path, "codex", &d).unwrap());
+        let standard = binding.participant("claude", false, path).unwrap();
+        assert_eq!(standard.workspace, "other");
+        assert_eq!(standard.chat.as_deref(), Some("existing"));
+        let restricted = binding.participant("claude", true, path).unwrap();
+        assert!(!restricted.linked && restricted.chat.is_none());
+        assert_ne!(standard.permissions, restricted.permissions);
+        d.review_mode = collaboration::ReviewMode::Independent;
+        assert!(!binding.workspace_conflict(path, "codex", &d).unwrap());
     }
 
     #[test]

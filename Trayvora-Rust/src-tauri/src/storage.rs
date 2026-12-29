@@ -8,6 +8,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "history_search.rs"]
+mod history_search;
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -18,6 +21,8 @@ pub fn now() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::Usage>,
     pub id: String,
     pub role: String,
     pub agent: String,
@@ -57,6 +62,10 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub workspace: Option<String>,
+    // Last resolved folder default is only a binding stamp. Always recompute it
+    // on read so moves and inherited changes never become explicit overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_workspace: Option<String>,
     #[serde(default)]
     pub explorer_folders: Vec<String>,
     #[serde(default)]
@@ -72,6 +81,10 @@ pub struct Session {
     pub claude_binding: Option<crate::claude_binding::ClaudeBinding>,
     #[serde(default)]
     pub claude_run_profile: Option<PathBuf>,
+    #[serde(default)]
+    pub codex_model: Option<String>,
+    #[serde(default)]
+    pub codex_effort: Option<String>,
     #[serde(default)]
     pub claude_model: Option<String>,
     #[serde(default)]
@@ -96,6 +109,8 @@ pub struct Session {
     legacy_import_token: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_legacy_attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) review_marks: std::collections::BTreeMap<String, crate::session_changes::ReviewMark>,
 }
 
 fn legacy_delivery_warning(row: &Value) -> Option<&'static str> {
@@ -153,19 +168,117 @@ fn legacy_claude_option(value: &Value, field: &str, command: &str) -> Option<Str
     }
 }
 
+impl Session {
+    pub fn effective_workspace(&self) -> Option<&str> {
+        self.workspace
+            .as_deref()
+            .or(self.inherited_workspace.as_deref())
+    }
+
+    fn hydrate(&mut self, layout: &crate::discussion_folders::FolderTree) -> Result<(), String> {
+        let inherited =
+            crate::discussion_folders::effective_workspace(layout, &self.id, None)?.path;
+        if self.workspace.is_none() && self.inherited_workspace != inherited {
+            // Local runs may only be resumed where they started. Explicitly
+            // linked external threads keep their own working directories.
+            self.provider_sessions.remove("codex");
+            self.provider_sessions.remove("codex-app");
+            if !self.provider_sessions.contains_key("codex-desktop") {
+                self.route_bindings.remove("codex");
+            }
+            if self.claude_binding.is_none() {
+                self.provider_sessions.remove("claude");
+                self.claude_run_profile = None;
+                self.route_bindings.remove("claude");
+            }
+        }
+        self.inherited_workspace = inherited;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Observed {
+    snapshots: std::collections::BTreeMap<String, Session>,
+    warnings: std::collections::BTreeMap<String, String>,
+}
+
 pub struct Store {
+    // Access under gate only. Readers never need to acquire the organizer
+    // lock while holding a job, queue or attachment lock.
+    layout: Mutex<crate::discussion_folders::FolderTree>,
     root: PathBuf,
-    gate: Mutex<std::collections::BTreeMap<String, Session>>,
+    gate: Mutex<Observed>,
+    search: Mutex<Option<history_search::Index>>,
+    pub(crate) warm_search: std::sync::Once,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(root.join("sessions")).map_err(|e| e.to_string())?;
         Ok(Self {
+            layout: Mutex::new(crate::discussion_folders::load(&root.join("folders.json"))?),
             root,
             gate: Mutex::new(Default::default()),
+            search: Mutex::new(None),
+            warm_search: std::sync::Once::new(),
         })
     }
+    pub(crate) fn history_warnings(&self) -> Result<Vec<String>, String> {
+        let observed = self.gate.lock().map_err(|e| e.to_string())?;
+        Ok(observed.warnings.values().cloned().collect())
+    }
+
+    pub fn initial_layout(&self) -> Result<crate::discussion_folders::FolderTree, String> {
+        Ok(self.layout.lock().map_err(|e| e.to_string())?.clone())
+    }
+
+    pub fn install_normalized_layout(
+        &self,
+        next: &crate::discussion_folders::FolderTree,
+    ) -> Result<(), String> {
+        let mut layout = self.layout.lock().map_err(|e| e.to_string())?;
+        crate::discussion_folders::save(&self.root.join("folders.json"), next)?;
+        *layout = next.clone();
+        Ok(())
+    }
+
+    pub fn commit_layout(
+        &self,
+        current: &crate::discussion_folders::FolderTree,
+        next: &crate::discussion_folders::FolderTree,
+    ) -> Result<(), String> {
+        use crate::discussion_folders::{effective_workspace, save};
+        let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
+        let mut layout = self.layout.lock().map_err(|e| e.to_string())?;
+        if *layout != *current {
+            return Err("The workspace layout changed. Refresh and try again.".into());
+        }
+        for id in current
+            .rooms
+            .keys()
+            .chain(next.rooms.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if effective_workspace(current, id, None)?.path
+                == effective_workspace(next, id, None)?.path
+            {
+                continue;
+            }
+            let path = self.session_path(id)?;
+            if path.with_extension("deleted").exists() {
+                continue;
+            }
+            let session = read_observed(&path, &mut observed, false)?;
+            if session.workspace.is_none() {
+                crate::require_empty_queue(&session)?;
+            }
+        }
+        save(&self.root.join("folders.json"), next)?;
+        *layout = next.clone();
+        Ok(())
+    }
+
     fn session_path(&self, id: &str) -> Result<PathBuf, String> {
         Uuid::parse_str(id).map_err(|_| "Invalid session ID".to_string())?;
         Ok(self.root.join("sessions").join(format!("{id}.json")))
@@ -178,7 +291,7 @@ impl Store {
             let path = entry.path();
             if matches!(
                 path.extension().and_then(|v| v.to_str()),
-                Some("json" | "recovery")
+                Some("json" | "recovery" | "backup")
             ) {
                 if let Some(id) = path.file_stem().and_then(|v| v.to_str()) {
                     if Uuid::parse_str(id).is_ok() {
@@ -188,12 +301,24 @@ impl Store {
             }
         }
         let mut sessions = Vec::new();
+        let layout = self.layout.lock().map_err(|e| e.to_string())?;
         for id in ids {
             let path = self.session_path(&id)?;
             if path.with_extension("deleted").exists() {
-                remove_session_files(&path);
-            } else if let Ok(session) = read_observed(&path, &mut observed, false) {
-                sessions.push(session);
+                let _ = remove_session_files(&path);
+            } else {
+                match read_observed(&path, &mut observed, false) {
+                    Ok(mut session) => {
+                        session.hydrate(&layout)?;
+                        sessions.push(session);
+                    }
+                    Err(error) => {
+                        observed.warnings.insert(
+                            id.clone(),
+                            format!("Discussion {id} could not be opened. {error}"),
+                        );
+                    }
+                }
             }
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -216,6 +341,7 @@ impl Store {
             id: Uuid::new_v4().to_string(),
             title,
             workspace,
+            inherited_workspace: None,
             explorer_folders: vec![],
             messages: vec![],
             updated_at: now(),
@@ -224,6 +350,8 @@ impl Store {
             desktop_draft: false,
             claude_binding: None,
             claude_run_profile: None,
+            codex_model: None,
+            codex_effort: None,
             claude_model: None,
             claude_effort: None,
             shared_brief: None,
@@ -236,6 +364,7 @@ impl Store {
             last_visit: None,
             legacy_import_token: None,
             missing_legacy_attachments: vec![],
+            review_marks: Default::default(),
         };
         configure(&mut session);
         self.save_session(&session)?;
@@ -243,7 +372,9 @@ impl Store {
     }
     pub fn get_session(&self, id: &str) -> Result<Session, String> {
         let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
-        read_observed(&self.session_path(id)?, &mut observed, false)
+        let mut session = read_observed(&self.session_path(id)?, &mut observed, false)?;
+        session.hydrate(&*self.layout.lock().map_err(|e| e.to_string())?)?;
+        Ok(session)
     }
 
     /// Attachment copy already holds the attachment lock, as does discussion deletion.
@@ -309,6 +440,7 @@ impl Store {
         let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
         let path = self.session_path(id)?;
         let mut session = read_observed(&path, &mut observed, preserve)?;
+        session.hydrate(&*self.layout.lock().map_err(|e| e.to_string())?)?;
         let result = edit(&mut session)?;
         if session.id != id {
             return Err("An edit cannot change the session ID.".into());
@@ -350,7 +482,7 @@ impl Store {
                 continue;
             };
             match path.extension().and_then(|extension| extension.to_str()) {
-                Some("json" | "recovery") => {
+                Some("json" | "recovery" | "backup") => {
                     sessions.insert(id.to_owned());
                 }
                 Some("deleted") => {
@@ -363,13 +495,21 @@ impl Store {
         Ok((sessions, deleted))
     }
 
+    pub(crate) fn cleanup_deleted_history(&self, id: &str) -> Result<(), String> {
+        if !self.was_deleted(id)? {
+            return Err("Cannot clean up a live discussion.".into());
+        }
+        remove_session_files(&self.session_path(id)?).map_err(|e| e.to_string())
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
         let mut observed = self.gate.lock().map_err(|e| e.to_string())?;
         let path = self.session_path(id)?;
         // A durable deletion intent prevents late replies and failed cleanup from recreating a chat.
         write_json(&path.with_extension("deleted"), &true)?;
-        observed.remove(id);
-        remove_session_files(&path);
+        observed.snapshots.remove(id);
+        observed.warnings.remove(id);
+        let _ = remove_session_files(&path);
         // Keep the tiny marker so save_session cannot resurrect an old snapshot after deletion.
         Ok(())
     }
@@ -478,6 +618,7 @@ impl Store {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             messages.push(Message {
+                usage: None,
                 id: Uuid::new_v4().to_string(),
                 role: if row["Command"].as_str().is_some_and(|text| !text.is_empty()) {
                     "command"
@@ -552,6 +693,7 @@ impl Store {
                 .and_then(Value::as_str)
                 .or_else(|| object.get("CodexWorkspace").and_then(Value::as_str))
                 .map(str::to_owned),
+            inherited_workspace: None,
             explorer_folders: vec![],
             messages,
             updated_at: object
@@ -564,6 +706,8 @@ impl Store {
             desktop_draft: false,
             claude_binding: None,
             claude_run_profile: None,
+            codex_model: None,
+            codex_effort: None,
             claude_model: legacy_claude_option(&value, "ClaudeModel", "model"),
             claude_effort: legacy_claude_option(&value, "ClaudeEffort", "effort"),
             shared_brief: object
@@ -589,6 +733,7 @@ impl Store {
             last_visit: None,
             legacy_import_token: receipt.map(str::to_owned),
             missing_legacy_attachments: vec![],
+            review_marks: Default::default(),
         };
         if let Some(id) = object
             .get("CodexChatId")
@@ -644,7 +789,7 @@ impl Store {
         use std::io::Write;
         let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
         let path = self.session_path(&session.id)?;
-        for extension in ["json", "recovery", "deleted"] {
+        for extension in ["json", "recovery", "backup", "deleted"] {
             if path
                 .with_extension(extension)
                 .try_exists()
@@ -1065,9 +1210,22 @@ mod tests {
     }
 }
 
-fn remove_session_files(path: &Path) {
-    let _ = fs::remove_file(path);
-    let _ = fs::remove_file(path.with_extension("recovery"));
+fn remove_session_files(path: &Path) -> std::io::Result<()> {
+    let remove = |file: &Path| match fs::remove_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    [
+        "json",
+        "recovery",
+        "backup",
+        "damaged-primary",
+        "damaged-recovery",
+    ]
+    .into_iter()
+    .fold(Ok(()), |result, ext| {
+        result.and(remove(&path.with_extension(ext)))
+    })
 }
 
 // Classic used this UUID as a route selector. It never identified a local thread.
@@ -1079,15 +1237,20 @@ fn is_retired_route_id(id: &str) -> bool {
         _ => false,
     }
 }
+#[cfg(test)]
 fn read_record(path: &Path) -> Result<Session, String> {
-    let mut session: Session = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    decode_record(&fs::read(path).map_err(|e| e.to_string())?)
+}
+
+fn decode_record(bytes: &[u8]) -> Result<Session, String> {
+    let mut session: Session = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if session
         .provider_sessions
         .get("codex")
         .is_some_and(|id| is_retired_route_id(id))
     {
         session.provider_sessions.remove("codex");
+        session.provider_sessions.remove("codex-app");
     }
     let by_post = session
         .queue
@@ -1105,7 +1268,28 @@ fn read_record(path: &Path) -> Result<Session, String> {
     Ok(session)
 }
 
-fn read_session(path: &Path) -> Result<Session, String> {
+enum Record {
+    Missing,
+    Valid(Box<Session>),
+    Invalid,
+    Locked(String),
+}
+
+fn checked_record(path: &Path) -> Record {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Record::Missing,
+        Err(e) => return Record::Locked(e.to_string()),
+    };
+    match decode_record(&bytes) {
+        Ok(s) if Some(s.id.as_str()) == path.file_stem().and_then(|id| id.to_str()) => {
+            Record::Valid(Box::new(s))
+        }
+        _ => Record::Invalid,
+    }
+}
+
+fn read_session(path: &Path, state: &mut Observed) -> Result<Session, String> {
     if path
         .with_extension("deleted")
         .try_exists()
@@ -1113,20 +1297,78 @@ fn read_session(path: &Path) -> Result<Session, String> {
     {
         return Err("This session was deleted.".into());
     }
-    let recovery = path.with_extension("recovery");
-    let session = if recovery.try_exists().map_err(|e| e.to_string())? {
-        let recovered = read_record(&recovery)?;
-        match read_record(path) {
-            Ok(primary) if primary.revision > recovered.revision => primary,
-            _ => recovered,
-        }
-    } else {
-        read_record(path)?
+    let id = path
+        .file_stem()
+        .and_then(|id| id.to_str())
+        .ok_or("Invalid discussion file.")?;
+    let recovery_path = path.with_extension("recovery");
+    let primary = checked_record(path);
+    let recovery = checked_record(&recovery_path);
+    // A locked recovery can contain a newer revision. Never overwrite it with stale state.
+    if let Record::Locked(reason) = &recovery {
+        return Err(format!("Recovery file unavailable: {reason}"));
+    }
+    let invalid = [
+        (path, "primary", matches!(primary, Record::Invalid)),
+        (
+            recovery_path.as_path(),
+            "recovery",
+            matches!(recovery, Record::Invalid),
+        ),
+    ];
+    let (mut session, source) = match (primary, recovery) {
+        (Record::Valid(p), Record::Valid(r)) if p.revision > r.revision => (*p, "primary"),
+        (_, Record::Valid(r)) => (*r, "recovery"),
+        (Record::Valid(p), _) => (*p, "primary"),
+        (Record::Locked(e), _) => return Err(e),
+        _ => match checked_record(&path.with_extension("backup")) {
+            Record::Valid(b) => (*b, "backup"),
+            _ => {
+                return Err(
+                    "No readable primary, recovery or backup matches this discussion.".to_owned(),
+                )
+            }
+        },
     };
-    if path.file_stem().and_then(|id| id.to_str()) != Some(session.id.as_str()) {
-        return Err("Session record ID does not match its file.".into());
+    if invalid.iter().any(|(_, _, bad)| *bad) || source == "backup" {
+        for (damaged, label, bad) in invalid {
+            if !bad {
+                continue;
+            }
+            let retained = path.with_extension(format!("damaged-{label}"));
+            // Keep the most recent malformed bytes before any save can replace them.
+            fs::rename(damaged, retained)
+                .map_err(|e| format!("Cannot preserve damaged {label}: {e}"))?;
+        }
+        state.warnings.insert(id.to_owned(),format!("Opened “{}” from its {source} copy. Check recent messages before sending again. Inspect the retained files in sessions ({id}).",session.title));
+        if source == "backup" {
+            if !session.queue.is_empty() {
+                session.queue_paused = true;
+            }
+            write_json(path, &session)?;
+        }
     }
     Ok(session)
+}
+
+// A single previous generation lives alongside the current snapshot. Trayvora
+// replaces the primary atomically so this link still references the old bytes.
+fn rotate_backup(path: &Path) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    if let Err(e) = fs::hard_link(path, &temp) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        if let Err(error) = fs::copy(path, &temp) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.to_string());
+        }
+    }
+    if let Err(e) = fs::rename(&temp, path.with_extension("backup")) {
+        let _ = fs::remove_file(&temp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), String> {
@@ -1139,6 +1381,8 @@ fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), S
         }
         return Ok(());
     }
+    // Failure to rotate must never prevent saving a completed reply.
+    let _ = rotate_backup(path);
     match write_json(path, session) {
         Ok(()) => Ok(()),
         Err(primary) if preserve => write_json(&recovery, session).map_err(|fallback| {
@@ -1234,7 +1478,55 @@ mod recovery_tests {
     }
 
     #[test]
-    fn invalid_recovery_never_rolls_back_to_old_primary() {
+    fn mismatched_ids_cannot_take_precedence_over_a_valid_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_owned()).unwrap();
+        let a = store.create_session("keep".into(), None).unwrap();
+        let mut b = store.create_session("other".into(), None).unwrap();
+        b.revision = 400;
+        let path = store.session_path(&a.id).unwrap();
+        let recovery = path.with_extension("recovery");
+        write_json(&recovery, &b).unwrap();
+        assert_eq!(store.get_session(&a.id).unwrap().title, "keep");
+        write_json(&recovery, &a).unwrap();
+        write_json(&path, &b).unwrap();
+        assert_eq!(store.get_session(&a.id).unwrap().title, "keep");
+        assert!(path.with_extension("damaged-primary").exists());
+        assert!(path.with_extension("damaged-recovery").exists());
+        store.delete_session(&a.id).unwrap();
+        assert!(!path.with_extension("damaged-primary").exists());
+        assert!(!path.with_extension("damaged-recovery").exists());
+        assert!(store.history_warnings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rotating_backup_recovers_a_truncated_primary_and_follows_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_owned()).unwrap();
+        let a = store.create_session("prior".into(), None).unwrap();
+        store
+            .update_session(&a.id, |s| {
+                s.title = "latest".into();
+                Ok(())
+            })
+            .unwrap();
+        let path = store.session_path(&a.id).unwrap();
+        fs::write(&path, b"{").unwrap();
+        let reopened = Store::new(tmp.path().to_owned()).unwrap();
+        assert_eq!(reopened.get_session(&a.id).unwrap().title, "prior");
+        assert_eq!(reopened.history_warnings().unwrap().len(), 1);
+        assert_eq!(
+            fs::read(path.with_extension("damaged-primary")).unwrap(),
+            b"{"
+        );
+        reopened.delete_session(&a.id).unwrap();
+        assert!(!path.with_extension("backup").exists());
+        assert!(!path.with_extension("damaged-primary").exists());
+        assert!(reopened.get_session(&a.id).is_err());
+    }
+
+    #[test]
+    fn corrupt_recovery_preserves_damaged_bytes_and_warns_when_using_primary() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::new(folder.path().to_owned()).unwrap();
         let original = store.create_session("Old".into(), None).unwrap();
@@ -1246,14 +1538,21 @@ mod recovery_tests {
             b"broken",
         )
         .unwrap();
-        assert!(store.get_session(&original.id).is_err());
-        assert!(store.list_sessions().unwrap().is_empty());
+        assert_eq!(store.list_sessions().unwrap()[0].title, "Old");
+        assert_eq!(store.get_session(&original.id).unwrap().title, "Old");
+        assert_eq!(store.history_warnings().unwrap().len(), 1);
+        let path = store.session_path(&original.id).unwrap();
+        assert_eq!(
+            fs::read(path.with_extension("damaged-recovery")).unwrap(),
+            b"broken"
+        );
     }
 }
 
 /// Recent snapshots exist solely to preserve a received reply while an external process
 /// holds an exclusive Windows file lock. Disk remains authoritative for ordinary reads.
-fn observe(cache: &mut std::collections::BTreeMap<String, Session>, session: &Session) {
+fn observe(state: &mut Observed, session: &Session) {
+    let cache = &mut state.snapshots;
     const MAX_SNAPSHOTS: usize = 64;
     cache.insert(session.id.clone(), session.clone());
     while cache.len() > MAX_SNAPSHOTS {
@@ -1266,12 +1565,8 @@ fn observe(cache: &mut std::collections::BTreeMap<String, Session>, session: &Se
     }
 }
 
-fn read_observed(
-    path: &Path,
-    cache: &mut std::collections::BTreeMap<String, Session>,
-    preserve: bool,
-) -> Result<Session, String> {
-    match read_session(path) {
+fn read_observed(path: &Path, cache: &mut Observed, preserve: bool) -> Result<Session, String> {
+    match read_session(path, cache) {
         Ok(session) => {
             observe(cache, &session);
             Ok(session)
@@ -1295,7 +1590,7 @@ fn read_observed(
                         .file_stem()
                         .and_then(|id| id.to_str())
                         .ok_or("Invalid session path")?;
-                    if let Some(session) = cache.get(id) {
+                    if let Some(session) = cache.snapshots.get(id) {
                         return Ok(session.clone());
                     }
                 }

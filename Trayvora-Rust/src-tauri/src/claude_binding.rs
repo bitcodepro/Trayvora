@@ -30,7 +30,7 @@ pub fn workspace(session: &Session) -> Option<&Path> {
         .claude_binding
         .as_ref()
         .map(|chat| chat.workspace.as_path())
-        .or_else(|| session.workspace.as_deref().map(Path::new))
+        .or_else(|| session.effective_workspace().map(Path::new))
 }
 
 pub fn thread(session: &Session) -> Option<&str> {

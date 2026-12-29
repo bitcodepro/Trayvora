@@ -14,6 +14,8 @@ pub struct FolderTree {
     pub folders: BTreeMap<String, Folder>,
     pub rooms: BTreeMap<String, String>,
     pub legacy_applied: LegacyApplied,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub teams: BTreeMap<String, serde_json::Value>,
 }
 /// Durable import acknowledgements also act as tombstones for user removals/moves to root.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +31,7 @@ pub struct Folder {
     pub name: String,
     pub parent: Option<String>,
     pub collapsed: bool,
+    pub workspace: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,9 +81,32 @@ pub(crate) fn matches_session(session: &crate::storage::Session, query: &str) ->
             .any(|message| message.content.to_lowercase().contains(query))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RowIndex {
+    pub id: String,
+    pub title: String,
+    pub updated_at: u64,
+}
 pub(crate) fn visible_rows(
     layout: &FolderTree,
-    mut sessions: Vec<crate::storage::Session>,
+    sessions: Vec<crate::storage::Session>,
+    query: &str,
+) -> Vec<VisibleRow> {
+    let index = sessions
+        .into_iter()
+        .filter(|s| query.is_empty() || matches_session(s, query))
+        .map(|s| RowIndex {
+            id: s.id,
+            title: s.title,
+            updated_at: s.updated_at,
+        })
+        .collect();
+    rows_from_index(layout, index, query)
+}
+pub(crate) fn rows_from_index(
+    layout: &FolderTree,
+    mut sessions: Vec<RowIndex>,
     query: &str,
 ) -> Vec<VisibleRow> {
     fn parent<'a>(layout: &FolderTree, folder: Option<&'a str>) -> Option<&'a str> {
@@ -101,7 +127,7 @@ pub(crate) fn visible_rows(
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let mut rooms: BTreeMap<Option<&str>, Vec<crate::storage::Session>> = BTreeMap::new();
+    let mut rooms: BTreeMap<Option<&str>, Vec<RowIndex>> = BTreeMap::new();
     let mut matches = BTreeSet::new();
     fn include_ancestors<'a>(
         layout: &'a FolderTree,
@@ -124,7 +150,7 @@ pub(crate) fn visible_rows(
         }
     }
     for session in sessions {
-        if query.is_empty() || matches_session(&session, query) {
+        {
             let folder = parent(layout, layout.rooms.get(&session.id).map(String::as_str));
             if !query.is_empty() {
                 include_ancestors(layout, folder, &mut matches);
@@ -245,6 +271,11 @@ impl FolderTree {
                 break;
             }
         }
+        tree.teams = self
+            .teams
+            .into_iter()
+            .filter(|(id, _)| tree.folders.contains_key(id))
+            .collect();
         tree.rooms = self
             .rooms
             .into_iter()
@@ -332,6 +363,7 @@ impl FolderTree {
                         name: label,
                         parent,
                         collapsed: folder.collapsed,
+                        workspace: folder.workspace.clone(),
                     },
                 );
             }
@@ -366,7 +398,7 @@ impl FolderTree {
         }
         Ok(())
     }
-    fn bump(&mut self) -> Result<(), String> {
+    pub(crate) fn bump(&mut self) -> Result<(), String> {
         self.revision = self
             .revision
             .checked_add(1)
@@ -420,6 +452,7 @@ impl FolderTree {
                 name: label,
                 parent,
                 collapsed: false,
+                workspace: None,
             },
         );
         Ok(id)
@@ -530,6 +563,7 @@ impl FolderTree {
         let removed = self.folders.get(id).cloned().ok_or("Folder not found.")?;
         let mut next = self.clone();
         next.folders.remove(id);
+        next.teams.remove(id);
         let children: Vec<String> = next
             .folders
             .iter()
@@ -587,6 +621,7 @@ impl FolderTree {
         }
         self.bump()?;
         self.folders.retain(|id, _| !plan.folders.contains(id));
+        self.teams.retain(|id, _| !plan.folders.contains(id));
         self.rooms
             .retain(|_, folder| !plan.folders.contains(folder));
         Ok(())
@@ -750,6 +785,7 @@ mod tests {
                 name: "Cycle".into(),
                 parent: Some(cycle.clone()),
                 collapsed: false,
+                workspace: None,
             },
         );
         tree.rooms.insert(Uuid::new_v4().to_string(), root.clone());
@@ -777,6 +813,7 @@ mod legacy_merge_tests {
                     name: "Imported Trayvora".into(),
                     parent: None,
                     collapsed: false,
+                    workspace: None,
                 },
             ),
             (
@@ -785,6 +822,7 @@ mod legacy_merge_tests {
                     name: "Nested".into(),
                     parent: Some(root.clone()),
                     collapsed: true,
+                    workspace: None,
                 },
             ),
         ]);
@@ -853,6 +891,7 @@ mod legacy_merge_tests {
                 name: "User-owned".into(),
                 parent: None,
                 collapsed: false,
+                workspace: None,
             },
         );
         tree.merge_legacy_placement(&p2, &BTreeSet::from([room2.clone()]))
@@ -876,5 +915,132 @@ mod legacy_merge_tests {
             .merge_legacy_placement(&p, &BTreeSet::from([room]))
             .is_err());
         assert_eq!(tree, before);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveWorkspace {
+    pub path: Option<String>,
+    pub origin: String,
+    pub folder_id: Option<String>,
+    pub folder_name: Option<String>,
+}
+
+/// Resolve dynamically so moving a discussion or any ancestor changes inheritance.
+pub fn effective_workspace(
+    tree: &FolderTree,
+    session_id: &str,
+    explicit: Option<&str>,
+) -> Result<EffectiveWorkspace, String> {
+    if let Some(path) = explicit {
+        return Ok(EffectiveWorkspace {
+            path: Some(path.into()),
+            origin: "chat".into(),
+            folder_id: None,
+            folder_name: None,
+        });
+    }
+    let mut current = tree.rooms.get(session_id).cloned();
+    let mut visited = BTreeSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id.clone()) {
+            return Err("Folder hierarchy contains a cycle.".into());
+        }
+        let folder = tree
+            .folders
+            .get(&id)
+            .ok_or("Discussion folder no longer exists.")?;
+        if let Some(path) = &folder.workspace {
+            return Ok(EffectiveWorkspace {
+                path: Some(path.clone()),
+                origin: "folder".into(),
+                folder_id: Some(id),
+                folder_name: Some(folder.name.clone()),
+            });
+        }
+        current = folder.parent.clone();
+    }
+    Ok(EffectiveWorkspace {
+        path: None,
+        origin: "none".into(),
+        folder_id: None,
+        folder_name: None,
+    })
+}
+
+impl FolderTree {
+    pub fn set_workspace(&mut self, id: &str, workspace: Option<String>) -> Result<(), String> {
+        let folder = self.folders.get(id).ok_or("Folder not found.")?;
+        if folder.workspace == workspace {
+            return Ok(());
+        }
+        self.bump()?;
+        self.folders.get_mut(id).unwrap().workspace = workspace;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod workspace_inheritance_tests {
+    use super::*;
+    fn fixture() -> FolderTree {
+        let mut tree = FolderTree::default();
+        tree.folders.insert(
+            "root".into(),
+            Folder {
+                name: "Project".into(),
+                workspace: Some("project".into()),
+                ..Folder::default()
+            },
+        );
+        tree.folders.insert(
+            "child".into(),
+            Folder {
+                name: "Child".into(),
+                parent: Some("root".into()),
+                ..Folder::default()
+            },
+        );
+        tree.rooms.insert("chat".into(), "child".into());
+        tree
+    }
+    #[test]
+    fn nearest_override_reset_and_moves_are_dynamic() {
+        let mut tree = fixture();
+        let resolve = |t: &FolderTree| effective_workspace(t, "chat", None).unwrap();
+        assert_eq!(resolve(&tree).folder_id.as_deref(), Some("root"));
+        tree.set_workspace("child", Some("near".into())).unwrap();
+        assert_eq!(resolve(&tree).path.as_deref(), Some("near"));
+        assert_eq!(
+            effective_workspace(&tree, "chat", Some("explicit"))
+                .unwrap()
+                .origin,
+            "chat"
+        );
+        tree.set_workspace("child", None).unwrap();
+        assert_eq!(resolve(&tree).path.as_deref(), Some("project"));
+        tree.folders.get_mut("child").unwrap().parent = None;
+        assert_eq!(resolve(&tree).origin, "none");
+        tree.rooms.insert("chat".into(), "root".into());
+        assert_eq!(resolve(&tree).path.as_deref(), Some("project"));
+    }
+    #[test]
+    fn broken_hierarchy_fails_closed() {
+        let mut tree = fixture();
+        tree.folders.get_mut("child").unwrap().parent = Some("child".into());
+        assert!(effective_workspace(&tree, "chat", None).is_err());
+        tree.rooms.insert("chat".into(), "missing".into());
+        assert!(effective_workspace(&tree, "chat", None).is_err());
+    }
+    #[test]
+    fn old_folder_json_defaults_to_inheritance() {
+        let folder: Folder =
+            serde_json::from_str(r#"{"name":"Old","parent":null,"collapsed":false}"#).unwrap();
+        assert_eq!(folder.workspace, None);
+        let mut tree = fixture();
+        let revision = tree.revision;
+        tree.set_workspace("child", None).unwrap();
+        assert_eq!(tree.revision, revision);
     }
 }

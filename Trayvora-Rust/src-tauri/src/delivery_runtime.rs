@@ -150,11 +150,29 @@ struct Progress {
     last_write: Instant,
 }
 
+fn review_stamp(answer: &str, patch: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(answer.trim().as_bytes());
+    hash.update([0]);
+    if let Some(patch) = patch {
+        hash.update(patch.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn remaining_time(max_minutes: Option<u16>, elapsed_ms: u64) -> Option<Duration> {
+    max_minutes
+        .filter(|n| *n > 0)
+        .map(|n| Duration::from_millis((u64::from(n) * 60_000).saturating_sub(elapsed_ms)))
+}
+
 pub struct Run {
     app: AppHandle,
     engine: Arc<Engine>,
     id: String,
     entry: String,
+    request: crate::queue::Entry,
     settings: Settings,
     original: String,
     brief: Option<String>,
@@ -168,7 +186,7 @@ impl Run {
         settings: Settings,
         original: String,
         id: String,
-        entry: String,
+        request: crate::queue::Entry,
         brief: Option<String>,
         stops: std::collections::HashMap<String, watch::Receiver<bool>>,
     ) -> Self {
@@ -176,12 +194,207 @@ impl Run {
             app,
             engine,
             id,
-            entry,
+            entry: request.id.clone(),
+            request,
             settings,
             original,
             brief,
             stops,
         }
+    }
+
+    fn stop_at_limit(&self) {
+        if let Ok(jobs) = self.engine.jobs.lock() {
+            if let Some(job) = jobs.get(&self.id).and_then(|j| j.get(&self.entry)) {
+                job.stop_all();
+            }
+        }
+        for agent in self.stops.keys() {
+            cancel_approvals(&self.app, &self.engine, &self.id, Some(agent));
+        }
+    }
+
+    async fn review_patch(&self) -> Result<String, String> {
+        let source = self
+            .request
+            .delivery
+            .verify_entry_id
+            .as_deref()
+            .unwrap_or(&self.entry);
+        crate::session_changes::review_patch(&self.engine, &self.id, source).await
+    }
+
+    async fn dispatch(
+        &self,
+        lead: &Scheduled,
+        second: Option<&Scheduled>,
+        follow: Vec<collaboration::Step>,
+    ) -> (
+        crate::queue::Status,
+        crate::queue_runtime::Outcome,
+        Vec<String>,
+    ) {
+        use crate::queue::Status;
+        let delivery = &self.request.delivery;
+        let pending = self.request.pending_handoff.as_ref();
+        let mut outcome = crate::queue_runtime::Outcome {
+            last_review: self.request.last_review.clone(),
+            ..Default::default()
+        };
+        let mut spoken = Vec::new();
+        if let Some(second) = second {
+            let (first, second) =
+                tokio::join!(self.step(lead, None, None), self.step(second, None, None));
+            spoken.extend([first.1, second.1].into_iter().flatten());
+            let status = [
+                Status::Unconfirmed,
+                Status::Failed,
+                Status::NotSent,
+                Status::Cancelled,
+                Status::Complete,
+            ]
+            .into_iter()
+            .find(|s| *s == first.0 || *s == second.0)
+            .unwrap_or(Status::Failed);
+            return (status, outcome, spoken);
+        }
+
+        let resumed = pending.map(|p| (lead.step.agent.other(), p.answer.as_str()));
+        let mut step_no = pending.map_or(1, |p| p.step);
+        let (mut status, mut previous) = self.step(lead, resumed, pending).await;
+        let mut current = lead.step;
+        let mut delivered = follow.is_empty();
+        for next in follow {
+            let Some(answer) = previous.take() else { break };
+            if self.stopped(current.agent) || self.stopped(next.agent) {
+                status = Status::Cancelled;
+                break;
+            }
+
+            // Compare both findings and the task snapshot. Never drop a final
+            // user-facing response simply because its wording happens to repeat.
+            let mut duplicate = false;
+            let mut checkpoint = None;
+            if current.kind == collaboration::StepKind::Review && delivery.rounds.unwrap_or(1) > 1 {
+                let patch = self.review_patch().await;
+                let stamp = review_stamp(&answer, patch.as_deref().ok());
+                checkpoint = Some(patch);
+                duplicate = outcome.last_review.as_ref() == Some(&stamp);
+                outcome.last_review = Some(stamp);
+            }
+            if delivery.pause_before_handoff || duplicate {
+                let snapshot = match checkpoint {
+                    Some(snapshot) => snapshot,
+                    None => self.review_patch().await,
+                };
+                let revision = snapshot.as_ref().ok().map(|s| review_stamp("", Some(s)));
+                let patch = if next.needs_patch(delivery) {
+                    match snapshot {
+                        Ok(text) => Some(text),
+                        Err(error) => {
+                            outcome.error = Some(error);
+                            status = Status::Failed;
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(error) = next.prompt(
+                    delivery,
+                    &self.original,
+                    self.brief.as_deref(),
+                    Some((current.agent, &answer)),
+                    patch.as_deref(),
+                ) {
+                    outcome.error = Some(error);
+                    status = Status::Failed;
+                    break;
+                }
+                let pinned = self
+                    .engine
+                    .store
+                    .get_session(&self.id)
+                    .and_then(|s| self.check_bindings(&s));
+                match pinned {
+                    Ok(bindings) => outcome.bindings = Some(bindings),
+                    Err(error) => {
+                        outcome.error = Some(error);
+                        status = Status::Failed;
+                        break;
+                    }
+                }
+                outcome.pending = Some(crate::queue::PendingHandoff {
+                    from: current.agent.id().into(),
+                    to: next.agent.id().into(),
+                    step: step_no + 1,
+                    kind: next.kind,
+                    reason: if duplicate {
+                        "The reviewer repeated the same findings without new evidence. Continue this discussion?".into()
+                    } else {
+                        "Confirm the recipient and shared context before continuing.".into()
+                    },
+                    task: self.original.clone(),
+                    brief: self.brief.clone(),
+                    answer: if next.shares_answer(delivery) {
+                        answer
+                    } else {
+                        String::new()
+                    },
+                    patch,
+                    revision,
+                    participant: outcome.bindings.as_ref().and_then(|b| {
+                        b.participant(
+                            next.agent.id(),
+                            next.isolated(delivery),
+                            &self.engine.working_directory,
+                        )
+                    }),
+                    approved: false,
+                });
+                status = Status::Queued;
+                break;
+            }
+            match self.append(next) {
+                Ok(turn) => {
+                    step_no += 1;
+                    (status, previous) =
+                        self.step(&turn, Some((current.agent, &answer)), None).await;
+                    delivered = matches!(
+                        next.kind,
+                        collaboration::StepKind::Final
+                            | collaboration::StepKind::Review
+                            | collaboration::StepKind::Verify
+                    );
+                    current = next;
+                }
+                Err(error) => {
+                    outcome.error = Some(error);
+                    status = Status::Failed;
+                    break;
+                }
+            }
+        }
+        if step_no > 1 && status == Status::NotSent {
+            // Only the follow-up failed. Re-sending the entire task could duplicate work.
+            status = Status::Failed;
+        }
+        if status == Status::Complete && delivered {
+            spoken.extend(previous);
+        }
+        (status, outcome, spoken)
+    }
+
+    fn check_bindings(&self, session: &Session) -> Result<crate::queue::Bindings, String> {
+        let current = crate::queue::Bindings::capture(
+            session,
+            &current_settings(&self.engine)?,
+            &self.request.touches,
+        );
+        if let Some(expected) = &self.request.bindings {
+            expected.validate(&current)?;
+        }
+        Ok(current)
     }
 
     pub async fn finish(self, initial: Vec<Scheduled>, follow: Vec<collaboration::Step>) {
@@ -193,54 +406,67 @@ impl Run {
                 &self.id,
                 &self.entry,
                 Status::Failed,
+                Default::default(),
             );
             return;
         };
-        let mut spoken = Vec::new();
-        let final_status = if let Some(second) = initial.get(1) {
-            let (first, second) = tokio::join!(self.step(lead, None), self.step(second, None));
-            spoken.extend([first.1, second.1].into_iter().flatten());
-            [
-                Status::Unconfirmed,
-                Status::Failed,
-                Status::NotSent,
-                Status::Cancelled,
-                Status::Complete,
-            ]
-            .into_iter()
-            .find(|status| *status == first.0 || *status == second.0)
-            .unwrap_or(Status::Failed)
+        let started = Instant::now();
+        crate::session_changes::begin(
+            &self.engine,
+            &self.id,
+            &self.entry,
+            self.request.pending_handoff.is_some(),
+        )
+        .await;
+        let limit = remaining_time(self.request.delivery.max_minutes, self.request.elapsed_ms);
+        let mut timed_out = false;
+        let dispatch = self.dispatch(lead, initial.get(1), follow);
+        tokio::pin!(dispatch);
+        let (mut final_status, mut outcome, spoken) = if let Some(limit) = limit {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                timed_out = true;
+                self.stop_at_limit();
+                dispatch.await
+            } else {
+                tokio::select! {
+                    result = &mut dispatch => result,
+                    _ = tokio::time::sleep(remaining) => {
+                        // Let each provider interrupt and persist its own partial reply.
+                        timed_out = true;
+                        self.stop_at_limit();
+                        dispatch.await
+                    }
+                }
+            }
         } else {
-            let (mut status, mut previous) = self.step(lead, None).await;
-            let mut author = lead.step.agent;
-            let mut delivered = follow.is_empty();
-            for next in follow {
-                let Some(answer) = previous.take() else { break };
-                if self.stopped(next.agent) {
-                    status = Status::Cancelled;
-                    break;
-                }
-                match self.append(next) {
-                    Ok(turn) => {
-                        (status, previous) = self.step(&turn, Some((author, &answer))).await;
-                        delivered = matches!(
-                            next.kind,
-                            collaboration::StepKind::Final | collaboration::StepKind::Review
-                        );
-                    }
-                    Err(_) => {
-                        status = Status::Failed;
-                        break;
-                    }
-                }
-                author = next.agent;
-            }
-            if status == Status::Complete && delivered {
-                spoken.extend(previous);
-            }
-            status
+            dispatch.await
         };
-        crate::queue_runtime::finish(&self.app, &self.engine, &self.id, &self.entry, final_status);
+        if timed_out {
+            outcome.pending = None;
+            outcome.error =
+                Some("The discussion reached its time limit. No more handoffs will run.".into());
+            if final_status != Status::Unconfirmed {
+                final_status = Status::Cancelled;
+            }
+        }
+        outcome.elapsed_ms = self
+            .request
+            .elapsed_ms
+            .saturating_add(started.elapsed().as_millis() as u64);
+        if final_status != Status::Queued {
+            crate::session_changes::end(&self.engine, &self.id, &self.entry).await;
+        } else {
+            crate::session_changes::pause(&self.engine, &self.id, &self.entry);
+        }
+        crate::queue_runtime::finish(
+            &self.app,
+            &self.engine,
+            &self.id,
+            &self.entry,
+            final_status,
+            outcome,
+        );
         if final_status == Status::Complete
             && current_settings(&self.engine).is_ok_and(|settings| settings.notify_replies)
             && self
@@ -312,6 +538,7 @@ impl Run {
         &self,
         turn: &Scheduled,
         previous: Option<(collaboration::Agent, &str)>,
+        pending: Option<&crate::queue::PendingHandoff>,
     ) -> (crate::queue::Status, Option<String>) {
         use crate::queue::Status;
         let Ok(session) = self.engine.store.get_session(&self.id) else {
@@ -325,13 +552,12 @@ impl Run {
         else {
             return (Status::Unconfirmed, None);
         };
-        let linked = if turn.step.agent == collaboration::Agent::Codex {
-            session.provider_sessions.get("codex-desktop").cloned()
+        let isolated = turn.step.isolated(&self.request.delivery);
+        let app_route = if !isolated && turn.step.agent == collaboration::Agent::Codex {
+            codex_desktop::AppRoute::selected(&session)
         } else {
             None
         };
-        let desktop = turn.step.agent == collaboration::Agent::Codex
-            && (linked.is_some() || session.desktop_draft);
         let progress = Mutex::new(Progress {
             reply,
             provider_id: None,
@@ -371,10 +597,10 @@ impl Run {
                 cancelled: true,
             })
         } else {
-            self.execute(turn, &session, linked.as_deref(), previous, &progress)
+            self.execute(turn, &session, app_route, previous, pending, &progress)
                 .await
         };
-        if desktop || turn.step.agent == collaboration::Agent::Claude {
+        if app_route.is_some() || turn.step.agent == collaboration::Agent::Claude {
             if let Ok(mut jobs) = self.engine.jobs.lock() {
                 if let Some(job) = jobs
                     .get_mut(&self.id)
@@ -410,17 +636,17 @@ impl Run {
                 if !result.text.is_empty() {
                     progress.reply.content = result.text;
                 }
-                if !desktop && result.session_id.is_some() {
+                if !isolated && app_route.is_none() && result.session_id.is_some() {
                     progress.provider_id = result.session_id;
                 }
-                if !result.cancelled {
+                if !result.cancelled && !isolated {
                     if let Some(mut audience) = progress.reply.decision_audience.clone() {
                         if let Some(route) = audience
                             .routes
                             .iter_mut()
                             .find(|route| route.agent == turn.step.agent.id())
                         {
-                            if route.thread.is_none() && !desktop {
+                            if route.thread.is_none() && app_route.is_none() {
                                 route.thread = progress.provider_id.clone();
                             }
                         }
@@ -440,7 +666,7 @@ impl Run {
             Err(error) => {
                 let status = if progress.not_sent {
                     Status::NotSent
-                } else if !desktop || progress.remote_terminal {
+                } else if app_route.is_none() || progress.remote_terminal {
                     Status::Failed
                 } else if progress.reply.desktop_delivery_marker.is_some() {
                     Status::Unconfirmed
@@ -485,8 +711,9 @@ impl Run {
         &self,
         turn: &Scheduled,
         session: &Session,
-        thread: Option<&str>,
+        app_route: Option<codex_desktop::AppRoute<'_>>,
         previous: Option<(collaboration::Agent, &str)>,
+        pending: Option<&crate::queue::PendingHandoff>,
         progress: &Mutex<Progress>,
     ) -> Result<providers::ProviderResult, String> {
         let agent = turn.step.agent;
@@ -494,28 +721,64 @@ impl Run {
             collaboration::Agent::Codex => self.settings.codex_path.clone(),
             collaboration::Agent::Claude => self.settings.claude_path.clone(),
         };
-        let prompt = decisions::with_instructions(&turn.step.prompt(
+        let delivery = &self.request.delivery;
+        let isolated = turn.step.isolated(delivery);
+        // Only the first step of a resumed job may consume an approved
+        // snapshot. Later rounds may have identical roles and recipients.
+        let patch = if turn.step.needs_patch(delivery) {
+            Some(self.review_patch().await?)
+        } else if pending.is_some() {
+            self.review_patch().await.ok()
+        } else {
+            None
+        };
+        if let Some(paused) = pending {
+            let revision = patch.as_deref().map(|data| review_stamp("", Some(data)));
+            if paused.revision != revision
+                || turn.step.needs_patch(delivery) && paused.patch != patch
+            {
+                return Err("The task patch changed during the pause. The handoff was not sent. Review the changes and prepare a new handoff.".into());
+            }
+        }
+        let before = self.check_bindings(session)?;
+        let fresh = self.engine.store.get_session(&self.id)?;
+        let now = self.check_bindings(&fresh)?;
+        before.validate(&now)?;
+        let prompt = turn.step.prompt(
+            delivery,
             &self.original,
             self.brief.as_deref(),
             previous,
-        ));
+            patch.as_deref(),
+        )?;
+        let prompt = if isolated {
+            prompt
+        } else {
+            decisions::with_instructions(&prompt)
+        };
         let stopped = self
             .stops
             .get(agent.id())
             .ok_or("Missing stop channel.")?
             .clone();
-        if agent == collaboration::Agent::Codex && (thread.is_some() || session.desktop_draft) {
+        if *stopped.borrow() {
+            return Ok(providers::ProviderResult {
+                text: String::new(),
+                session_id: None,
+                cancelled: true,
+            });
+        }
+        if let Some(route) = app_route {
             let executable = providers::native_codex(executable.as_deref())?;
             let mut client = codex_desktop::Client::connect(&executable, None).await?;
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
             let selected_workspace = session
-                .workspace
-                .as_deref()
+                .effective_workspace()
                 .map(std::path::Path::new)
                 .unwrap_or(&self.engine.working_directory);
-            let (actual, workspace) = if let Some(thread) = thread {
+            let (actual, workspace) = if let Some(thread) = route.thread() {
                 let workspace = client.resume_with_workspace(thread).await?;
                 (thread.to_owned(), workspace)
             } else {
@@ -525,20 +788,36 @@ impl Run {
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
+            if matches!(route, codex_desktop::AppRoute::Local(_)) {
+                if !workspace.as_deref().is_some_and(|folder| {
+                    crate::queue::same_workspace(selected_workspace, std::path::Path::new(folder))
+                }) {
+                    return Err("Codex could not confirm this chat's workspace. Choose a workspace and start a new chat.".into());
+                }
+            } else if !delivery.allow_different_workspaces
+                && session.effective_workspace().is_some()
+                && workspace.as_deref().is_some_and(|folder| {
+                    !crate::queue::same_workspace(selected_workspace, std::path::Path::new(folder))
+                })
+            {
+                return Err("Codex Desktop reported a different working folder. Verify its workspace before sending.".into());
+            }
             let marker = uuid::Uuid::new_v4().to_string();
             let prompt = format!("{prompt}\n\n{}", codex_desktop::dispatch_marker(&marker)?);
             let corrections = self.steering(agent)?;
             lock(progress)?.reply.source_workspace = workspace;
-            self.persist_desktop_dispatch(progress, session, &actual, marker)?;
+            self.persist_desktop_dispatch(progress, session, route, &actual, marker)?;
             codex_desktop::run_turn_on_client(
                 client,
                 &actual,
                 &prompt,
+                session.codex_model.as_deref(),
+                session.codex_effort.as_deref(),
                 stopped,
                 corrections,
                 |event| self.receive(turn, Some(&actual), progress, event),
-                |approval| {
-                    request_approval(
+                |approval| async move {
+                    let (id, response) = request_approval(
                         &self.app,
                         &self.engine,
                         &self.id,
@@ -546,24 +825,44 @@ impl Run {
                         approval.title,
                         approval.method,
                         approval.details,
-                    )
-                    .1
+                    );
+                    let decision = tokio::time::timeout(Duration::from_secs(120), response).await;
+                    close_approval(&self.app, &self.engine, &id);
+                    matches!(decision, Ok(Ok(true)))
                 },
             )
             .await
         } else {
             let receive = |event| self.receive(turn, None, progress, event);
+            // Keep the directory alive until the provider has stopped. No user
+            // files or history are copied into this restricted review.
+            let review_folder = if isolated {
+                Some(
+                    tempfile::Builder::new()
+                        .prefix("review-")
+                        .tempdir_in(&self.engine.working_directory)
+                        .map_err(|error| {
+                            format!("Could not prepare a separate review folder: {error}")
+                        })?,
+                )
+            } else {
+                None
+            };
             let request = providers::ProviderRequest {
                 provider: agent.id().into(),
                 executable,
-                workspace: if agent == collaboration::Agent::Claude {
+                workspace: if let Some(folder) = &review_folder {
+                    Some(folder.path().to_string_lossy().into_owned())
+                } else if agent == collaboration::Agent::Claude {
                     claude_binding::workspace(session)
                         .map(|path| path.to_string_lossy().into_owned())
                 } else {
-                    session.workspace.clone()
+                    session.effective_workspace().map(str::to_owned)
                 }
                 .or_else(|| Some(self.engine.working_directory.to_string_lossy().into_owned())),
-                session_id: if agent == collaboration::Agent::Claude {
+                session_id: if isolated {
+                    None
+                } else if agent == collaboration::Agent::Claude {
                     claude_binding::thread(session).map(str::to_owned)
                 } else {
                     session.provider_sessions.get(agent.id()).cloned()
@@ -571,12 +870,21 @@ impl Run {
                 prompt,
                 model: (agent == collaboration::Agent::Claude)
                     .then(|| session.claude_model.clone())
-                    .flatten(),
+                    .unwrap_or_else(|| session.codex_model.clone()),
                 effort: (agent == collaboration::Agent::Claude)
                     .then(|| session.claude_effort.clone())
-                    .flatten(),
+                    .unwrap_or_else(|| session.codex_effort.clone()),
             };
-            lock(progress)?.reply.source_workspace = request.workspace.clone();
+            if isolated {
+                let mut state = lock(progress)?;
+                state.reply.decision_audience = None;
+                state
+                    .reply
+                    .activity
+                    .push("Fresh restricted review · no linked chat".into());
+            } else {
+                lock(progress)?.reply.source_workspace = request.workspace.clone();
+            }
             if agent == collaboration::Agent::Claude {
                 let profile = claude_binding::profile(session, &self.settings)?;
                 let assigned_session = request
@@ -592,9 +900,14 @@ impl Run {
                         }
                     };
                 lock(progress)?.claude_profile = Some(profile.clone());
-                let corrections = self.steering(agent)?;
+                let corrections = if isolated {
+                    mpsc::channel(1).1
+                } else {
+                    self.steering(agent)?
+                };
                 claude_cli::run(
                     request,
+                    isolated,
                     &profile,
                     &assigned_session,
                     stopped,
@@ -624,7 +937,7 @@ impl Run {
                 )
                 .await
             } else {
-                providers::run(request, stopped, receive).await
+                providers::run(request, isolated, stopped, receive).await
             }
         }
     }
@@ -633,6 +946,7 @@ impl Run {
         &self,
         progress: &Mutex<Progress>,
         captured: &Session,
+        route: codex_desktop::AppRoute<'_>,
         thread: &str,
         marker: String,
     ) -> Result<(), String> {
@@ -650,7 +964,7 @@ impl Run {
             }
         }
         let (snapshot, ()) = self.engine.store.update_session(&self.id, |session| {
-            if session.workspace != captured.workspace
+            if session.effective_workspace() != captured.effective_workspace()
                 || session.desktop_draft != captured.desktop_draft
                 || session.route_bindings.get("codex") != captured.route_bindings.get("codex")
                 || session.provider_sessions.get("codex-desktop")
@@ -664,10 +978,7 @@ impl Run {
                 .find(|saved| saved.id == reply.id && saved.status == "running")
                 .ok_or("The pending Codex reply no longer exists.")?;
             *saved = reply.clone();
-            session
-                .provider_sessions
-                .insert("codex-desktop".into(), thread.into());
-            session.desktop_draft = false;
+            route.bind(session, thread)?;
             session.updated_at = storage::now();
             Ok(())
         })?;
@@ -700,8 +1011,15 @@ impl Run {
         let Ok(mut progress) = progress.lock() else {
             return;
         };
-        if let Some(provider_id) = event.session_id.filter(|_| thread.is_none()) {
+        if let Some(provider_id) = event
+            .session_id
+            .filter(|_| thread.is_none() && !turn.step.isolated(&self.request.delivery))
+        {
             progress.provider_id = Some(provider_id);
+        }
+        if event.kind == "usage" {
+            crate::usage::record(&mut progress.reply.usage, &event.text);
+            return;
         }
         let mut steering = None;
         let persist_immediately = match event.kind.as_str() {
@@ -759,6 +1077,8 @@ impl Run {
         progress: &Progress,
         steering: Option<SteeringChange>,
     ) -> Result<(), String> {
+        // Preserve full snapshots for steering, terminal transitions and recovery.
+        let can_patch = steering.is_none() && progress.reply.status == "running";
         let edit = |session: &mut Session| {
             let index = session
                 .messages
@@ -819,7 +1139,49 @@ impl Run {
                 .store
                 .update_session_preserving_reply(&self.id, edit)
         }?;
+        if can_patch && snapshot.messages.len() > 100 {
+            let data = serde_json::json!({
+                "id":snapshot.id,"revision":snapshot.revision,
+                "updatedAt":snapshot.updated_at,
+                "providerSessions":snapshot.provider_sessions,
+                "claudeRunProfile":snapshot.claude_run_profile,
+                "messageCount":snapshot.messages.len(),
+                "replyPatch":progress.reply,
+            });
+            if self.app.emit("session-updated", data).is_ok() {
+                return Ok(());
+            }
+        }
         publish_session(&self.app, &snapshot);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod collaboration_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_findings_need_unchanged_evidence_to_pause() {
+        assert_eq!(
+            review_stamp("same\n", Some("patch 1")),
+            review_stamp("same", Some("patch 1"))
+        );
+        assert_ne!(
+            review_stamp("same", Some("patch 1")),
+            review_stamp("same", Some("patch 2"))
+        );
+        assert_ne!(review_stamp("same", None), review_stamp("changed", None));
+    }
+
+    #[test]
+    fn handoff_does_not_reset_the_time_budget() {
+        assert_eq!(remaining_time(None, 5), None);
+        assert_eq!(remaining_time(Some(0), 0), None);
+        assert_eq!(
+            remaining_time(Some(1), 12_000),
+            Some(Duration::from_secs(48))
+        );
+        assert_eq!(remaining_time(Some(1), 70_000), Some(Duration::ZERO));
     }
 }

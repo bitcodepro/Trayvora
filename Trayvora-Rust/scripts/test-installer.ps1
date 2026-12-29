@@ -6,6 +6,14 @@ if ((Get-FileHash -LiteralPath $report.installer -Algorithm SHA256).Hash -ne $re
     throw 'Installer checksum mismatch.'
 }
 
+
+function Assert-Publisher([string]$Path) {
+    if (!$report.signerThumbprint) { return }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $report.signerThumbprint -or
+        !$signature.TimeStamperCertificate) { throw "Publisher or timestamp mismatch for $Path." }
+}
+Assert-Publisher $report.installer
 $runtime = Join-Path $project '.runtime'
 $fixture = Join-Path $runtime ('installer-smoke-' + [guid]::NewGuid().ToString('N'))
 $install = Join-Path $fixture 'app'
@@ -18,6 +26,14 @@ try {
     if (!$installer.WaitForExit(180000)) { $installer.Kill($true); throw 'Installer timed out.' }
     if ($installer.ExitCode -ne 0) { throw "Installation failed with exit code $($installer.ExitCode)." }
     $null = & (Join-Path $PSScriptRoot 'verify-resources.ps1') -Project $project -ResourceRoot $install
+    $installedExe = Join-Path $install 'Trayvora-Rust.exe'
+    if (!$report.installedApplicationSha256 -or (Get-FileHash -LiteralPath $installedExe).Hash -ne $report.installedApplicationSha256) {
+        throw 'Installed application checksum mismatch.'
+    }
+    Assert-Publisher $installedExe
+    if ($report.channelSha256 -and (Get-FileHash -LiteralPath (Join-Path $install 'update-channel.json')).Hash -ne $report.channelSha256) {
+        throw 'Installed public update policy does not match the packaged policy.'
+    }
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $install 'Trayvora-Rust.exe'), '--mcp')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
