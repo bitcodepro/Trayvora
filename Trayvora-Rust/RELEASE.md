@@ -1,5 +1,14 @@
 # Windows releases
 
+## GitHub CI/CD
+
+Windows CI now builds and tests only the Rust application. Every PR into main runs release-profile Rust tests, update tooling tests, packaging and installer smoke test under the existing required check. Pushes to main that change Rust or its workflow automatically publish the next patch release, unless the commit message contains `[skip release]`. Manual runs default to checks only; set **publish** to true on main to request publication. To choose a version explicitly, create a new lightweight `trayvora-rust-vX.Y.Z` tag on current main. A tag on an older revision is not published as Latest.
+
+The read-only package job builds once, tests and smoke-tests the installer, then uploads the exact verified ZIP, installer, checksums and verification reports. A separate write-scoped job verifies identity and hashes before publishing only ZIP, installer and SHA256SUMS as a normal Latest release. It refuses to overwrite assets, republish an older tag, or publish after main advances. Re-running an already published version does not allocate another version. CI distribution is unsigned and does not configure the updater channel: the signed update process below remains separate.
+
+C# Classic source and historical releases remain available, but no Classic build or publishing workflow runs.
+
+
 Use PowerShell 7 and the build prerequisites from README.md. The packaging and update scripts never upload releases. They have two independent signing steps.
 
 * Windows Authenticode uses a code signing certificate in the publisher's current-user certificate store and an RFC 3161 timestamp service. It signs both the application and the installer.
@@ -79,7 +88,7 @@ if ($LASTEXITCODE) { throw 'Verification failed.' }
 
 The signer reads the application version from the native Windows file metadata, checks the x64 PE header and validates the signature against the pinned key before writing. The update manifest and policy creation commands refuse to overwrite earlier releases. An update replaces only the native executable. Use an installer for Whisper runtime, model, trust policy or resource changes.
 
-For GitHub Releases, upload the exact `Trayvora-Rust.exe` from `$r.application` under the version tag. After verifying that download, upload `$output` as `manifest.json` under the channel tag. Keep old version assets available. No CI job publishes a channel. Pull requests run a separate unsigned build and installation smoke test on a disposable GitHub-hosted Windows runner with read-only repository permissions and no publisher secrets.
+For GitHub Releases, upload the exact `Trayvora-Rust.exe` from `$r.application` under the version tag. After verifying that download, upload `$output` as `manifest.json` under the channel tag. Keep old version assets available. No CI job publishes a channel. Pull requests run an unsigned release-profile build, tests and installation smoke test on a disposable GitHub-hosted Windows runner with read-only repository permissions and no publisher secrets.
 
 For either host publish the exact signed EXE first. Retrieve its bytes and run `verify` against the downloaded file before publishing the JSON at the configured manifest URL. Test a real upgrade from the previous version on a disposable machine and check startup, rollback and the selected data directory. Keep the private key, local report and signing scripts off the web server.
 

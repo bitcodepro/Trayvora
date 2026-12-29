@@ -80,7 +80,7 @@ if (Test-Path -LiteralPath (Join-Path $portable 'trayvora-data')) { throw 'The s
 
 $zip = Join-Path $output "$name.zip"
 Compress-Archive -Path $portable -DestinationPath $zip
-$installer = Join-Path $output $installers[0].Name
+$installer = Join-Path $output "Trayvora-Rust-$version-win-x64-setup.exe"
 Copy-Item -LiteralPath $installers[0].FullName -Destination $installer
 $sums = foreach ($file in @($zip, $installer)) {
     "$((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($file))"
