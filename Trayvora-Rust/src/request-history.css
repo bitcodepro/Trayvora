@@ -1,0 +1,64 @@
+.modal.request-history {
+  width: min(1000px, 94vw);
+  max-width: none;
+}
+
+.request-history-body {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) 1fr;
+  gap: 16px;
+  min-height: 0;
+}
+
+.request-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.request-history-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 46vh;
+  overflow: auto;
+  border: 1px solid var(--border, #8884);
+  border-radius: 6px;
+}
+
+.request-history-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.request-history-list li span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.request-history-list li[aria-selected="true"] {
+  background: var(--accent-soft, #8882);
+}
+
+.request-history-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.request-history-detail label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.request-history-detail textarea {
+  width: 100%;
+  resize: vertical;
+}

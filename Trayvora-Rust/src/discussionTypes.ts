@@ -1,0 +1,97 @@
+import type { AgentActivity } from "./WorkLog";
+import type { Delivery, Transfer } from "./WorkflowPlan";
+import type { Appearance } from "./appearance";
+import type { Usage } from "./WorkspaceHealth";
+
+export type Message = {
+  id: string;
+  usage?: Usage;
+  role: string;
+  agent: string;
+  content: string;
+  status: string;
+  activity?: string[];
+  deliveryId?: string;
+  activityDetails?: AgentActivity[];
+  attachmentIds?: string[];
+  error?: string;
+  remoteTurnId?: string;
+  remoteThreadId?: string;
+  desktopDeliveryMarker?: string;
+  decision?: {
+    question: string;
+    options: string[];
+    audience: { routes: { agent: string }[] };
+    resolutionPostId?: string | null;
+  } | null;
+  resolvesDecision?: string | null;
+};
+export type SavedDraft = {
+  text: string;
+  recipient: string;
+  delivery: Delivery;
+  attachmentIds: string[];
+};
+export type QueueEntry = {
+  id: string;
+  recipient: string;
+  text: string;
+  status: string;
+  delivery?: Delivery;
+  pendingHandoff?: Transfer | null;
+  decisionRoute?: { agent: string } | null;
+};
+export type Session = {
+  routeBindings?: Record<string,string>;
+  claudePermissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | null;
+  revision?: number;
+  queuePaused?: boolean;
+  queue?: QueueEntry[];
+  draft?: SavedDraft | null;
+  id: string;
+  title: string;
+  workspace: string | null;
+  codexModel?: string | null;
+  codexEffort?: string | null;
+  claudeModel?: string | null;
+  claudeEffort?: string | null;
+  explorerFolders?: string[];
+  messages: Message[];
+  missingLegacyAttachments?: string[];
+  updatedAt: number;
+  providerSessions?: Record<string, string>;
+  desktopDraft?: boolean;
+  sharedBrief?: string;
+  parentRoom?: string;
+  claudeRunProfile?: string | null;
+  claudeBinding?: {
+    profile: string;
+    workspace: string;
+    title: string;
+    threadId: string;
+  } | null;
+};
+export type Preferences = {
+  composerHeight?: number;
+  openaiSpeed?: number;
+  theme: "system" | "dark" | "light";
+  transcriptionBackend?: "whisper" | "openai";
+  speechBackend?: "windows" | "openai";
+  followActiveIde?: boolean;
+  notifyReplies?: boolean;
+  plainReplies?: boolean;
+  openaiTranscriptionModel?: string;
+  openaiVoice?: string;
+  speechRate?: number;
+  openaiQuestionModel?: string;
+  allowAudioMcp?: boolean;
+  codexPath?: string;
+  claudePath?: string;
+  claudeProfile?: string | null;
+  whisperPath?: string;
+  whisperModelPath?: string;
+  sessionsWidth?: number;
+  filesWidth?: number;
+  allowAppearanceMcp?: boolean;
+  appearance?: Appearance;
+};

@@ -1,0 +1,584 @@
+/* The transcript and its task indicator share a single reading column. */
+.wb .run-progress {
+  container: progress / inline-size;
+  flex: none;
+  padding: 13px 0;
+  background: color-mix(in srgb, var(--side), transparent 45%);
+  border-bottom: 1px solid var(--soft);
+}
+.wb .run-feed,
+.wb .run-track {
+  box-sizing: border-box;
+  width: min(100%, 930px);
+  margin-inline: auto;
+  padding-inline: clamp(20px, 2.4vw, 45px);
+}
+.wb .run-track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.wb .run-track button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 4px;
+  height: 28px;
+  min-height: 0;
+  color: inherit;
+  border-radius: 7px;
+  background: transparent;
+  border: 0;
+  font-size: 12.7px;
+}
+.wb .run-stage:first-child { margin-inline-start: -4px; }
+.wb .run-stage.is-live { color: var(--purple); background: var(--tint); padding-inline: 10px; }
+.wb .run-bridge {
+  position: relative;
+  height: 1px;
+  flex: 1;
+  min-width: 13px;
+  max-width: 64px;
+  margin: 0 2px;
+  background: var(--strong);
+}
+.wb .run-bridge::after {
+  position: absolute;
+  content: "";
+  width: 5px;
+  height: 5px;
+  top: -2.5px;
+  right: 0;
+  border-top: 1px solid var(--strong);
+  border-right: 1px solid var(--strong);
+  transform: rotate(45deg);
+}
+.wb .run-parallel { color: var(--muted); }
+.wb .run-track .run-control {
+  flex: none;
+  width: 27px;
+  height: 27px;
+  border: 1px solid var(--strong);
+  background: var(--field);
+  color: var(--muted);
+}
+.wb .run-track button:hover { background: var(--active); color: var(--text); }
+.wb .run-track .run-summary-link, .wb .run-ok { color: var(--green); }
+.wb .run-track .run-control.stop, .wb .run-bad { color: var(--red); }
+.wb .run-track .run-control.paused, .wb .run-warn { color: var(--amber); }
+.wb .run-position {
+  margin-left: auto;
+  margin-right: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+@container progress (max-width: 680px) {
+  .wb .run-track { gap: 6px; padding-inline: 16px; }
+  .wb .run-track .run-stage { padding-inline: 4px; gap: 5px; }
+  .wb .run-summary-link > span { display: none; }
+}
+@container progress (max-width: 590px) {
+  .wb .run-stage:not(.is-live) > span,
+  .wb .run-elapsed { display: none; }
+  .wb .run-track .run-bridge { min-width: 6px; max-width: 24px; }
+}
+@container progress (max-width: 425px) {
+  .wb .run-track { gap: 4px; padding-inline: 10px; }
+  .wb .run-track .run-stage > span, .wb .run-track .run-bridge { display: none; }
+  .wb .run-track .run-position { font-size: 11px; }
+}
+@container progress (max-width: 325px) {
+  .wb .run-track .run-position { font-size: 0; margin-right: 0; }
+  .wb .run-track .run-stage { padding-inline: 2px; }
+}
+
+/* Message content deliberately retains the native text selection and typography hooks. */
+.wb .conversation:has(> .run-feed) {
+  flex: 1 1 0%;
+  min-height: 0;
+  padding: 0;
+  overflow: auto;
+  scrollbar-gutter: stable both-edges;
+}
+.wb .run-feed, .wb .run-discussion > div {
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+  padding-top: 23px;
+  padding-bottom: 12px;
+}
+.wb .run-feed .message {
+  position: relative;
+  margin: 0;
+  padding-left: 41px;
+  min-width: 0;
+  max-width: 100%;
+  scroll-margin-top: 10px;
+}
+.wb .run-feed .message-header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  min-height: 29px;
+  flex-wrap: wrap;
+  color: var(--look-chat-details-color, var(--text));
+  font-family: var(--look-chat-details-font, inherit);
+  font-size: var(--look-chat-details-size, 14.5px);
+}
+.wb .run-feed .message-header > strong { font-weight: 630; }
+.wb .run-feed .message-header .avatar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 29px;
+  width: 29px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--amberbg);
+  border: 1px solid color-mix(in srgb, var(--amber), transparent 83%);
+}
+.wb .run-feed .message-header .avatar.codex { background: #060609; border-color: #ffffff26; }
+.wb .run-feed .avatar img { height: 23px; width: 23px; }
+.wb .run-feed .run-role {
+  color: var(--look-chat-details-color, var(--muted));
+  font-size: .8em;
+  font-weight: 480;
+  padding: 2px 6px;
+  background: var(--lift);
+  border-radius: 5px;
+}
+.wb .run-feed .message-header time {
+  color: var(--look-chat-details-color, var(--dim));
+  font-size: .81em;
+  font-variant-numeric: tabular-nums;
+}
+.wb .run-feed .message-header .subtle { color: var(--muted); font-size: .87em; }
+.wb .run-feed .message > .message-text {
+  margin-top: 6px;
+  padding: 0;
+  max-width: 78ch;
+  min-width: 0;
+  line-height: 1.62;
+  color: var(--look-agent-replies-color, var(--look-interface-color, var(--body)));
+  font-family: var(--look-agent-replies-font, inherit);
+  font-size: var(--look-agent-replies-size, var(--look-interface-size, var(--base, 15px)));
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.wb .run-feed .message > .message-text:empty { display: none; }
+.wb .run-feed .message-text > :first-child { margin-top: 0; }
+.wb .run-feed .message-text > :last-child { margin-bottom: 0; }
+.wb .run-feed .message-text :not(pre) > code {
+  color: var(--look-code-color, var(--appearance-code-ink, var(--purple)));
+  font-size: var(--look-code-size, .88em);
+  font-family: var(--look-code-font, var(--font-code, monospace));
+  letter-spacing: -.02em;
+  background: var(--appearance-code-bg, var(--lift));
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.wb .run-feed .message-text pre {
+  background: var(--appearance-code-bg, var(--field));
+  border-color: var(--stroke);
+  white-space: pre;
+  overflow: auto;
+}
+.wb .run-feed .message-text .markdown-link {
+  display: inline;
+  height: auto;
+  padding: 0;
+  white-space: normal;
+  font: inherit;
+  color: var(--purple);
+}
+.wb .run-feed .message-text blockquote { margin: 8px 0; border-left: 3px solid var(--strong); padding-left: 14px; }
+.wb .run-feed .message.user {
+  padding: 0;
+  align-self: flex-end;
+  max-width: 83%;
+}
+.wb .run-feed .message.user > .message-text {
+  margin-top: 0;
+  max-width: none;
+  padding: 13px 17px;
+  border-radius: 15px 15px 3px 15px;
+  border: 1px solid color-mix(in srgb, var(--purple), transparent 84%);
+  background: var(--bubble);
+  font-size: var(--look-user-messages-size, var(--look-interface-size, var(--base, 15px)));
+  font-family: var(--look-user-messages-font, inherit);
+  color: var(--look-user-messages-color, var(--look-interface-color, var(--text)));
+  line-height: 1.58;
+}
+.wb .run-feed .message.user .message-header {
+  justify-content: flex-end;
+  font-size: var(--look-chat-details-size, 12px);
+  color: var(--look-chat-details-color, var(--muted));
+}
+.wb .run-feed .message.user .message-header:not(:has(.subtle)) {
+  position: absolute;
+  opacity: 0;
+  z-index: 2;
+  right: 0;
+  bottom: calc(100% - 3px);
+  min-height: 24px;
+  width: max-content;
+  max-width: min(78vw, 280px);
+  background: var(--bg);
+  border-radius: 7px;
+  transition: opacity .12s ease;
+}
+.wb .run-feed .message.user:is(:hover,:focus-within) .message-header:not(:has(.subtle)),
+.wb .run-feed .message.user .message-header:has(.reply-menu) { opacity: 1; }
+.wb .run-feed .message.user .message-header:has(.subtle) { margin-bottom: 3px; }
+.wb .run-feed .message.user .post-recipient { color: var(--dim); }
+.wb .run-feed .message.user .error { margin-top: 7px; }
+
+/* Selection-aware copy, forwarding and review actions. */
+.wb .run-feed .reply-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  margin: 0 0 0 auto;
+  color: var(--dim);
+}
+.wb .run-feed .reply-actions > button, .wb .run-feed .run-stop-agent {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 0;
+  height: 25px;
+  width: 26px;
+  padding: 0;
+  color: var(--dim);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.wb .run-feed .reply-actions button:has(.reply-forward) { width: auto; padding-inline: 6px; }
+.wb .run-feed .run-stop-agent { color: var(--red); }
+.wb .run-feed .reply-actions .reply-copied { color: var(--green); }
+.wb .run-feed .reply-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 100;
+  background: var(--appearance-menu-bg, var(--field));
+  color: var(--body);
+  padding: 5px;
+  border: 1px solid var(--strong);
+  box-shadow: 0 12px 30px #0003;
+  border-radius: 9px;
+  display: grid;
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  min-width: 160px;
+}
+.wb .run-feed .reply-menu button {
+  display: flex;
+  justify-content: flex-start;
+  gap: 7px;
+  min-height: 31px;
+  padding: 6px 10px;
+  border: none;
+  color: var(--body);
+  font-size: 12.5px;
+  background: transparent;
+}
+.wb .run-feed :is(.reply-actions button, .run-stop-agent):hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.wb .run-feed .reply-comparison { background: var(--side); border-color: var(--strong); }
+.wb .run-feed .reply-comparison h3 { display: flex; gap: 8px; align-items: center; }
+.wb .run-feed .reply-comparison .message-text { user-select: text; line-height: 1.6; overflow-wrap: anywhere; }
+.wb .run-feed button.compare-trigger {
+  display: flex;
+  align-self: center;
+  justify-content: center;
+  color: var(--body);
+  background: transparent;
+  font-size: 12.8px;
+  border: 0;
+  gap: 7px;
+  padding: 5px 9px;
+  margin: 0;
+  min-height: 30px;
+}
+.wb .run-feed .message button.compare-trigger { color: var(--purple); margin: 4px 0 0; }
+.wb .run-feed button.compare-trigger:hover { background: var(--hover); }
+
+/* Inline activity. Details remain selectable, including stderr and exit codes. */
+.wb .run-feed .work-log {
+  margin: 8px 0 0;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--look-activity-color, var(--muted));
+  font-size: var(--look-activity-size, 12.5px);
+  font-family: var(--look-activity-font, inherit);
+}
+.wb .run-feed .work-log-toggle {
+  padding: 0 7px 0 0 !important;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 27px;
+  font: inherit;
+  font-weight: 430;
+  color: inherit;
+  gap: 7px;
+  white-space: nowrap;
+}
+.wb .run-feed .work-log-toggle > :is(span,svg):not(.work-log-current) { flex: none; }
+.wb .run-feed .work-log-current {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wb .run-feed .work-log-count { font-size: 1em; color: inherit; }
+.wb .run-feed .work-log-toggle:hover { color: var(--text); }
+.wb .run-feed .work-log.is-working .work-log-toggle {
+  min-height: 33px;
+  gap: 9px;
+  margin-top: 3px !important;
+  padding: 5px 10px !important;
+  background: var(--field) !important;
+  border: 1px solid var(--stroke) !important;
+  border-radius: 7px;
+}
+.wb .run-feed .work-log.is-working .work-log-toggle:hover { border-color: var(--strong) !important; }
+.wb .run-feed .work-log-spinner { color: var(--purple); }
+.wb .run-feed .work-log-failure { color: var(--red); font-weight: 550; }
+.wb .run-feed .work-log-current.is-command {
+  font: var(--look-activity-size, 12px)/1.45 var(--font-code, monospace);
+  color: var(--look-activity-color, var(--body));
+}
+.wb .run-feed .work-log-body {
+  margin-top: 6px;
+  background: var(--field);
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+}
+.wb .run-feed .work-log-caption {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--soft);
+}
+.wb .run-feed .work-log-caption strong { color: var(--text); }
+.wb .run-feed .work-log-caption button {
+  margin-left: auto;
+  color: var(--purple);
+  font-size: 12px;
+  padding: 0 4px;
+}
+.wb .run-feed .work-log .work-log-step { font: inherit; color: inherit; }
+.wb .run-feed .work-log .work-log-step.is-selected {
+  color: var(--text);
+  border-color: var(--accentstroke) !important;
+  background: var(--tint) !important;
+}
+.wb .run-feed .work-log .tool-details { color: var(--body); background: transparent; }
+.wb .run-feed .tool-details-content :is(pre,p) { font-size: var(--look-activity-size, 12px); }
+.wb .run-feed .tool-details-section pre { background: var(--bg); }
+.wb .run-feed .tool-details-ask { color: var(--purple); }
+
+/* Review references are supplied by the task evidence record, never arbitrary URLs. */
+.wb .run-findings { display: grid; gap: 7px; justify-items: start; margin-top: 10px; }
+.wb .run-finding {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border: 1px solid var(--amberline);
+  border-radius: 10px;
+  background: var(--amberbg);
+  color: var(--amber);
+}
+.wb .run-finding:hover { border-color: var(--amber); }
+.wb .run-references .run-finding { background: var(--field); border-color: var(--stroke); color: var(--muted); }
+.wb .run-references .run-finding:hover { border-color: var(--accentstroke); }
+.wb .run-references .run-finding :is(strong,svg) { color: var(--purple); }
+.wb .run-finding > svg { margin-top: 2px; flex: none; }
+.wb .run-finding > input[type="checkbox"] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 3px 0 0;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--purple);
+}
+.wb .run-finding .run-finding-link {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  height: auto;
+  gap: 10px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.52;
+  color: var(--body);
+  font-size: var(--look-agent-replies-size, 14px);
+  font-weight: 420;
+}
+.wb .run-finding-link svg { color: var(--amber); flex: none; }
+.wb .run-finding-link strong {
+  display: block;
+  margin-bottom: 4px;
+  font: 500 12px/1.5 var(--font-code, monospace);
+  color: var(--amber);
+}
+
+/* Only the latest contiguous, completed discussion can be folded. */
+.wb .run-feed .run-result {
+  background: color-mix(in srgb, var(--green), transparent 94%);
+  border: 1px solid color-mix(in srgb, var(--green), transparent 74%);
+  padding: 16px 19px;
+  border-radius: 12px;
+}
+.wb .run-feed .run-result-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 580;
+  color: var(--green);
+  margin-bottom: 7px;
+}
+.wb .run-result-heading > span {
+  margin-left: auto;
+  font-weight: 430;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.wb .run-result.has-failures {
+  background: var(--amberbg);
+  border-color: var(--amberline);
+}
+.wb .run-result.has-failures .run-result-heading { color: var(--amber); }
+.wb .run-feed .message.result-message { padding-left: 0; }
+.wb .run-feed .message.result-message .message-text { max-width: none; font-size: var(--look-agent-replies-size, 14.5px); }
+.wb .run-result-actions { margin-top: 12px; }
+.wb .run-result-actions .run-outcome, .wb .run-result-actions .run-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wb .run-result-actions .run-actions { margin-top: 13px; }
+.wb .run-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 25px;
+  border-radius: 6px;
+  background: var(--wash);
+  color: var(--green);
+  padding: 3px 7px;
+  font-size: 12px;
+  font-weight: 490;
+}
+.wb .run-chip.attention { color: var(--amber); background: var(--amberbg); }
+.wb .run-chip.failed { color: var(--red); background: color-mix(in srgb, var(--red), transparent 89%); }
+.wb .run-no-checks { color: var(--muted); font-size: 12px; }
+.wb .run-caveat { margin-top: 12px; color: var(--body); font-size: 14px; line-height: 1.6; }
+.wb .run-caveat strong { color: var(--text); font-weight: 570; }
+.wb .run-feed .run-button, .wb .run-discussion > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  min-height: 32px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 490;
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid var(--strong);
+  cursor: pointer;
+}
+.wb .run-feed .run-button:hover, .wb .run-discussion > summary:hover { background: var(--hover); }
+.wb .run-feed .run-button.primary {
+  color: var(--look-buttons-color, var(--appearance-primary-ink, var(--ink)));
+  font-weight: 610;
+  border-color: transparent;
+  background: var(--primary);
+}
+.wb .run-feed .run-button.primary:hover { filter: brightness(1.06); }
+.wb .run-discussion > summary { list-style: none; }
+.wb .run-discussion > summary::-webkit-details-marker { display: none; }
+.wb .run-discussion > summary svg:last-child { margin-left: auto; }
+.wb .run-discussion[open] > summary svg:first-child { transform: rotate(-180deg); }
+.wb .run-evidence {
+  font-size: 13px;
+  background: var(--field);
+  padding: 11px;
+  margin-top: 12px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke);
+  color: var(--body);
+}
+.wb .run-evidence > button {
+  display: flex;
+  gap: 10px;
+  text-align: left;
+  width: 100%;
+  padding: 6px;
+  height: auto;
+  border: 0;
+  color: var(--purple);
+}
+.wb .run-evidence > button:first-of-type { margin-top: 6px; }
+.wb .run-evidence > button span:first-of-type { margin-right: auto; overflow-wrap: anywhere; white-space: normal; }
+.wb .run-evidence > details { margin-top: 8px; }
+.wb .run-evidence > details > summary { cursor: pointer; overflow-wrap: anywhere; }
+.wb .run-evidence > details pre {
+  padding: 9px;
+  white-space: pre-wrap;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  max-height: 230px;
+  overflow: auto;
+  user-select: text;
+}
+@container chat (max-width: 620px) {
+  .wb .run-feed { padding-inline: 14px; }
+  .wb .run-feed .message { padding-left: 35px; }
+  .wb .run-feed .reply-forward { display: none; }
+  .wb .run-feed .reply-actions button:has(.reply-forward) { width: 26px; padding-inline: 0; }
+  .wb .run-feed .message-header { gap: 6px; }
+  .wb .run-feed .message.user { max-width: 92%; }
+  .wb .run-feed .message.user .message-header:not(:has(.subtle)) { max-width: 86cqw; }
+}
+@media (max-height: 720px) {
+  .wb .run-progress { padding-block: 9px 8px; }
+  .wb .run-feed, .wb .run-discussion > div { gap: 16px; padding-block: 14px 8px; }
+  .wb .run-feed .work-log { margin-top: 5px; }
+  .wb .run-feed .message > .message-text { margin-top: 3px; font-size: var(--look-agent-replies-size, 14.5px); }
+  .wb .run-feed .message.user > .message-text { padding: 10px 14px; }
+  .wb .run-feed .run-findings { margin-top: 7px; }
+  .wb .run-feed .run-finding { padding: 10px 12px; }
+}

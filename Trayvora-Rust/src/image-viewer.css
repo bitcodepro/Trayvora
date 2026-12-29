@@ -1,0 +1,157 @@
+.image-viewer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  backdrop-filter: blur(5px);
+}
+.image-viewer-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1320px, 100%);
+  height: min(900px, 100%);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-pop);
+  background: var(--bg-elev);
+  color: var(--text);
+}
+.image-viewer-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 54px;
+  padding: 8px 12px 8px 20px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.image-viewer-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.image-viewer-dimensions {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.image-viewer-header button,
+.image-viewer-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 6px 9px;
+  margin: 0;
+  background: var(--bg-elev2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+}
+.image-viewer-header button:hover,
+.image-viewer-controls button:hover {
+  background: var(--bg-hover-strong);
+  color: var(--text);
+}
+.image-viewer-dialog button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.image-viewer-dialog button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.image-viewer-viewport {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  min-height: 0;
+  touch-action: none;
+  cursor: grab;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.image-viewer-viewport.is-dragging {
+  cursor: grabbing;
+}
+.image-viewer-viewport img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  max-height: none;
+  transform-origin: center;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.image-viewer-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--red);
+}
+.image-viewer-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.image-viewer-help {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}
+.image-viewer-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.image-viewer-controls output {
+  min-width: 55px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 640px) {
+  .image-viewer-backdrop {
+    padding: 8px;
+  }
+  .image-viewer-dialog {
+    height: 100%;
+    border-radius: var(--radius);
+  }
+  .image-viewer-header {
+    padding-left: 12px;
+  }
+  .image-viewer-dimensions,
+  .image-viewer-help {
+    display: none;
+  }
+  .image-viewer-footer {
+    justify-content: center;
+    padding: 8px;
+  }
+  .image-viewer-controls {
+    gap: 4px;
+  }
+}

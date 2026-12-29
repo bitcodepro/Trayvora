@@ -1,0 +1,40 @@
+{
+  "runtime": {
+    "url": "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.5/whisper-bin-x64.zip",
+    "bytes": 4092743,
+    "sha256": "2a0e85915d0ff9e2a1d1b45b19973f05fbcdfb51d3af03557454acf6ccaa5e8a"
+  },
+  "modelUrl": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+  "files": [
+    {
+      "path": "whisper/whisper-cli.exe",
+      "bytes": 488960,
+      "sha256": "26EAF608BF3DC77155F73656E5F2C6C30A058935B2F916CD4F82282CE27450FF"
+    },
+    {
+      "path": "whisper/whisper.dll",
+      "bytes": 484864,
+      "sha256": "C80D35CC1B9E4F065F5F493C4323804E6820A3A9126E47D1E8BFC326A0C7A48F"
+    },
+    {
+      "path": "whisper/ggml.dll",
+      "bytes": 67072,
+      "sha256": "8AC3A2BDA25F9D9093251EAFDE2F492E8C2DDBCA5F6A9BD96EDB880FDAB31D00"
+    },
+    {
+      "path": "whisper/ggml-base.dll",
+      "bytes": 636416,
+      "sha256": "641E9CE80D9C86E6FC40CC66BD1323D0577604268FCC923E529331A27CF30A9B"
+    },
+    {
+      "path": "whisper/ggml-cpu.dll",
+      "bytes": 782848,
+      "sha256": "411289CD6CA55DE2215E6C3D0808DB8FA62634A024CC220C4BF9CF289551ACAC"
+    },
+    {
+      "path": "models/ggml-base.bin",
+      "bytes": 147951465,
+      "sha256": "60ED5BC3DD14EEA856493D334349B405782DDCAF0028D4B5DF4088345FBA2EFE"
+    }
+  ]
+}

@@ -1,0 +1,224 @@
+.wb .files:has(> .sc) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--side);
+  padding: 0;
+}
+.wb .sc {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  color: var(--body);
+  font-size: 13px;
+  --pad: clamp(11px, 1.1vw, 18px);
+}
+.wb .sc :is(button,summary) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  min-width: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: inherit;
+  font: inherit;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.wb .sc svg { flex: none; stroke-width: 1.7 }
+.wb .sc :is(button,summary):hover:not(:disabled) { background: var(--hover); color: var(--text) }
+.wb .sc button:disabled { cursor: default; opacity: .52 }
+.wb .sc :is(button,summary,select):focus-visible { outline: 2px solid var(--purple); outline-offset: -2px }
+.wb .sc :is(p,h3,pre) { margin: 0 }
+.wb .sc p { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 10px 0; overflow-wrap: anywhere }
+.wb .sc h3 {
+  color: var(--dim); letter-spacing: .075em; text-transform: uppercase;
+  font-size: 11px; line-height: 16px; font-weight: 650; margin-bottom: 10px;
+}
+.wb .sc :is(.sc-file-list button>span:nth-child(2),.sc-footer span,.sc-mini button span,.sc-solid span,.sc-line span:first-child,.sc-review-code>div>span,.sc-checks summary span) {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; flex: 1;
+}
+.wb .sc > .sc-header {
+  display: flex; flex: 0 0 59px; align-items: center; gap: 8px;
+  border-bottom: 1px solid var(--stroke); padding: 0 12px 0 var(--pad);
+  background: var(--side); min-width: 0;
+}
+.wb .sc .sc-header > div { flex: 1 }
+.wb .sc .sc-header button {
+  font-size: 13px; color: var(--muted); height: 29px; padding-inline: 4px; gap: 7px;
+}
+.wb .sc .sc-header button[aria-pressed] { height: 100%; position: relative; font-size: 14px; }
+.wb .sc .sc-header button[aria-pressed=true] { color: var(--text); font-weight: 600 }
+.wb .sc .sc-header button[aria-pressed=true]::after {
+  content: ""; position: absolute; bottom: -1px; inset-inline: 0; height: 2px;
+  background: var(--purple); border-radius: 2px 2px 0 0;
+}
+.wb .sc :is(.sc-header,.sc-agent,.sc-tabbar,.workspace-root-button) small {
+  color: var(--muted); background: var(--hover); font-size: 11px; font-weight: 520;
+  line-height: 18px; padding: 0 6px; border-radius: 5px; white-space: nowrap;
+}
+.wb .sc :is(.sc-header button[aria-pressed=true],.workspace-root-button) small { color: var(--purple); background: var(--tint) }
+.wb .sc :is(.sc-agent,.workspace-root-button) small { margin-left: auto }
+.wb .sc :is(.sc-scroll,.sc-explorer) {
+  min-height: 0; flex: 1; padding: 18px var(--pad); overflow-y: auto; scrollbar-width: thin;
+}
+.wb .sc .sc-line { display: flex; align-items: center; gap: 8px; justify-content: space-between; color: var(--muted); font-size: 12px; min-height: 20px }
+.wb .sc .sc-line strong { color: var(--text); font-size: 14px; font-weight: 650 }
+.wb .sc .sc-branch { margin-top: 3px }
+.wb .sc .sc-line span:first-child svg { vertical-align: -3px; margin-right: 7px }
+.wb .sc .sc-stats { display: inline-flex; gap: 8px; align-items: center; margin-left: auto; white-space: nowrap; color: var(--green); font-size: 12px; font-weight: 550; font-variant-numeric: tabular-nums }
+.wb .sc .sc-stats span+span { color: var(--red) }
+.wb .sc .sc-meter { display: flex; gap: 1px; border-radius: 4px; overflow: hidden; height: 4px; margin: 13px 0 14px; background: var(--stroke) }
+.wb .sc .sc-meter i { background: var(--green) }
+.wb .sc .sc-meter b { background: var(--red) }
+.wb .sc .sc-tasks { width: 100%; background: var(--field); color: var(--body); font: inherit; font-size: 12px; border: 1px solid var(--stroke); height: 28px; border-radius: 6px; padding-inline: 7px; margin: 7px 0 0 }
+.wb .sc .sc-file-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-bottom: 14px }
+.wb .sc .sc-file-list button { justify-content: flex-start; text-align: left; padding: 0 8px; min-height: 35px; gap: 9px }
+.wb .sc .sc-file-list button small { font-size: 10px; color: var(--amber) }
+.wb .sc .sc-file-list button[aria-pressed=true],.wb .sc .workspace-entry[data-selected=true] { color: var(--purple); background: var(--tint) }
+.wb .sc .sc-badge {
+  flex: none; display: inline-grid; place-items: center;
+  font-size: 9px; font-weight: 650; line-height: 1; height: 17px; min-width: 17px;
+  color: var(--blue); background: color-mix(in srgb,var(--blue) 9%,transparent);
+  border: 1px solid color-mix(in srgb,var(--blue) 31%,transparent); border-radius: 3px;
+}
+.wb .sc .sc-mini { border: 1px solid var(--stroke); background: var(--code); border-radius: 10px; overflow: hidden }
+.wb .sc .sc-mini>button { height: 39px; width: 100%; justify-content: flex-start; text-align: left; border-radius: 0; padding-inline: 12px; background: var(--lift); border-bottom: 1px solid var(--stroke); font-size: 12px }
+.wb .sc .sc-mini>button svg { color: var(--muted) }
+.wb .sc .sc-mini p { padding: 8px 12px }
+.wb .sc .sc-code { overflow: auto; max-height: min(285px,32vh); font: 12px/24px var(--font-code, "JetBrains Mono Variable",monospace); padding: 9px 0; background: var(--code); scrollbar-width: thin; user-select: text }
+.wb .sc .sc-code-row { display: flex; width: max-content; min-width: 100%; min-height: 24px; padding-right: 10px; color: var(--body) }
+.wb .sc .sc-code-row>span { color: var(--dim); width: 4.5ch; text-align: right; user-select: none; font-size: 11px }
+.wb .sc .sc-code-row b { color: var(--muted); width: 3ch; text-align: right; padding-right: 4px; user-select: none; font-weight: 450 }
+.wb .sc .sc-code-row.added { background: var(--added) }
+.wb .sc .sc-code-row.removed { background: var(--removed) }
+.wb .sc .sc-code-row.added b,.wb .sc .sc-checks .completed svg,.wb .sc .sc-item .lucide-circle-check { color: var(--green) }
+.wb .sc .sc-code-row.removed b,.wb .sc .sc-checks .failed { color: var(--red) }
+.wb .sc .sc-code code { white-space: pre; font: inherit; background: none; tab-size: 2; padding: 0 }
+.wb .sc .sc-code :is(.sc-keyword,.sc-type) { color: var(--token) }
+.wb .sc .sc-code .sc-string { color: var(--green) }
+.wb .sc .sc-code .sc-comment { color: var(--muted) }
+.wb .sc .sc-code :is(.sc-function,.sc-call) { color: var(--blue) }
+.wb .sc .sc-solid { border: 1px solid var(--strong); background: var(--lift); min-height: 34px; padding: 6px 11px; width: 100%; margin: 12px 0 0; font-weight: 570 }
+.wb .sc p.sc-warning { color: var(--amber); background: var(--amberbg); padding: 9px 11px; border-radius: 7px; border: 1px solid var(--amberline) }
+.wb .sc p.sc-note { font-size: 11px; color: var(--dim) }
+.wb .sc .sc-checks { margin-top: 18px; padding-top: 15px; border-top: 1px solid var(--stroke) }
+.wb .sc .sc-checks .sc-line { margin-bottom: 7px }
+.wb .sc .sc-checks summary { display: flex; min-height: 29px; gap: 9px; justify-content: flex-start; font-weight: 520 }
+.wb .sc .sc-checks summary small { text-transform: capitalize; font-size: 12px; color: var(--muted) }
+.wb .sc details pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 180px; overflow: auto; border-radius: 6px; font-size: 11px; line-height: 1.6; background: var(--code); padding: 10px }
+.wb .sc .sc-spinner { color: var(--purple); animation: sc-spin 1s linear infinite }
+@keyframes sc-spin { to { transform: rotate(360deg) } }
+@media(prefers-reduced-motion:reduce) { .wb .sc .sc-spinner { animation:none } }
+.wb .sc .sc-footer { width: 100%; flex: 0 0 42px; border-radius: 0; border-top: 1px solid var(--stroke); padding-inline: var(--pad); font-size: 12px; color: var(--muted) }
+.wb .sc .sc-footer b,.wb .sc .sc-footer svg:last-child { color: var(--purple); font-weight: 540 }
+.wb .sc .sc-start section { padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--stroke) }
+.wb .sc .sc-start section p { margin-bottom: 0 }
+.wb .sc .sc-start h3+.sc-solid { margin-top: 2px }
+.wb .sc .sc-agent,.wb .sc .sc-item { display: flex; justify-content: flex-start; gap: 9px; align-items: center; min-height: 32px; width: 100%; text-align: left; color: var(--body) }
+.wb .sc .sc-agent { min-height: 46px; padding: 4px 9px }
+.wb .sc .sc-item svg { color: var(--muted) }
+.wb .sc .sc-item span { color: var(--purple); margin-left: auto }
+.wb .sc .sc-explorer:not([hidden]) { display: flex; flex-direction: column; overflow-y: auto; gap: 12px }
+.wb .sc .sc-explorer[hidden] { display: none }
+.wb .sc .workspace-explorer { min-height: 210px }
+.wb .sc .workspace-actions { background: var(--side); border-color: var(--stroke) }
+.wb .sc .workspace-tree { flex: 1; scrollbar-width: thin }
+.wb .sc .workspace-actions-row span { font-size: 11px; font-weight: 650; text-transform: uppercase; color: var(--dim); letter-spacing: .075em }
+.wb .sc .workspace-actions-row button { padding: 5px }
+.wb .sc .workspace-actions-row .spacer { flex: 1 }
+.wb .sc .workspace-changes { color: var(--muted); margin: 4px 0 0 }
+.wb .sc .workspace-changes input { accent-color: var(--primary) }
+.wb .sc .workspace-entry { min-height: 34px }
+.wb .sc .workspace-entry:hover { background: var(--hover) }
+.wb .sc .workspace-entry-main,.wb .sc .workspace-root-button { justify-content: flex-start; gap: 8px; min-height: 34px; padding-right: 4px }
+.wb .sc .workspace-entry-main:hover { background: transparent }
+.wb .sc .workspace-root-button strong { font-size: inherit; font-weight: 530 }
+.wb .sc .workspace-diff-action { width: 23px; height: 24px }
+.wb .sc .sc-explorer section,.wb .sc .sc-isolation { border-top: 1px solid var(--stroke); padding-top: 12px }
+.wb .sc .sc-explorer .sc-code { max-height: 22vh }
+.wb .sc .sc-isolation summary { width: 100%; justify-content: flex-start; font-size: 12px; color: var(--muted) }
+.wb .sc .sc-isolation .sc-solid { margin-top: 5px }
+.wb .sc .sc-review {
+  position: fixed; padding: 0; background: var(--lift);
+  color: var(--text); border: 1px solid var(--strong); border-radius: 14px;
+  width: min(1000px,94vw); height: min(690px,91vh); max-height: 94vh;
+  margin: auto; inset: 0; overflow: hidden; box-shadow: 0 24px 80px #07081b44;
+}
+.wb .sc .sc-review::backdrop { background: rgba(8,9,24,.57); backdrop-filter: blur(5px) }
+.wb .sc .sc-modal,.wb .sc .sc-content { display: flex; flex-direction: column; height: 100%; min-height: 0 }
+.wb .sc .sc-modal-heading { display: flex; align-items: center; justify-content: space-between; flex: 0 0 58px; border-bottom: 1px solid var(--stroke); padding: 0 22px; font-size: 16px }
+.wb .sc .sc-modal-heading button { color: var(--muted); width: 28px; height: 28px }
+.wb .sc .sc-content { gap: 16px; padding: 20px 22px 22px; overflow: auto }
+.wb .sc :is(.sc-tabbar,.sc-tabbar>div,.sc-modes,.sc-modes>div,.sc-actions) { display: flex; align-items: center; gap: 8px; min-width: 0; flex-shrink: 0 }
+.wb .sc :is(.sc-tabbar,.sc-modes) { justify-content: space-between }
+.wb .sc .sc-tabbar>div { overflow-x: auto; flex: 1; scrollbar-width: thin }
+.wb .sc :is(.sc-tabbar,.sc-actions) button { font-size: 13px; border-color: var(--strong); padding: 0 11px; min-height: 33px; white-space: nowrap; flex: none; max-width: 320px; text-overflow: ellipsis; overflow: hidden }
+.wb .sc .sc-tabbar button[aria-pressed=true] { background: var(--tint); color: var(--purple); border-color: transparent }
+.wb .sc .sc-modes>div { gap: 1px; padding: 2px; background: var(--field); border: 1px solid var(--stroke); border-radius: 7px }
+.wb .sc .sc-modes button { color: var(--muted); padding: 4px 9px; border-radius: 5px; text-transform: capitalize; font-size: 12px }
+.wb .sc .sc-modes button[aria-pressed=true] { background: var(--active); color: var(--text) }
+.wb .sc .sc-modes>span,.wb .sc .sc-actions>span { font-size: 12px; color: var(--muted) }
+.wb .sc .sc-review-code { display: flex; flex-direction: column; min-height: 200px; flex: 1; border: 1px solid var(--stroke); border-radius: 10px; overflow: hidden }
+.wb .sc .sc-review-code>div:first-child { display: flex; align-items: center; gap: 7px; min-height: 35px; padding: 0 13px; background: var(--lift); border-bottom: 1px solid var(--stroke) }
+.wb .sc .code-preview { --bg-elev: var(--lift); --bg-input: var(--code); --diff-add: var(--added); --diff-delete: var(--removed); --text-faint: var(--dim); --text-dim: var(--muted); border: 0; border-radius: 0; flex: 1; background: var(--code); color: var(--body) }
+.wb .sc .code-preview .code-preview-gutter { background: transparent; min-width: 55px; gap: 6px }
+.wb .sc .code-preview .code-preview-fold-space { width: 3px }
+.wb .sc .code-preview-row { min-height: 25px; line-height: 25px }
+.wb .sc .code-preview-added { background: var(--added) }
+.wb .sc .code-preview-removed { background: var(--removed) }
+.wb .sc .code-preview-navigation { font-size: 12px; padding: 4px 10px }
+.wb .sc .code-preview-navigation button { padding: 3px 6px; border: 1px solid var(--stroke); font-size: 12px }
+.wb .sc .code-preview-navigation input { font-size: 12px; padding: 2px 6px; max-width: 76px }
+.wb .sc .sc-findings { display: grid; gap: 8px; overflow: auto; max-height: min(125px,19vh); flex: none; scrollbar-width: thin }
+.wb .sc .sc-findings button { align-items: flex-start; justify-content: flex-start; padding: 12px 14px; gap: 10px; border: 1px solid var(--amberline); background: var(--amberbg); border-radius: 9px; text-align: left; min-width: 0; color: var(--body) }
+.wb .sc .sc-findings button svg { color: var(--amber) }
+.wb .sc .sc-findings button div { overflow-wrap: anywhere; min-width: 0 }
+.wb .sc .sc-findings strong { color: var(--text); display: block; margin-bottom: 6px }
+.wb .sc .sc-actions { justify-content: flex-end; flex-wrap: wrap }
+.wb .sc .sc-actions>span { margin-right: auto }
+.wb .sc .sc-actions button:last-child { background: var(--primary); color: var(--ink); border-color: var(--primary); font-weight: 620 }
+@media(max-width:800px), (max-height:640px) {
+  .wb .sc .sc-content { padding: 12px; gap: 10px }
+  .wb .sc .sc-modal-heading { flex-basis: 44px; padding-inline: 12px }
+  .wb .sc .sc-tabbar small,.wb .sc .sc-modes>span { display: none }
+}
+
+
+/* Keep existing Appearance and MCP overrides active in the review surfaces. */
+.wb .files:has(> .sc), .wb .sc .sc-header, .wb .sc .workspace-actions { background: var(--appearance-rail, var(--side)) }
+.wb .sc {
+  color: var(--look-workspace-color,var(--appearance-rail-ink,var(--body)));
+  font-family: var(--look-workspace-font,var(--font));
+  font-size: var(--look-workspace-size,13px);
+  container: session-panel / inline-size;
+}
+.wb .sc .sc-code, .wb .sc .code-preview-row {
+  font-family: var(--look-code-font,var(--font-code,"JetBrains Mono Variable",monospace));
+  color: var(--look-code-color,var(--body));
+}
+:root[data-look-code-size] .wb .sc :is(.sc-code,.code-preview-row) { font-size: var(--look-code-size); line-height: 1.8 }
+:root[data-look-workspace-size] .wb .sc :is(.workspace-entry-main,.workspace-root-button,.sc-file-list button,.sc-item,.sc-agent) { font-size: var(--look-workspace-size) }
+:root[data-look-buttons-font] .wb .sc button { font-family: var(--look-buttons-font) }
+:root[data-look-buttons-size] .wb .sc button { font-size: var(--look-buttons-size) }
+:root[data-look-buttons-color] .wb .sc button { color: var(--look-buttons-color) }
+:root[data-look-dropdowns-font] .wb .sc select { font-family: var(--look-dropdowns-font) }
+:root[data-look-dropdowns-size] .wb .sc select { font-size: var(--look-dropdowns-size) }
+:root[data-look-dropdowns-color] .wb .sc select { color: var(--look-dropdowns-color) }
+:root[data-look-tabs-font] .wb .sc :is(.sc-header,.sc-modes,.sc-tabbar) button { font-family: var(--look-tabs-font) }
+:root[data-look-tabs-size] .wb .sc :is(.sc-header,.sc-modes,.sc-tabbar) button { font-size: var(--look-tabs-size) }
+:root[data-look-tabs-color] .wb .sc :is(.sc-header,.sc-modes,.sc-tabbar) button { color: var(--look-tabs-color) }
+@container session-panel (width < 295px) {
+ .wb .sc > .sc-header { gap: 4px; padding-inline: 8px }
+ .wb .sc .sc-header button[aria-pressed] { font-size: 12px }
+ .wb .sc .sc-header button { padding-inline: 3px; gap: 4px }
+ .wb .sc .sc-header button[aria-pressed] svg { display: none }
+ .wb .sc .sc-file-list button { padding-inline: 4px; gap: 4px }
+ .wb .sc .sc-stats { font-size: 11px; gap: 4px }
+}

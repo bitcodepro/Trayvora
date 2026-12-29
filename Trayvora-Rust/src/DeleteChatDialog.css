@@ -1,0 +1,44 @@
+.wb .workbench-tools button.delete-chat-item {
+  color: var(--red);
+  border-top: 1px solid var(--stroke);
+  margin-top: 4px;
+  padding-top: 9px;
+}
+.wb .delete-chat-scope {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 14px;
+  border: 1px solid var(--stroke);
+  background: var(--side);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.wb .delete-chat-scope svg { flex: none; color: var(--muted); }
+.wb .delete-chat-scope strong { color: var(--text); }
+.wb .delete-chat-scope small { color: var(--body); }
+.wb .work-dialog .work-dialog-body footer button.delete-chat-confirm {
+  background: #b52640;
+  border: 1px solid #cf3d5a;
+  color: #fff;
+  min-height: 34px;
+  padding: 6px 13px;
+  font-weight: 600;
+}
+.wb .work-dialog .work-dialog-body footer button.delete-chat-confirm:not(:disabled):hover { background: #9e1c36; }
+.wb .chat-cleanup-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 6px var(--gutter);
+  padding: 6px 12px;
+  border: 1px solid var(--amberline);
+  border-radius: 10px;
+  color: var(--amber);
+  background: var(--amberbg);
+  font-size: var(--ui);
+  overflow-wrap: anywhere;
+}
+.wb .chat-cleanup-notice button { color: inherit; font-weight: 600; }

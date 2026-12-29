@@ -1,0 +1,14 @@
+{
+  "identifier": "workbench-frame",
+  "description": "Main workbench title bar controls",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close"
+  ]
+}
