@@ -194,7 +194,7 @@ async fn transcription_request(
             .text("response_format", "json")
             .part("file", part);
         if let Some(value) = language {
-            form = form.text("language", value.to_owned());
+            form = form.text("languages[]", value.to_owned());
         }
         if let Some(value) = prompt.filter(|v| !v.is_empty()) {
             form = form.text("prompt", value.to_owned());
@@ -483,6 +483,31 @@ mod tests {
                 .await
                 .unwrap()
                 .starts_with("POST /v1/audio/transcriptions"));
+        }
+    }
+
+    #[tokio::test]
+    async fn migrated_transcription_sends_a_language_array_only_for_an_explicit_hint() {
+        use crate::openai_http::mock;
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("clip.wav");
+        std::fs::write(&audio, b"RIFF0000WAVEfixture").unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        for language in [Some("uk"), None] {
+            let server = mock::serve(mock::reply(
+                "200 OK", "application/json", r#"{"text":"test","languages":[{"code":"uk"}]}"#,
+            )).await;
+            let text = transcribe("fixture", &audio, "whisper-1", language, Some("Trayvora"), &mut rx)
+                .await.unwrap();
+            assert_eq!(text, "test");
+            let request = server.await.unwrap();
+            assert!(request.contains("name=\"model\"\r\n\r\ngpt-transcribe"));
+            assert!(!request.contains("name=\"language\""));
+            assert_eq!(request.contains("name=\"languages[]\""), language.is_some());
+            if language.is_some() {
+                assert!(request.contains("name=\"languages[]\"\r\n\r\nuk"));
+            }
+            assert!(request.contains("name=\"prompt\"\r\n\r\nTrayvora"));
         }
     }
 
