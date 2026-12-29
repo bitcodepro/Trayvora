@@ -28,6 +28,7 @@ mod desktop_registration;
 mod diagnostics;
 mod discussion_folders;
 mod error_log;
+mod exclusive_file;
 mod explorer_runtime;
 mod explorer_watch;
 mod external_dictation;

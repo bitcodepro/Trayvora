@@ -1,37 +1,8 @@
 //! Commit a reviewed worktree image without a window between validation and writing.
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
-    path::Path,
-};
+use crate::exclusive_file::write_image;
+use std::{fs, io::Read, path::Path};
 
 const CHANGED: &str = "The original file changed or is in use. Refresh and review again.";
-
-#[cfg(windows)]
-fn regular_file(file: &File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: file owns the borrowed handle throughout this synchronous call.
-    let result = unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) };
-    result.is_ok() && info.nNumberOfLinks == 1 && info.dwFileAttributes & 0x410 == 0
-}
-
-#[cfg(unix)]
-fn regular_file(file: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
-}
-
-fn write_image(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
-    file.rewind()?;
-    file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    file.sync_all()
-}
 
 pub(super) fn commit(
     root: &Path,
@@ -59,19 +30,8 @@ pub(super) fn commit(
         return Ok(());
     };
 
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Deny concurrent writers and rename/delete until verification and
-        // commit (including any recovery) are complete. Never follow a link.
-        options.share_mode(0).custom_flags(0x0020_0000);
-    }
-    let mut file = options.open(&path).map_err(|_| CHANGED)?;
-    #[cfg(unix)]
-    file.try_lock().map_err(|_| CHANGED)?;
-    if !regular_file(&file) || path.canonicalize().map_err(|_| CHANGED)? != path {
+    let mut file = crate::exclusive_file::open(&path).map_err(|_| CHANGED)?;
+    if path.canonicalize().map_err(|_| CHANGED)? != path {
         return Err(CHANGED.into());
     }
     let mut actual = Vec::new();

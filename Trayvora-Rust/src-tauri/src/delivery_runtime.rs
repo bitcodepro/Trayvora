@@ -1040,8 +1040,23 @@ impl Run {
                     )
                 })
                 .await
-                .unwrap_or(true);
-                if !listed {
+                .unwrap_or_else(|_| Err("The Codex registration worker stopped.".into()));
+                let notice = match listed {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        "Codex Desktop listing pending. Close Codex Desktop to let Trayvora retry.",
+                    ),
+                    Err(error) => {
+                        crate::error_log::write(
+                            &self.engine.data_root,
+                            "Codex Desktop chat list",
+                            None,
+                            &error,
+                        );
+                        Some("Could not register this chat in Codex Desktop. Check the error log.")
+                    }
+                };
+                if let Some(notice) = notice {
                     self.receive(
                         turn,
                         Some(&actual),
@@ -1049,7 +1064,7 @@ impl Run {
                         providers::ProviderEvent {
                             details: None,
                             kind: "activity".into(),
-                            text: "Close Codex Desktop once to see this chat in it.".into(),
+                            text: notice.into(),
                             session_id: None,
                         },
                     );

@@ -288,8 +288,8 @@ impl LinksPlan {
             crate::codex_registry::import(data_root, &profile, &self.pending)?;
             if !crate::codex_registry::apply_pending(
                 data_root,
-                crate::codex_registry::desktop_running(),
-            ) {
+                crate::desktop_registration::codex_desktop_running,
+            )? {
                 self.warnings.push(format!(
                     "{PENDING}: {} chats appear in Codex Desktop after it is closed.",
                     self.pending.len()
@@ -408,7 +408,7 @@ mod tests {
         // No state file yet: the chat keeps waiting for this profile.
         assert!(data.path().join(PENDING).exists());
         fs::write(profile.path().join(".codex-global-state.json"), "{}").unwrap();
-        assert!(crate::codex_registry::apply_pending(data.path(), false));
+        assert!(crate::codex_registry::apply_pending(data.path(), || false).unwrap());
         let state: Value = serde_json::from_slice(
             &fs::read(profile.path().join(".codex-global-state.json")).unwrap(),
         )

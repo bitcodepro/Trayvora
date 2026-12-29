@@ -186,7 +186,7 @@ pub(crate) fn codex_state_file(profile: &Path) -> PathBuf {
     profile.join(".codex-global-state.json")
 }
 
-/// True while the Codex Desktop app (not the codex CLI) is running.
+/// True when Desktop is running or the process list cannot prove it is closed.
 #[cfg(windows)]
 pub(crate) fn codex_desktop_running() -> bool {
     use windows_sys::Win32::{
@@ -217,31 +217,54 @@ pub(crate) fn codex_desktop_running() -> bool {
         }
     }
 
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES};
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return false;
+        return true;
     }
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = false;
-    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while more {
+    let mut first = true;
+    let running = desktop_may_be_running(|| {
+        let ok = unsafe {
+            if first {
+                Process32FirstW(snapshot, &mut entry)
+            } else {
+                Process32NextW(snapshot, &mut entry)
+            }
+        };
+        if ok == 0 {
+            // Only a normal end after at least one process proves absence.
+            return if !first && unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        }
+        first = false;
         let length = entry
             .szExeFile
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        if is_codex_desktop(&name, || image(entry.th32ProcessID)) {
-            found = true;
-            break;
-        }
-        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
+        Ok(Some(is_codex_desktop(&name, || image(entry.th32ProcessID))))
+    });
     unsafe { CloseHandle(snapshot) };
-    found
+    running
+}
+
+#[cfg(any(windows, test))]
+fn desktop_may_be_running(mut next: impl FnMut() -> Result<Option<bool>, ()>) -> bool {
+    loop {
+        match next() {
+            Ok(Some(true)) | Err(()) => return true,
+            Ok(Some(false)) => continue,
+            Ok(None) => return false,
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -271,26 +294,35 @@ fn is_codex_desktop(exe_name: &str, path: impl FnOnce() -> Option<String>) -> bo
 }
 
 /// Lists `thread_id` among Codex Desktop's chats now, or as soon as Codex Desktop is closed.
-/// Returns true if Codex Desktop shows it the next time it starts; false if it waits.
+/// Returns true if listed, false if deferred, and an error if the queue is unavailable.
 /// The waiting list is shared with chats imported from Trayvora Classic (`codex_registry`).
 pub(crate) fn register_codex_chat(
     profile: &Path,
     data_root: &Path,
     thread_id: &str,
-    running: impl FnOnce() -> bool,
-) -> bool {
-    if let Err(error) = crate::codex_registry::import(data_root, profile, &[thread_id.to_owned()]) {
-        crate::error_log::write(data_root, CODEX_PLACE, None, &error);
-    }
-    crate::codex_registry::apply_pending(data_root, running())
+    running: impl Fn() -> bool,
+) -> Result<bool, String> {
+    crate::codex_registry::import(data_root, profile, &[thread_id.to_owned()])?;
+    crate::codex_registry::apply_pending(data_root, running)
 }
 /// Adds ids to the projectless list, keeping every other value in the file as it is. False when
 /// the file is missing or cannot be updated; the error, if any, goes to the error log.
-pub(crate) fn add_to_codex_state(file: &Path, ids: &[String], log_root: &Path) -> bool {
-    if !file.is_file() {
+pub(crate) fn add_to_codex_state_if_closed(
+    file: &Path,
+    ids: &[String],
+    log_root: &Path,
+    running: &dyn Fn() -> bool,
+) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(file) else {
+        return false;
+    };
+    if !metadata.is_file()
+        || crate::legacy_catalog::reparse(&metadata)
+        || metadata.len() > STATE_LIMIT
+    {
         return false;
     }
-    match try_add_to_codex_state(file, ids) {
+    match try_add_to_codex_state(file, ids, running) {
         Ok(added) => added,
         Err(error) => {
             crate::error_log::write(log_root, CODEX_PLACE, None, &error);
@@ -300,8 +332,13 @@ pub(crate) fn add_to_codex_state(file: &Path, ids: &[String], log_root: &Path) -
 }
 
 /// Ok(false) when the state is valid JSON but not an object.
-fn try_add_to_codex_state(file: &Path, ids: &[String]) -> Result<bool, String> {
-    let mut root = Json::parse(&fs::read(file).map_err(io)?)?;
+fn try_add_to_codex_state(
+    file: &Path,
+    ids: &[String],
+    running: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let original = state_bytes(&fs::File::open(file).map_err(io)?)?;
+    let mut root = Json::parse(&original)?;
     if !matches!(root, Json::Object(_)) {
         return Ok(false);
     }
@@ -333,20 +370,74 @@ fn try_add_to_codex_state(file: &Path, ids: &[String]) -> Result<bool, String> {
         }
     }
     if !changed {
-        return Ok(true);
+        let target = crate::exclusive_file::open(file).map_err(io)?;
+        return Ok(state_bytes(&target)? == original && !running());
     }
-    let backup = suffixed(file, ".trayvora-backup");
-    if !backup.exists() {
-        fs::copy(file, &backup).map_err(io)?;
+    let replacement = root.compact()?;
+    if replacement.len() as u64 > STATE_LIMIT {
+        return Err("The updated Codex Desktop state exceeds the size limit.".into());
     }
-    let temporary = suffixed(file, ".trayvora.tmp");
-    let result = fs::write(&temporary, root.compact()?)
-        .and_then(|()| fs::rename(&temporary, file))
-        .map_err(io);
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    commit_state(file, &original, &replacement, running)
+}
+
+const STATE_LIMIT: u64 = 32 * 1024 * 1024;
+
+fn state_bytes(file: &fs::File) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let metadata = file.metadata().map_err(io)?;
+    if !metadata.is_file()
+        || crate::legacy_catalog::reparse(&metadata)
+        || metadata.len() > STATE_LIMIT
+    {
+        return Err("Codex Desktop state is not a regular file within the size limit.".into());
     }
-    result.map(|()| true)
+    let mut data = Vec::new();
+    file.take(STATE_LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(io)?;
+    if data.len() as u64 > STATE_LIMIT {
+        return Err("Codex Desktop state grew during registration.".into());
+    }
+    Ok(data)
+}
+
+/// Never unlock and then rename a stale snapshot over a newer Desktop save.
+/// Keep a synced preimage for crash recovery and restore it on an I/O failure.
+fn commit_state(
+    path: &Path,
+    original: &[u8],
+    replacement: &[u8],
+    running: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let mut recovery = tempfile::Builder::new()
+        .prefix(".codex-global-state.json.trayvora-recovery-")
+        .tempfile_in(path.parent().ok_or("Missing Codex profile directory.")?)
+        .map_err(io)?;
+    recovery.write_all(original).map_err(io)?;
+    recovery.as_file().sync_all().map_err(io)?;
+
+    let mut target = crate::exclusive_file::open(path).map_err(io)?;
+    if state_bytes(&target)? != original || running() {
+        return Ok(false);
+    }
+    let backup = suffixed(path, ".trayvora-backup");
+    // On the first change the permanent backup doubles as the recovery image.
+    let recovery = match recovery.persist_noclobber(&backup) {
+        Ok(_) => None,
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Some(error.file),
+        Err(error) => return Err(io(error.error)),
+    };
+    if let Err(error) = crate::exclusive_file::write_image(&mut target, replacement) {
+        if crate::exclusive_file::write_image(&mut target, original).is_err() {
+            if let Some(recovery) = recovery {
+                let _ = recovery.keep();
+            }
+            return Err("Cannot restore Codex Desktop state. Check the Trayvora recovery file or first backup in the profile.".into());
+        }
+        return Err(io(error));
+    }
+    Ok(true)
 }
 
 fn suffixed(file: &Path, suffix: &str) -> PathBuf {
@@ -743,6 +834,10 @@ mod tests {
         assert!(!suffixed(&file, ".trayvora-backup").exists());
     }
 
+    fn add_to_codex_state(file: &Path, ids: &[String], root: &Path) -> bool {
+        add_to_codex_state_if_closed(file, ids, root, &|| false)
+    }
+
     fn file_with(file: &Path, text: &str) -> PathBuf {
         fs::write(file, text).unwrap();
         file.to_path_buf()
@@ -792,17 +887,17 @@ mod tests {
         .unwrap();
 
         // Codex Desktop is running: the chat waits and the state is untouched.
-        assert!(!register_codex_chat(&profile, &data, &t1, || true));
-        assert!(!register_codex_chat(&profile, &data, &t1, || true));
-        assert!(!register_codex_chat(&profile, &data, &t2, || true));
+        assert!(!register_codex_chat(&profile, &data, &t1, || true).unwrap());
+        assert!(!register_codex_chat(&profile, &data, &t1, || true).unwrap());
+        assert!(!register_codex_chat(&profile, &data, &t2, || true).unwrap());
         assert_eq!(
             read(&state)["projectless-thread-ids"],
             serde_json::json!([old])
         );
-        assert!(!crate::codex_registry::apply_pending(&data, true));
+        assert!(!crate::codex_registry::apply_pending(&data, || true).unwrap());
 
         // Once it is closed, every waiting chat is added once and nothing is left waiting.
-        assert!(crate::codex_registry::apply_pending(&data, false));
+        assert!(crate::codex_registry::apply_pending(&data, || false).unwrap());
         assert_eq!(
             read(&state)["projectless-thread-ids"],
             serde_json::json!([old, t1, t2])
@@ -812,10 +907,10 @@ mod tests {
         assert!(fs::read_to_string(&state)
             .unwrap()
             .starts_with(r#"{"projectless-thread-ids""#));
-        assert!(crate::codex_registry::apply_pending(&data, true));
+        assert!(crate::codex_registry::apply_pending(&data, || true).unwrap());
 
         // Registering again is idempotent.
-        assert!(register_codex_chat(&profile, &data, &t1, || false));
+        assert!(register_codex_chat(&profile, &data, &t1, || false).unwrap());
         assert_eq!(
             read(&state)["projectless-thread-ids"],
             serde_json::json!([old, t1, t2])
@@ -828,13 +923,13 @@ mod tests {
         let profile = root.path().join("profile");
         let data = root.path().join("data");
         let thread = uuid::Uuid::new_v4().to_string();
-        assert!(!register_codex_chat(&profile, &data, &thread, || false));
+        assert!(!register_codex_chat(&profile, &data, &thread, || false).unwrap());
         assert!(!profile.exists());
         // Still waiting: applying again without Codex Desktop's state keeps it.
-        assert!(!crate::codex_registry::apply_pending(&data, false));
+        assert!(!crate::codex_registry::apply_pending(&data, || false).unwrap());
         fs::create_dir_all(&profile).unwrap();
         fs::write(codex_state_file(&profile), "{}").unwrap();
-        assert!(crate::codex_registry::apply_pending(&data, false));
+        assert!(crate::codex_registry::apply_pending(&data, || false).unwrap());
         assert_eq!(
             read(&codex_state_file(&profile))["projectless-thread-ids"],
             serde_json::json!([thread])
@@ -846,6 +941,51 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
     }
+
+    #[test]
+    fn only_a_complete_process_scan_can_report_desktop_closed() {
+        assert!(desktop_may_be_running(|| Err(())));
+        let mut partial = [Ok(Some(false)), Err(())].into_iter();
+        assert!(desktop_may_be_running(|| partial.next().unwrap()));
+        let mut complete = [Ok(Some(false)), Ok(None)].into_iter();
+        assert!(!desktop_may_be_running(|| complete.next().unwrap()));
+        assert!(desktop_may_be_running(|| Ok(Some(true))));
+    }
+
+    #[test]
+    fn stale_state_is_not_replaced_even_when_desktop_already_exited() {
+        let root = temp("trayvora-codexstate-");
+        let path = codex_state_file(root.path());
+        let original = br#"{"a":1}"#;
+        fs::write(&path, original).unwrap();
+        let snapshot = fs::read(&path).unwrap();
+        // Equal length, different setting. Size and timestamps do not suffice.
+        fs::write(&path, br#"{"a":2}"#).unwrap();
+        assert!(!commit_state(&path, &snapshot, b"{}", &|| false).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"a":2}"#);
+        assert!(!suffixed(&path, ".trayvora-backup").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_is_exclusively_held_during_final_process_probe() {
+        let root = temp("trayvora-codexstate-");
+        let path = codex_state_file(root.path());
+        fs::write(&path, "{}").unwrap();
+        let other = file_with(&root.path().join("new.json"), r#"{"theme":"new"}"#);
+        let checked = std::cell::Cell::new(false);
+        let probe = || {
+            checked.set(true);
+            assert!(fs::write(&path, b"changed").is_err());
+            assert!(fs::rename(&other, &path).is_err());
+            false
+        };
+        assert!(try_add_to_codex_state(&path, &["a".into()], &probe).unwrap());
+        assert!(checked.get());
+        assert_eq!(read(&path)[PROJECTLESS], serde_json::json!(["a"]));
+        fs::rename(other, &path).unwrap();
+    }
+
     #[test]
     fn only_the_packaged_codex_desktop_app_counts_as_running() {
         let desktop = || {
