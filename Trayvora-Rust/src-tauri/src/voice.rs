@@ -90,6 +90,7 @@ pub async fn transcribe_file(
             return Err(format!("{label} must be an existing absolute file path"));
         }
     }
+    crate::whisper_models::verify_before_use(model, cancel.clone()).await?;
     if !valid_language(language) {
         return Err("Choose auto or a two-letter Whisper language code".into());
     }

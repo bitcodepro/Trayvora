@@ -44,20 +44,19 @@ pub(crate) async fn agent_models(
     })
     .await
     .map_err(|_| "Codex model discovery timed out.")??;
-    let data = models["data"]
-        .as_array()
-        .ok_or("Codex returned an invalid model catalog.")?;
-    Ok(data.iter().filter(|item| {
-        item["hidden"] != true && item["model"].as_str().is_some_and(|id|
-            matches!(provider_commands::parse("codex", &format!("/model {id}")), Ok(Command::SetModel(Some(parsed))) if parsed == id))
-    }).map(|item| {
-        let efforts: Vec<_> = item["supportedReasoningEfforts"].as_array().into_iter().flatten()
-            .filter_map(|level| level["reasoningEffort"].as_str())
-            .filter(|level| provider_commands::CODEX_EFFORT.contains(level))
-            .collect();
-        serde_json::json!({"model": item["model"], "displayName": item["displayName"].as_str(),
-            "isDefault": item["isDefault"] == true, "efforts": efforts})
-    }).collect())
+    Ok(models
+        .into_iter()
+        .filter(|item| {
+            matches!(provider_commands::parse("codex", &format!("/model {}", item.id)),
+            Ok(Command::SetModel(Some(parsed))) if parsed == item.id)
+        })
+        .map(|item| {
+            serde_json::json!({
+                "model": item.id, "displayName": item.label, "isDefault": item.is_default,
+                "efforts": item.efforts, "defaultEffort": item.default_effort,
+            })
+        })
+        .collect())
 }
 
 #[tauri::command]

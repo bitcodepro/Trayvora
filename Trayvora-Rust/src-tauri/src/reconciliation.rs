@@ -50,7 +50,11 @@ impl Recovery {
         };
         if let Some((id, mut view)) = next {
             tauri::async_runtime::spawn(async move {
-                let Ok(session) = engine.store.get_session(&id) else {
+                let reader = engine.clone();
+                let room = id.clone();
+                let Ok(Ok(session)) = tauri::async_runtime::spawn_blocking(move || {
+                    reader.store.get_session(&room)
+                }).await else {
                     return;
                 };
                 let candidates = session

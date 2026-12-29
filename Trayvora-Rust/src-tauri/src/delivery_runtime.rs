@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// Least time between two writes of a streaming reply.
+const STREAM_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(50);
+
 pub struct PendingApproval {
     session_id: String,
     agent: String,
@@ -64,6 +68,34 @@ fn request_approval(
         }
     }
     (id, receive)
+}
+
+/// A refusal when the chat's folder is not the one the discussion shows: Codex reports another
+/// folder, or reports none, so it is unknown where Codex would work. Without a selected folder the
+/// discussion shows the chat's own folder, and there is nothing to compare.
+fn workspace_mismatch(selected: Option<&str>, reported: Option<&str>) -> Option<String> {
+    let selected = selected?;
+    let Some(reported) = reported.filter(|path| !path.trim().is_empty()) else {
+        return Some(format!(
+            "Not sent: Codex Desktop did not report the working folder of this chat, so it may not work in the discussion's folder “{selected}”. Start a new Codex Desktop chat for this discussion."
+        ));
+    };
+    let key = |path: &str| {
+        let path = std::path::Path::new(path);
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let text = crate::explorer_runtime::display(&resolved);
+        let text = text.trim_end_matches(['\\', '/']).to_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    (key(selected) != key(reported)).then(|| {
+        format!(
+            "Not sent: this Codex Desktop chat works in “{reported}”, but the discussion's working folder is “{selected}”. Choose the chat's folder for this discussion, or start a new Codex Desktop chat."
+        )
+    })
 }
 
 fn resolved(app: &AppHandle, request_id: &str, session_id: &str) {
@@ -135,7 +167,7 @@ impl Scheduled {
 }
 
 enum SteeringChange {
-    Codex(String),
+    Codex(codex_desktop::Correction),
     Sent(claude_cli::Update),
     Confirmed(String),
     Unanswered(String),
@@ -148,6 +180,10 @@ struct Progress {
     not_sent: bool,
     remote_terminal: bool,
     last_write: Instant,
+    last_preview: Instant,
+    preview_pending: bool,
+    /// A change received inside the write interval and not written yet.
+    unwritten: bool,
 }
 
 fn review_stamp(answer: &str, patch: Option<&str>) -> String {
@@ -177,9 +213,38 @@ pub struct Run {
     original: String,
     brief: Option<String>,
     stops: std::collections::HashMap<String, watch::Receiver<bool>>,
+    /// The message with an attachment listing but no inlined text, and the attached files.
+    /// Codex receives them as turn inputs instead of text in the prompt.
+    codex_files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
 }
 
 impl Run {
+    pub fn with_codex_files(
+        mut self,
+        files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
+    ) -> Self {
+        self.codex_files = files;
+        self
+    }
+
+    /// A message over 12,000 characters is saved as a file in the discussion's folder. Claude gets
+    /// its path; Codex gets the file's whole content with the attachments as turn files.
+    fn for_agent(
+        &self,
+        agent: collaboration::Agent,
+        prompt: String,
+        name: &str,
+        attachments: &[codex_desktop::TurnAttachment],
+    ) -> Result<(String, Vec<codex_desktop::TurnAttachment>), String> {
+        collaboration::for_agent_run(
+            agent,
+            &prompt,
+            || self.engine.attachments.message_folder(&self.id),
+            name,
+            attachments,
+        )
+    }
+
     pub fn new(
         app: AppHandle,
         engine: Arc<Engine>,
@@ -200,6 +265,7 @@ impl Run {
             original,
             brief,
             stops,
+            codex_files: None,
         }
     }
 
@@ -399,6 +465,7 @@ impl Run {
 
     pub async fn finish(self, initial: Vec<Scheduled>, follow: Vec<collaboration::Step>) {
         use crate::queue::Status;
+        let history = crate::request_history::begin(&self.engine, &self.id, &self.entry);
         let Some(lead) = initial.first() else {
             crate::queue_runtime::finish(
                 &self.app,
@@ -407,6 +474,13 @@ impl Run {
                 &self.entry,
                 Status::Failed,
                 Default::default(),
+            );
+            crate::request_history::complete(
+                &self.engine,
+                history,
+                &self.id,
+                &self.entry,
+                Status::Failed,
             );
             return;
         };
@@ -466,6 +540,13 @@ impl Run {
             &self.entry,
             final_status,
             outcome,
+        );
+        crate::request_history::complete(
+            &self.engine,
+            history,
+            &self.id,
+            &self.entry,
+            final_status,
         );
         if final_status == Status::Complete
             && current_settings(&self.engine).is_ok_and(|settings| settings.notify_replies)
@@ -564,7 +645,10 @@ impl Run {
             claude_profile: None,
             not_sent: false,
             remote_terminal: false,
-            last_write: Instant::now() - Duration::from_millis(100),
+            last_write: Instant::now(),
+            last_preview: Instant::now() - STREAM_PREVIEW_INTERVAL,
+            preview_pending: false,
+            unwritten: false,
         });
         if let Some(route) = session
             .queue
@@ -597,8 +681,10 @@ impl Run {
                 cancelled: true,
             })
         } else {
-            self.execute(turn, &session, app_route, previous, pending, &progress)
-                .await
+            tokio::select! {
+                result = self.execute(turn, &session, app_route, previous, pending, &progress) => result,
+                _ = self.write_held_back(turn.step.agent, &progress) => unreachable!(),
+            }
         };
         if app_route.is_some() || turn.step.agent == collaboration::Agent::Claude {
             if let Ok(mut jobs) = self.engine.jobs.lock() {
@@ -679,12 +765,33 @@ impl Run {
                     _ => "failed",
                 }
                 .into();
+                crate::error_log::write(
+                    &self.engine.data_root,
+                    &format!(
+                        "Sessions · {}",
+                        if turn.step.agent == collaboration::Agent::Claude {
+                            "Claude"
+                        } else if app_route.is_some() {
+                            "Codex Desktop"
+                        } else {
+                            "Codex"
+                        }
+                    ),
+                    Some(&format!("discussion {}", session.id)),
+                    &error,
+                );
                 progress.reply.error = Some(error);
                 (status, None)
             }
         };
         use crate::diagnostics::{record, Event};
-        if self.persist(turn.step.agent, &progress, None).is_err() {
+        if let Err(error) = self.persist(turn.step.agent, &progress, None) {
+            crate::error_log::write(
+                &self.engine.data_root,
+                "Saving the agent reply",
+                Some(&format!("discussion {}", session.id)),
+                &error,
+            );
             record(&self.engine.data_root, Event::ReplyPersistenceFailed);
             return (Status::Unconfirmed, None);
         }
@@ -705,6 +812,31 @@ impl Run {
             record(&self.engine.data_root, event);
         }
         (status, outcome)
+    }
+
+    async fn check_dispatch(
+        &self,
+        agent: collaboration::Agent,
+        captured: &Session,
+        progress: &Mutex<Progress>,
+    ) -> Result<(), String> {
+        let checked = crate::account_runtime::check_targets(
+            &self.engine,
+            Some(&self.id),
+            &[agent.id()],
+            true,
+        )
+        .await
+        .and_then(|_| {
+            let latest = self.engine.store.get_session(&self.id)?;
+            self.check_bindings(captured)?
+                .validate(&self.check_bindings(&latest)?)
+        });
+        if let Err(error) = checked {
+            lock(progress)?.not_sent = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn execute(
@@ -744,17 +876,30 @@ impl Run {
         let fresh = self.engine.store.get_session(&self.id)?;
         let now = self.check_bindings(&fresh)?;
         before.validate(&now)?;
+        // Only the initial Codex turn receives the original attachments as native turn inputs.
+        // A restricted review never receives references to private copies on disk.
+        let codex_files = self
+            .codex_files
+            .as_ref()
+            .filter(|_| !isolated && agent == collaboration::Agent::Codex && previous.is_none());
+        let original = codex_files.map_or(&self.original, |(listing, _)| listing);
         let prompt = turn.step.prompt(
             delivery,
-            &self.original,
+            original,
             self.brief.as_deref(),
             previous,
             patch.as_deref(),
         )?;
-        let prompt = if isolated {
-            prompt
+        let (prompt, turn_files) = if isolated {
+            (prompt, Vec::new())
         } else {
-            decisions::with_instructions(&prompt)
+            let sender = previous.map_or("user", |(author, _)| author.id());
+            self.for_agent(
+                agent,
+                decisions::with_instructions(&prompt),
+                &format!("{sender}-to-{}", agent.id()),
+                codex_files.map_or(&[][..], |(_, files)| files.as_slice()),
+            )?
         };
         let stopped = self
             .stops
@@ -770,7 +915,35 @@ impl Run {
         }
         if let Some(route) = app_route {
             let executable = providers::native_codex(executable.as_deref())?;
-            let mut client = codex_desktop::Client::connect(&executable, None).await?;
+            // Use the profile captured with this delivery, as reply recovery does.
+            let profile = lock(progress)?
+                .reply
+                .decision_audience
+                .as_ref()
+                .and_then(|audience| audience.routes.iter().find(|route| route.agent == "codex"))
+                .and_then(|route| route.profile.clone())
+                .map(std::path::PathBuf::from);
+            let thread = route.thread();
+            let mut _writer = match thread {
+                Some(thread) => {
+                    match claude_binding::reserve_codex(&self.engine, profile.as_deref(), thread) {
+                        Ok(lease) => Some(lease),
+                        Err(error) => {
+                            lock(progress)?.not_sent = true;
+                            return Err(error);
+                        }
+                    }
+                }
+                None => None,
+            };
+            self.check_dispatch(agent, session, progress).await?;
+            let mut client =
+                codex_desktop::Client::connect(&executable, profile.as_deref()).await?;
+            // The model chosen in Trayvora applies from this turn; Codex keeps it for the chat.
+            client.set_turn_options(
+                session.codex_model.as_deref(),
+                session.codex_effort.as_deref(),
+            );
             if *stopped.borrow() {
                 return Err("Stopped before sending the message to Codex Desktop.".into());
             }
@@ -782,7 +955,24 @@ impl Run {
                 let workspace = client.resume_with_workspace(thread).await?;
                 (thread.to_owned(), workspace)
             } else {
+                let linked_folder = (matches!(route, codex_desktop::AppRoute::Linked(_))
+                    && session.effective_workspace().is_none())
+                .then(|| crate::chat_folders::new_chat_folder().ok())
+                .flatten();
+                let selected_workspace = linked_folder.as_deref().unwrap_or(selected_workspace);
                 let created = client.create_thread(selected_workspace).await?;
+                if let Some(problem) = workspace_mismatch(
+                    Some(&selected_workspace.to_string_lossy()),
+                    created.workspace.as_deref(),
+                ) {
+                    lock(progress)?.not_sent = true;
+                    return Err(problem);
+                }
+                _writer = Some(claude_binding::reserve_codex(
+                    &self.engine,
+                    profile.as_deref(),
+                    &created.id,
+                )?);
                 (created.id, created.workspace)
             };
             if *stopped.borrow() {
@@ -794,28 +984,32 @@ impl Run {
                 }) {
                     return Err("Codex could not confirm this chat's workspace. Choose a workspace and start a new chat.".into());
                 }
-            } else if !delivery.allow_different_workspaces
-                && session.effective_workspace().is_some()
-                && workspace.as_deref().is_some_and(|folder| {
-                    !crate::queue::same_workspace(selected_workspace, std::path::Path::new(folder))
-                })
-            {
-                return Err("Codex Desktop reported a different working folder. Verify its workspace before sending.".into());
+            } else if !delivery.allow_different_workspaces {
+                if let Some(problem) =
+                    workspace_mismatch(session.effective_workspace(), workspace.as_deref())
+                {
+                    lock(progress)?.not_sent = true;
+                    return Err(problem);
+                }
             }
             let marker = uuid::Uuid::new_v4().to_string();
             let prompt = format!("{prompt}\n\n{}", codex_desktop::dispatch_marker(&marker)?);
+            let attachments = codex_desktop::attachment_input(&turn_files);
             let corrections = self.steering(agent)?;
             lock(progress)?.reply.source_workspace = workspace;
             self.persist_desktop_dispatch(progress, session, route, &actual, marker)?;
-            codex_desktop::run_turn_on_client(
+            let result = codex_desktop::run_turn_on_client(
                 client,
                 &actual,
                 &prompt,
-                session.codex_model.as_deref(),
-                session.codex_effort.as_deref(),
+                &attachments,
                 stopped,
                 corrections,
                 |event| self.receive(turn, Some(&actual), progress, event),
+                |change| {
+                    let progress = lock(progress)?;
+                    self.persist(agent, &progress, Some(SteeringChange::Codex(change)))
+                },
                 |approval| async move {
                     let (id, response) = request_approval(
                         &self.app,
@@ -831,7 +1025,37 @@ impl Run {
                     matches!(decision, Ok(Ok(true)))
                 },
             )
-            .await
+            .await;
+            if matches!(route, codex_desktop::AppRoute::Linked(None)) {
+                // A chat Trayvora created is added to Codex Desktop's own chat list.
+                let codex_home = claude_binding::codex_profile(profile.as_deref());
+                let data_root = self.engine.data_root.clone();
+                let created = actual.clone();
+                let listed = tauri::async_runtime::spawn_blocking(move || {
+                    crate::desktop_registration::register_codex_chat(
+                        &codex_home,
+                        &data_root,
+                        &created,
+                        crate::desktop_registration::codex_desktop_running,
+                    )
+                })
+                .await
+                .unwrap_or(true);
+                if !listed {
+                    self.receive(
+                        turn,
+                        Some(&actual),
+                        progress,
+                        providers::ProviderEvent {
+                            details: None,
+                            kind: "activity".into(),
+                            text: "Close Codex Desktop once to see this chat in it.".into(),
+                            session_id: None,
+                        },
+                    );
+                }
+            }
+            result
         } else {
             let receive = |event| self.receive(turn, None, progress, event);
             // Keep the directory alive until the provider has stopped. No user
@@ -867,13 +1091,27 @@ impl Run {
                 } else {
                     session.provider_sessions.get(agent.id()).cloned()
                 },
-                prompt,
-                model: (agent == collaboration::Agent::Claude)
-                    .then(|| session.claude_model.clone())
-                    .unwrap_or_else(|| session.codex_model.clone()),
-                effort: (agent == collaboration::Agent::Claude)
-                    .then(|| session.claude_effort.clone())
-                    .unwrap_or_else(|| session.codex_effort.clone()),
+                // Trayvora's own Codex has no shell tool: text files go into the prompt whole.
+                prompt: if agent == collaboration::Agent::Codex {
+                    providers::exec_prompt(&prompt, &turn_files)
+                } else {
+                    prompt
+                },
+                model: if agent == collaboration::Agent::Claude {
+                    session.claude_model.clone()
+                } else {
+                    session.codex_model.clone()
+                },
+                effort: if agent == collaboration::Agent::Claude {
+                    session.claude_effort.clone()
+                } else {
+                    session.codex_effort.clone()
+                },
+                images: turn_files
+                    .iter()
+                    .filter(|file| file.image && providers::exec_image(&file.path))
+                    .map(|file| file.path.clone())
+                    .collect(),
             };
             if isolated {
                 let mut state = lock(progress)?;
@@ -891,25 +1129,59 @@ impl Run {
                     .session_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let _lease =
-                    match claude_binding::reserve(&self.engine, &profile, &assigned_session) {
-                        Ok(lease) => lease,
-                        Err(error) => {
-                            lock(progress)?.not_sent = true;
-                            return Err(error);
-                        }
-                    };
+                let mut waiting_stop = stopped.clone();
+                let _lease = match self
+                    .engine
+                    .claude_active
+                    .reserve(&profile, &assigned_session, &mut waiting_stop, || {
+                        receive(providers::ProviderEvent {
+                            details: None,
+                            kind: "activity".into(),
+                            text: "Waiting for another discussion to finish with this Claude chat"
+                                .into(),
+                            session_id: None,
+                        })
+                    })
+                    .await
+                {
+                    Ok(Some(lease)) => lease,
+                    Ok(None) => {
+                        lock(progress)?.not_sent = true;
+                        return Err("Stopped while waiting for this Claude chat.".into());
+                    }
+                    Err(error) => {
+                        lock(progress)?.not_sent = true;
+                        return Err(error);
+                    }
+                };
+                self.check_dispatch(agent, session, progress).await?;
+                let options = claude_cli::Options {
+                    permission_mode: session.claude_permission_mode.clone(),
+                    readable_folder: self
+                        .engine
+                        .attachments
+                        .folder(&self.id)
+                        .filter(|folder| claude_cli::mentions_folder(&request.prompt, folder))
+                        .map(|folder| {
+                            std::path::PathBuf::from(crate::explorer_runtime::display(&folder))
+                        }),
+                };
                 lock(progress)?.claude_profile = Some(profile.clone());
                 let corrections = if isolated {
                     mpsc::channel(1).1
                 } else {
                     self.steering(agent)?
                 };
-                claude_cli::run(
+                let new_chat_workspace = request
+                    .workspace
+                    .clone()
+                    .filter(|_| !isolated && session.claude_binding.is_none());
+                let result = claude_cli::run(
                     request,
                     isolated,
                     &profile,
                     &assigned_session,
+                    options,
                     stopped,
                     corrections,
                     receive,
@@ -935,8 +1207,31 @@ impl Run {
                         }
                     },
                 )
-                .await
+                .await;
+                if let (Ok(done), Some(workspace)) = (&result, new_chat_workspace) {
+                    let chat = done.session_id.as_deref().unwrap_or(&assigned_session);
+                    if let (false, Ok(chat), Some(local)) = (
+                        done.cancelled,
+                        uuid::Uuid::parse_str(chat),
+                        crate::desktop_registration::local_app_data(),
+                    ) {
+                        // Best effort in the background, once Claude Code has saved the chat.
+                        let data_root = self.engine.data_root.clone();
+                        let claude_profile = profile.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            crate::desktop_registration::register_claude_chat(
+                                chat,
+                                &workspace,
+                                &claude_profile,
+                                &local,
+                                &data_root,
+                            )
+                        });
+                    }
+                }
+                result
             } else {
+                self.check_dispatch(agent, session, progress).await?;
                 providers::run(request, isolated, stopped, receive).await
             }
         }
@@ -1011,6 +1306,7 @@ impl Run {
         let Ok(mut progress) = progress.lock() else {
             return;
         };
+        let persist_immediately = written_at_once(&event, &progress.reply);
         if let Some(provider_id) = event
             .session_id
             .filter(|_| thread.is_none() && !turn.step.isolated(&self.request.delivery))
@@ -1022,27 +1318,12 @@ impl Run {
             return;
         }
         let mut steering = None;
-        let persist_immediately = match event.kind.as_str() {
-            "turn-id"
-            | "steering"
-            | "turn-terminal"
-            | "activity"
-            | "error"
-            | "session"
-            | "steering-confirmed"
-            | "steering-unanswered"
-            | "final-partial" => true,
-            "activity-detail" => event.details.as_ref().is_some_and(|step| !step.append),
-            "delta" | "replace" => progress.reply.content.is_empty() && !event.text.is_empty(),
-            _ => false,
-        };
         match event.kind.as_str() {
             "turn-id" if thread.is_some() => {
                 progress.reply.remote_thread_id = thread.map(str::to_owned);
                 progress.reply.remote_turn_id = Some(event.text);
             }
             "turn-terminal" => progress.remote_terminal = true,
-            "steering" => steering = Some(SteeringChange::Codex(event.text)),
             "steering-confirmed" => steering = Some(SteeringChange::Confirmed(event.text)),
             "steering-unanswered" => steering = Some(SteeringChange::Unanswered(event.text)),
             "session" => {}
@@ -1064,10 +1345,48 @@ impl Run {
             }
             _ => return,
         }
-        if (persist_immediately || progress.last_write.elapsed() >= Duration::from_millis(50))
-            && self.persist(turn.step.agent, &progress, steering).is_ok()
-        {
+        progress.unwritten = true;
+        progress.preview_pending = true;
+        if persist_immediately && self.persist(turn.step.agent, &progress, steering).is_ok() {
             progress.last_write = Instant::now();
+            progress.unwritten = false;
+            progress.preview_pending = false;
+        } else {
+            self.flush_stream(turn.step.agent, &mut progress);
+        }
+    }
+
+    fn flush_stream(&self, agent: collaboration::Agent, progress: &mut Progress) {
+        if progress.unwritten && progress.last_write.elapsed() >= STREAM_WRITE_INTERVAL {
+            // Bound retries as well as successful writes in case the disk is unavailable.
+            progress.last_write = Instant::now();
+            if self.persist(agent, progress, None).is_ok() {
+                progress.unwritten = false;
+                progress.preview_pending = false;
+            }
+        }
+        if progress.preview_pending && progress.last_preview.elapsed() >= STREAM_PREVIEW_INTERVAL {
+            progress.last_preview = Instant::now();
+            progress.preview_pending = self
+                .app
+                .emit(
+                    "reply-preview",
+                    serde_json::json!({
+                        "id": self.id,
+                        "replyPatch": progress.reply,
+                    }),
+                )
+                .is_err();
+        }
+    }
+
+    /// Flush the trailing delta even when a long tool call follows it.
+    async fn write_held_back(&self, agent: collaboration::Agent, progress: &Mutex<Progress>) {
+        loop {
+            tokio::time::sleep(STREAM_PREVIEW_INTERVAL).await;
+            if let Ok(mut progress) = progress.lock() {
+                self.flush_stream(agent, &mut progress);
+            }
         }
     }
 
@@ -1106,10 +1425,27 @@ impl Run {
             }
             let unanswered = matches!(&steering, Some(SteeringChange::Unanswered(_)));
             match steering {
-                Some(SteeringChange::Codex(text)) => {
-                    let mut update = message("user", agent.id(), text, "complete");
+                Some(SteeringChange::Codex(codex_desktop::Correction::Pending { id, text })) => {
+                    let mut update = message("user", agent.id(), text, "unconfirmed");
+                    update.id = id;
                     update.delivery_id = Some(self.entry.clone());
                     session.messages.insert(index, update);
+                }
+                Some(SteeringChange::Codex(outcome)) => {
+                    let (id, status) = match outcome {
+                        codex_desktop::Correction::Confirmed(id) => (id, "complete"),
+                        codex_desktop::Correction::NotSent(id) => (id, "not-sent"),
+                        _ => unreachable!(),
+                    };
+                    let update = session
+                        .messages
+                        .iter_mut()
+                        .find(|update| {
+                            update.id == id
+                                && update.delivery_id.as_deref() == Some(self.entry.as_str())
+                        })
+                        .ok_or("The pending correction is missing.")?;
+                    update.status = status.into();
                 }
                 Some(SteeringChange::Sent(sent)) => {
                     let mut update = message("user", agent.id(), sent.text, "unconfirmed");
@@ -1132,12 +1468,15 @@ impl Run {
             session.updated_at = storage::now();
             Ok(())
         };
-        let (snapshot, ()) = if progress.reply.status == "running" {
-            self.engine.store.update_session(&self.id, edit)
+        let (snapshot, ()) = if can_patch {
+            self.engine
+                .store
+                .checkpoint_session(&self.id, &progress.reply.id, edit)
         } else {
             self.engine
                 .store
                 .update_session_preserving_reply(&self.id, edit)
+                .map(|(session, result)| (std::sync::Arc::new(session), result))
         }?;
         if can_patch && snapshot.messages.len() > 100 {
             let data = serde_json::json!({
@@ -1183,5 +1522,112 @@ mod collaboration_tests {
             Some(Duration::from_secs(48))
         );
         assert_eq!(remaining_time(Some(1), 70_000), Some(Duration::ZERO));
+    }
+}
+
+/// Whether a provider event is saved and published at once rather than with the streaming
+/// interval. Each write saves and publishes the whole discussion.
+fn written_at_once(event: &providers::ProviderEvent, reply: &crate::storage::Message) -> bool {
+    match event.kind.as_str() {
+        "turn-id"
+        | "turn-terminal"
+        | "error"
+        | "session"
+        | "steering-confirmed"
+        | "steering-unanswered"
+        | "final-partial" => true,
+        // Tool activity can arrive many times a second; only the first line is written at
+        // once, the rest go with the streaming interval like the reply text.
+        "activity" => reply.activity.is_empty(),
+        "activity-detail" => {
+            reply.activity_details.is_empty()
+                && event.details.as_ref().is_some_and(|step| !step.append)
+        }
+        "delta" | "replace" => reply.content.is_empty() && !event.text.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_mismatch;
+
+    #[test]
+    fn only_the_first_tool_activity_is_written_at_once() {
+        let event =
+            |kind: &str, details: Option<serde_json::Value>| crate::providers::ProviderEvent {
+                kind: kind.into(),
+                text: "Running a synthetic command".into(),
+                session_id: None,
+                details: details.map(|value| serde_json::from_value(value).unwrap()),
+            };
+        let step = serde_json::json!({
+            "id": "step-1", "kind": "command", "label": "Run", "status": "running",
+            "command": null, "output": null, "error": null, "exitCode": null, "summary": null
+        });
+        let mut reply: crate::storage::Message = serde_json::from_value(serde_json::json!({
+            "id": "reply-1", "role": "assistant", "agent": "codex", "content": "",
+            "status": "running", "createdAt": 1
+        }))
+        .unwrap();
+
+        assert!(super::written_at_once(&event("activity", None), &reply));
+        assert!(super::written_at_once(
+            &event("activity-detail", Some(step.clone())),
+            &reply
+        ));
+        assert!(super::written_at_once(&event("delta", None), &reply));
+
+        reply.activity.push("Running a synthetic command".into());
+        reply
+            .activity_details
+            .push(serde_json::from_value(step.clone()).unwrap());
+        reply.content.push_str("Partial text");
+        assert!(!super::written_at_once(&event("activity", None), &reply));
+        assert!(!super::written_at_once(
+            &event("activity-detail", Some(step)),
+            &reply
+        ));
+        assert!(!super::written_at_once(&event("delta", None), &reply));
+        // Status changes still go out at once.
+        assert!(super::written_at_once(&event("error", None), &reply));
+        assert!(super::written_at_once(
+            &event("turn-terminal", None),
+            &reply
+        ));
+    }
+
+    #[test]
+    fn a_linked_codex_chat_in_another_folder_is_not_sent_to() {
+        let root = tempfile::tempdir().unwrap();
+        let shown = root.path().join("shown");
+        let other = root.path().join("other");
+        std::fs::create_dir(&shown).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let shown_text = shown.to_string_lossy().into_owned();
+        let other_text = other.to_string_lossy().into_owned();
+
+        let problem = workspace_mismatch(Some(&shown_text), Some(&other_text)).unwrap();
+        assert!(problem.starts_with("Not sent"));
+        assert!(problem.contains(&other_text) && problem.contains(&shown_text));
+
+        // The same folder written differently still matches.
+        assert_eq!(
+            workspace_mismatch(Some(&shown_text), Some(&format!("{shown_text}\\"))),
+            None
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            workspace_mismatch(Some(&shown_text.to_uppercase()), Some(&shown_text)),
+            None
+        );
+        // Nothing selected: the discussion shows the chat's own folder.
+        assert_eq!(workspace_mismatch(None, Some(&other_text)), None);
+        assert_eq!(workspace_mismatch(None, None), None);
+        // A selected folder and no reported one: unknown where Codex works, so not sent.
+        for reported in [None, Some(""), Some("  ")] {
+            let problem = workspace_mismatch(Some(&shown_text), reported).unwrap();
+            assert!(problem.starts_with("Not sent") && problem.contains(&shown_text));
+        }
     }
 }

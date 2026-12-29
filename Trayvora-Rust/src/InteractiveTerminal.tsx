@@ -17,7 +17,7 @@ import { PanelSizing } from "./usePanelLayout";
 export interface InteractiveTerminalRoute {
   id: string;
   scope: string;
-  agent: "codex" | "claude";
+  agent: "codex" | "claude" | "powershell";
   title: string;
   status: string;
 }

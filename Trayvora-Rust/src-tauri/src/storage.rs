@@ -3,13 +3,48 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
 #[path = "history_search.rs"]
 mod history_search;
+#[path = "history_stream.rs"]
+mod history_stream;
+/// Attempts for a read, rename or delete while another program briefly holds the file.
+pub(crate) const ATTEMPTS: u32 = 8;
+
+/// Sharing violation, lock violation or access denied while a file is replaced.
+#[cfg(windows)]
+pub(crate) fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+#[cfg(not(windows))]
+pub(crate) fn transient(_error: &std::io::Error) -> bool {
+    false
+}
+
+/// Runs `action` again with a growing pause while the file is briefly locked by someone else.
+pub(crate) fn retry<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match action() {
+            Err(error) if attempt < ATTEMPTS && transient(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn remove_quietly(path: &Path) {
+    let _ = retry(|| match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    });
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -66,6 +101,9 @@ pub struct Session {
     // on read so moves and inherited changes never become explicit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inherited_workspace: Option<String>,
+    // Read profiles from the previous version without pinning an inherited folder as an override.
+    #[serde(default, rename = "workspaceFromFolder", skip_serializing)]
+    workspace_from_folder: bool,
     #[serde(default)]
     pub explorer_folders: Vec<String>,
     #[serde(default)]
@@ -89,6 +127,9 @@ pub struct Session {
     pub claude_model: Option<String>,
     #[serde(default)]
     pub claude_effort: Option<String>,
+    /// Claude Code permission mode for this discussion; missing means ask ("default").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_permission_mode: Option<String>,
     #[serde(default)]
     pub shared_brief: Option<String>,
     #[serde(default)]
@@ -199,7 +240,10 @@ impl Session {
 
 #[derive(Default)]
 struct Observed {
-    snapshots: std::collections::BTreeMap<String, Session>,
+    sidebar: std::collections::HashMap<String, history_search::Sidebar>,
+    #[cfg(test)]
+    history_reads: usize,
+    snapshots: std::collections::BTreeMap<String, Arc<Session>>,
     warnings: std::collections::BTreeMap<String, String>,
 }
 
@@ -210,7 +254,6 @@ pub struct Store {
     root: PathBuf,
     gate: Mutex<Observed>,
     search: Mutex<Option<history_search::Index>>,
-    pub(crate) warm_search: std::sync::Once,
 }
 
 impl Store {
@@ -221,7 +264,6 @@ impl Store {
             root,
             gate: Mutex::new(Default::default()),
             search: Mutex::new(None),
-            warm_search: std::sync::Once::new(),
         })
     }
     pub(crate) fn history_warnings(&self) -> Result<Vec<String>, String> {
@@ -342,6 +384,7 @@ impl Store {
             title,
             workspace,
             inherited_workspace: None,
+            workspace_from_folder: false,
             explorer_folders: vec![],
             messages: vec![],
             updated_at: now(),
@@ -354,6 +397,7 @@ impl Store {
             codex_effort: None,
             claude_model: None,
             claude_effort: None,
+            claude_permission_mode: None,
             shared_brief: None,
             queue: vec![],
             queue_paused: false,
@@ -412,6 +456,7 @@ impl Store {
             }
         }
         store_session(&path, session, false)?;
+        history_search::saved(&path, session, &mut observed, false);
         observe(&mut observed, session);
         Ok(())
     }
@@ -420,7 +465,8 @@ impl Store {
         id: &str,
         edit: impl FnOnce(&mut Session) -> Result<R, String>,
     ) -> Result<(Session, R), String> {
-        self.edit_session(id, edit, false)
+        self.edit_session(id, edit, false, None)
+            .map(|(s, value)| (Arc::unwrap_or_clone(s), value))
     }
 
     pub fn update_session_preserving_reply<R>(
@@ -428,7 +474,21 @@ impl Store {
         id: &str,
         edit: impl FnOnce(&mut Session) -> Result<R, String>,
     ) -> Result<(Session, R), String> {
-        self.edit_session(id, edit, true)
+        self.edit_session(id, edit, true, None)
+            .map(|(s, value)| (Arc::unwrap_or_clone(s), value))
+    }
+
+    /// Periodic stream checkpoint. Keep the pre-stream backup intact until
+    /// a durable transition (delivery, approval, completion or stop).
+    /// The edit may update only the named reply, provider and route bindings,
+    /// Claude run profile and timestamp. Other edits need a full snapshot.
+    pub(crate) fn checkpoint_session<R>(
+        &self,
+        id: &str,
+        message_id: &str,
+        edit: impl FnOnce(&mut Session) -> Result<R, String>,
+    ) -> Result<(Arc<Session>, R), String> {
+        self.edit_session(id, edit, true, Some(message_id))
     }
 
     fn edit_session<R>(
@@ -436,12 +496,29 @@ impl Store {
         id: &str,
         edit: impl FnOnce(&mut Session) -> Result<R, String>,
         preserve: bool,
-    ) -> Result<(Session, R), String> {
+        checkpoint: Option<&str>,
+    ) -> Result<(Arc<Session>, R), String> {
         let mut observed = self.gate.lock().map_err(|error| error.to_string())?;
         let path = self.session_path(id)?;
-        let mut session = read_observed(&path, &mut observed, preserve)?;
+        // Reuse the last checkpoint while its file stamps match. Removing
+        // the cache entry before editing leaves no uncommitted snapshot on
+        // error. Copy-on-write only clones if a reader still holds the Arc.
+        let cached =
+            checkpoint.and_then(|_| history_search::checkpoint_snapshot(&path, id, &mut observed));
+        let mut snapshot = match cached {
+            Some(cached) => cached,
+            None => Arc::new(read_observed(&path, &mut observed, preserve)?),
+        };
+        let session = Arc::make_mut(&mut snapshot);
+        let previous = checkpoint.and_then(|message_id| {
+            session
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .map(|m| m.content.clone())
+        });
         session.hydrate(&*self.layout.lock().map_err(|e| e.to_string())?)?;
-        let result = edit(&mut session)?;
+        let result = edit(session)?;
         if session.id != id {
             return Err("An edit cannot change the session ID.".into());
         }
@@ -449,9 +526,19 @@ impl Store {
             .revision
             .checked_add(1)
             .ok_or("Session revision overflow")?;
-        store_session(&path, &session, preserve)?;
-        observe(&mut observed, &session);
-        Ok((session, result))
+        if let Some(message_id) = checkpoint {
+            history_stream::append(
+                &path,
+                session,
+                message_id,
+                previous.as_deref().ok_or("Reply no longer exists.")?,
+            )?;
+        } else {
+            store_session(&path, session, preserve)?;
+        }
+        history_search::saved(&path, session, &mut observed, checkpoint.is_some());
+        cache_snapshot(&mut observed, Arc::clone(&snapshot));
+        Ok((snapshot, result))
     }
 
     pub fn was_deleted(&self, id: &str) -> Result<bool, String> {
@@ -508,6 +595,7 @@ impl Store {
         // A durable deletion intent prevents late replies and failed cleanup from recreating a chat.
         write_json(&path.with_extension("deleted"), &true)?;
         observed.snapshots.remove(id);
+        observed.sidebar.remove(id);
         observed.warnings.remove(id);
         let _ = remove_session_files(&path);
         // Keep the tiny marker so save_session cannot resurrect an old snapshot after deletion.
@@ -694,6 +782,7 @@ impl Store {
                 .or_else(|| object.get("CodexWorkspace").and_then(Value::as_str))
                 .map(str::to_owned),
             inherited_workspace: None,
+            workspace_from_folder: false,
             explorer_folders: vec![],
             messages,
             updated_at: object
@@ -710,6 +799,8 @@ impl Store {
             codex_effort: None,
             claude_model: legacy_claude_option(&value, "ClaudeModel", "model"),
             claude_effort: legacy_claude_option(&value, "ClaudeEffort", "effort"),
+            // Imported discussions start by asking; broader Claude permissions are chosen again here.
+            claude_permission_mode: None,
             shared_brief: object
                 .get("Brief")
                 .and_then(Value::as_str)
@@ -808,6 +899,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         file.persist_noclobber(&path)
             .map_err(|error| error.error.to_string())?;
+        history_search::saved(&path, session, &mut observed, false);
         observe(&mut observed, session);
         Ok(())
     }
@@ -817,7 +909,7 @@ impl Store {
         if !path.exists() {
             return Ok(serde_json::json!({"theme":"dark"}));
         }
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        serde_json::from_slice(&retry(|| fs::read(&path)).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())
     }
     pub fn save_settings(&self, settings: &Value) -> Result<(), String> {
@@ -839,7 +931,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Stri
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        retry(|| fs::rename(&temp, path)).map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -1020,6 +1112,17 @@ fn import_legacy_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_discussions_ask_before_running_claude_tools() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path().join("new")).unwrap();
+        let created = store.create_session("New".into(), None).unwrap();
+        assert_eq!(created.claude_permission_mode, None);
+        let configured = store
+            .create_session_configured("Linked".into(), None, |_| {})
+            .unwrap();
+        assert_eq!(configured.claude_permission_mode, None);
+    }
     #[test]
     fn import_discards_retired_local_route_but_keeps_desktop_threads() {
         let folder = tempfile::tempdir().unwrap();
@@ -1221,10 +1324,12 @@ fn remove_session_files(path: &Path) -> std::io::Result<()> {
         "backup",
         "damaged-primary",
         "damaged-recovery",
+        "sidebar",
+        "stream",
     ]
     .into_iter()
     .fold(Ok(()), |result, ext| {
-        result.and(remove(&path.with_extension(ext)))
+        result.and(retry(|| remove(&path.with_extension(ext))))
     })
 }
 
@@ -1244,6 +1349,10 @@ fn read_record(path: &Path) -> Result<Session, String> {
 
 fn decode_record(bytes: &[u8]) -> Result<Session, String> {
     let mut session: Session = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if session.workspace_from_folder {
+        session.workspace_from_folder = false;
+        session.inherited_workspace = session.workspace.take();
+    }
     if session
         .provider_sessions
         .get("codex")
@@ -1276,7 +1385,7 @@ enum Record {
 }
 
 fn checked_record(path: &Path) -> Record {
-    let bytes = match fs::read(path) {
+    let bytes = match retry(|| fs::read(path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Record::Missing,
         Err(e) => return Record::Locked(e.to_string()),
@@ -1290,6 +1399,11 @@ fn checked_record(path: &Path) -> Record {
 }
 
 fn read_session(path: &Path, state: &mut Observed) -> Result<Session, String> {
+    #[cfg(test)]
+    {
+        state.history_reads += 1;
+    }
+
     if path
         .with_extension("deleted")
         .try_exists()
@@ -1337,7 +1451,7 @@ fn read_session(path: &Path, state: &mut Observed) -> Result<Session, String> {
             }
             let retained = path.with_extension(format!("damaged-{label}"));
             // Keep the most recent malformed bytes before any save can replace them.
-            fs::rename(damaged, retained)
+            retry(|| fs::rename(damaged, &retained))
                 .map_err(|e| format!("Cannot preserve damaged {label}: {e}"))?;
         }
         state.warnings.insert(id.to_owned(),format!("Opened “{}” from its {source} copy. Check recent messages before sending again. Inspect the retained files in sessions ({id}).",session.title));
@@ -1348,6 +1462,7 @@ fn read_session(path: &Path, state: &mut Observed) -> Result<Session, String> {
             write_json(path, &session)?;
         }
     }
+    history_stream::replay(path, &mut session, state)?;
     Ok(session)
 }
 
@@ -1364,7 +1479,7 @@ fn rotate_backup(path: &Path) -> Result<(), String> {
             return Err(error.to_string());
         }
     }
-    if let Err(e) = fs::rename(&temp, path.with_extension("backup")) {
+    if let Err(e) = retry(|| fs::rename(&temp, path.with_extension("backup"))) {
         let _ = fs::remove_file(&temp);
         return Err(e.to_string());
     }
@@ -1372,12 +1487,18 @@ fn rotate_backup(path: &Path) -> Result<(), String> {
 }
 
 fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), String> {
+    write_snapshot(path, session, preserve)?;
+    remove_quietly(&path.with_extension("stream"));
+    Ok(())
+}
+
+fn write_snapshot(path: &Path, session: &Session, preserve: bool) -> Result<(), String> {
     let recovery = path.with_extension("recovery");
     if recovery.try_exists().map_err(|e| e.to_string())? {
         // Recovery stays authoritative until the same snapshot is durable in the primary.
         write_json(&recovery, session)?;
         if write_json(path, session).is_ok() {
-            let _ = fs::remove_file(&recovery);
+            remove_quietly(&recovery);
         }
         return Ok(());
     }
@@ -1389,6 +1510,79 @@ fn store_session(path: &Path, session: &Session, preserve: bool) -> Result<(), S
             format!("Could not save reply. Primary: {primary}; recovery: {fallback}")
         }),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn reading_while_saving_never_loses_a_session() {
+        let folder = tempfile::tempdir().unwrap();
+        let writer = Store::new(folder.path().to_owned()).unwrap();
+        // A second store over the same folder reads like another Trayvora process (MCP) would.
+        let reader = Store::new(folder.path().to_owned()).unwrap();
+        let mut session = writer.create_session("Title".into(), None).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread = {
+            let stop = stop.clone();
+            let failures = failures.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let ok = reader
+                        .list_sessions()
+                        .is_ok_and(|sessions| sessions.len() == 1);
+                    if !ok {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        for index in 0..300 {
+            session.title = format!("Title {index}");
+            session.revision += 1;
+            writer.save_session(&session).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        thread.join().unwrap();
+        assert_eq!(failures.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let sessions = writer.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Title 299");
+    }
+
+    #[test]
+    fn retry_gives_up_after_the_last_attempt_and_passes_other_errors_through() {
+        let mut calls = 0;
+        let result: std::io::Result<()> = retry(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        #[cfg(windows)]
+        {
+            let mut calls = 0;
+            let result: std::io::Result<()> = retry(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+            assert_eq!(calls, ATTEMPTS);
+            let mut calls = 0;
+            let value = retry(|| {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(7)
+                }
+            })
+            .unwrap();
+            assert_eq!((value, calls), (7, 3));
+        }
     }
 }
 
@@ -1549,9 +1743,12 @@ mod recovery_tests {
     }
 }
 
-/// Recent snapshots exist solely to preserve a received reply while an external process
-/// holds an exclusive Windows file lock. Disk remains authoritative for ordinary reads.
+/// Recent snapshots preserve received replies during exclusive Windows file locks
+/// and support streaming updates while the authoritative file stamps still match.
 fn observe(state: &mut Observed, session: &Session) {
+    cache_snapshot(state, Arc::new(session.clone()));
+}
+fn cache_snapshot(state: &mut Observed, session: Arc<Session>) {
     let cache = &mut state.snapshots;
     const MAX_SNAPSHOTS: usize = 64;
     cache.insert(session.id.clone(), session.clone());
@@ -1591,7 +1788,7 @@ fn read_observed(path: &Path, cache: &mut Observed, preserve: bool) -> Result<Se
                         .and_then(|id| id.to_str())
                         .ok_or("Invalid session path")?;
                     if let Some(session) = cache.snapshots.get(id) {
-                        return Ok(session.clone());
+                        return Ok((**session).clone());
                     }
                 }
             }

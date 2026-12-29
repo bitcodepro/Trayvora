@@ -429,7 +429,7 @@ async fn audio_call(
                     .map_err(|_| "Audio staging stopped.")??;
             let model = settings["openaiTranscriptionModel"]
                 .as_str()
-                .unwrap_or("gpt-4o-mini-transcribe");
+                .unwrap_or(crate::openai_audio::TRANSCRIPTION_MODEL);
             let text = crate::openai_audio::transcribe(
                 &key,
                 &staged.path,
@@ -447,14 +447,18 @@ async fn audio_call(
             }
             let request: SpeechArgs = serde_json::from_value(args)
                 .map_err(|_| "Provide text and an optional WAV or MP3 format.")?;
-            let voice = settings["openaiVoice"].as_str().unwrap_or("alloy");
+            let voice = settings["openaiVoice"].as_str().unwrap_or("marin");
+            let speed = settings["openaiSpeed"]
+                .as_f64()
+                .filter(|speed| (0.25..=4.0).contains(speed))
+                .unwrap_or(1.15) as f32;
             let format = request.format()?;
             let audio = crate::openai_audio::synthesize_formatted(
                 &key,
                 &request.text,
-                "gpt-4o-mini-tts",
+                crate::openai_audio::SPEECH_MODEL,
                 voice,
-                1.0,
+                speed,
                 format,
                 stop,
             )
@@ -522,6 +526,8 @@ pub fn dispatch(store: &Store, root: &std::path::Path, request: &Value) -> Optio
     })
 }
 
+const SETTINGS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn update_settings(
     root: &std::path::Path,
     edit: impl FnOnce(Value) -> Result<Value, String>,
@@ -534,8 +540,18 @@ pub fn update_settings(
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| error.to_string())?;
-    lock.try_lock()
-        .map_err(|error| format!("Could not lock settings: {error}"))?;
+    // The app and `--mcp` processes take turns: each reads, edits and saves the latest settings
+    // while holding the lock, so neither overwrites the other's change.
+    let deadline = std::time::Instant::now() + SETTINGS_LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("Could not lock settings: {error}")),
+        }
+    }
     let store = Store::new(root.to_path_buf())?;
     let settings = edit(store.load_settings()?)?;
     store.save_settings(&settings)?;
@@ -681,6 +697,38 @@ mod tests {
                 .get("color")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn concurrent_settings_edits_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        // Two writers stand in for the app and a `--mcp` process editing different fields.
+        let writers: Vec<_> = ["app", "mcp"]
+            .into_iter()
+            .map(|name| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    for index in 0..40 {
+                        update_settings(&root, |mut settings| {
+                            let key = format!("{name}{index}");
+                            settings[key.as_str()] = json!(index);
+                            Ok(settings)
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let settings = Store::new(root).unwrap().load_settings().unwrap();
+        for name in ["app", "mcp"] {
+            for index in 0..40 {
+                assert_eq!(settings[format!("{name}{index}").as_str()], json!(index));
+            }
+        }
     }
 }
 

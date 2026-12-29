@@ -94,14 +94,14 @@ pub fn preview_route(
     attachment_ids: Option<Vec<String>>,
 ) -> Result<RoutePreview, String> {
     let was_direct = delivery.reply_only();
-    let resolved = if agent == "both" {
-        delivery
+    let (resolved, mut prompt, _) = if agent == "both" {
+        (delivery,text.trim().to_owned(),None)
     } else {
-        delivery.with_phrase(|| crate::key_phrases::detect(&engine.data_root, &agent, text.trim()))
+        crate::key_phrases::apply(&engine.data_root,&agent,delivery,&text)
     };
-    let inferred = was_direct && !resolved.reply_only();
-    let mut preview = describe_plan(&agent, resolved.clone(), inferred)?;
-    let mut prompt = text.trim().to_owned();
+    let resolved=resolved.with_default_rounds(crate::shell_settings::discussion_rounds(&engine.store.load_settings()?));
+    let inferred=was_direct&&!resolved.reply_only();
+    let mut preview=describe_plan(&agent,resolved.clone(),inferred)?;
     if let Some(id) = id {
         let session = engine.store.get_session(&id)?;
         let settings = crate::current_settings(&engine)?;
@@ -576,7 +576,8 @@ mod ux_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("key-phrases.json"), r#"{"enabled":true}"#).unwrap();
         assert!(crate::key_phrases::detect(tmp.path(), "claude", &body).is_none());
-        assert!(crate::key_phrases::detect(tmp.path(), "claude", "forward to Codex").is_some());
+        assert!(crate::key_phrases::detect(tmp.path(), "claude", "forward to Codex").is_none());
+        assert!(crate::key_phrases::detect(tmp.path(), "claude", "one\nforward to Codex\n\nthree").is_some());
     }
 
     #[test]

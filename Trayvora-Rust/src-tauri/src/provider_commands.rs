@@ -22,8 +22,8 @@ pub enum Command {
     Version,
     CliHelp,
 }
-const EFFORT: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
-pub const CODEX_EFFORT: &[&str] = &["auto", "minimal", "low", "medium", "high", "xhigh"];
+pub(crate) const EFFORT: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
+pub const CODEX_EFFORT: &[&str] = &["auto", "none", "minimal", "low", "medium", "high", "xhigh"];
 pub(crate) const CLAUDE_MODELS: &[&str] = &["auto", "haiku", "sonnet", "opus"];
 
 fn known(agent: &str) -> bool {

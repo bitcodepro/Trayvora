@@ -21,6 +21,11 @@ export interface PreviewSnapshot {
   rows: PreviewRow[];
   split: PreviewSplit[];
   folds: { start: number; end: number }[];
+  /** Absolute number of the first displayed line; pages of large files start later. */
+  firstLine?: number;
+  paged?: boolean;
+  hasMore?: boolean;
+  focusLine?: number;
 }
 export interface PreviewSelection {
   side: "source" | "unified" | "left" | "right";
@@ -40,6 +45,8 @@ export interface CodePreviewProps {
   review?: boolean;
   initialLine?: number;
   onSelection?: (selection:PreviewSelection|null)=>void;
+  /** Loads the page containing a line that is outside the displayed page. */
+  onLoadLine?: (line: number) => void;
 }
 
 export default function CodePreview({
@@ -48,7 +55,9 @@ export default function CodePreview({
   onAsk,
   askDisabled = false,
   review, initialLine, onSelection,
+  onLoadLine,
 }: CodePreviewProps) {
+  const firstLine = snapshot.firstLine ?? 1;
   const container = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<PreviewSelection | null>(null);
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
@@ -75,8 +84,15 @@ export default function CodePreview({
     setSelection(null);
     setCollapsed(new Set());
     setLineInput("");
-    setLineNotice("");
-    setNavigation(null);
+    const focus = mode === "source" ? snapshot.focusLine : undefined;
+    const row = focus ? focus - firstLine : -1;
+    if (focus && snapshot.paged && row >= 0 && row < snapshot.rows.length) {
+      setLineNotice("Line " + focus);
+      setNavigation({ row, side: "source", serial: 1 });
+    } else {
+      setLineNotice("");
+      setNavigation(null);
+    }
   }, [snapshot.id, mode]);
 
   useEffect(() => {onSelection?.(selection)},[selection,onSelection]);
@@ -197,13 +213,19 @@ export default function CodePreview({
     } else {
       row = snapshot.rows.findIndex(
         (item, index) =>
-          (item.newLine ?? (mode === "source" ? index + 1 : undefined)) ===
+          (item.newLine ??
+            (mode === "source" ? firstLine + index : undefined)) ===
           line,
       );
       if (row < 0 && mode === "unified")
         row = snapshot.rows.findIndex((item) => item.oldLine === line);
     }
     if (row < 0) {
+      if (mode === "source" && snapshot.paged && onLoadLine) {
+        setLineNotice("Loading line " + line + "…");
+        onLoadLine(line);
+        return;
+      }
       setLineNotice("That line is outside the displayed preview.");
       return;
     }
@@ -259,7 +281,7 @@ export default function CodePreview({
                 ? row.oldLine
                 : (row.newLine ??
                   row.oldLine ??
-                  (row.kind === "source" ? index + 1 : ""))}
+                  (row.kind === "source" ? firstLine + index : ""))}
             </span>
           )}
           {fold ? (
@@ -269,7 +291,7 @@ export default function CodePreview({
               aria-label={
                 (collapsed.has(index) ? "Expand" : "Collapse") +
                 " code block at line " +
-                (index + 1)
+                (firstLine + index)
               }
               aria-expanded={!collapsed.has(index)}
               onClick={() => {
@@ -401,6 +423,32 @@ export default function CodePreview({
             </button>
           </div>
         )}
+        {mode === "source" && snapshot.paged && onLoadLine && (
+          <div>
+            <button
+              type="button"
+              disabled={firstLine <= 1}
+              onClick={() =>
+                onLoadLine(
+                  Math.max(1, firstLine - snapshot.rows.length) +
+                    (firstLine - snapshot.rows.length > 1 ? 35 : 0),
+                )
+              }
+            >
+              Previous lines
+            </button>
+            <span className="subtle">
+              Lines {firstLine}–{firstLine + snapshot.rows.length - 1}
+            </span>
+            <button
+              type="button"
+              disabled={!snapshot.hasMore}
+              onClick={() => onLoadLine(firstLine + snapshot.rows.length + 35)}
+            >
+              Next lines
+            </button>
+          </div>
+        )}
         <span role="status" aria-live="polite">
           {lineNotice}
         </span>
@@ -447,7 +495,9 @@ export default function CodePreview({
       )}
       {snapshot.truncated && (
         <div className="code-preview-notice" role="note">
-          Preview truncated. Selection refers only to the displayed content.
+          {snapshot.paged
+            ? "Long lines are shortened. Selection refers only to the displayed content."
+            : "Preview truncated. Selection refers only to the displayed content."}
         </div>
       )}
     </section>

@@ -14,6 +14,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agent-readiness-button {
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.agent-readiness-button:hover {
+  color: var(--text);
+}
 .agent-readiness-dot {
   display: block;
   width: 8px;
@@ -206,4 +214,17 @@
 .account-readiness-waiting {
   color: var(--text-faint);
   font-size: var(--fs-sm);
+}
+.account-readiness-confirm {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  max-width: 420px;
+}
+.account-readiness-actions .account-readiness-signout {
+  color: var(--red);
+  border-color: var(--red);
 }

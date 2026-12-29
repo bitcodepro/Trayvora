@@ -25,6 +25,8 @@ pub type Jobs = HashMap<String, HashMap<String, Job>>;
 struct Ready {
     entry: Entry,
     prompt: String,
+    /// Attachment listing without inlined text, and the files for Codex turn inputs.
+    codex_files: Option<(String, Vec<codex_desktop::TurnAttachment>)>,
     initial: Vec<delivery_runtime::Scheduled>,
     follow: Vec<collaboration::Step>,
 }
@@ -167,6 +169,26 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                     });
                 let bindings = match dispatch {
                     Ok(bindings) => bindings,
+                    Err(error) => { mark_not_sent(session,index,error); continue; }
+                };
+                // Codex receives attachments as turn inputs: images as images, text whole.
+                let codex_files = if entry.attachment_ids.is_empty()
+                    || !entry.touches.iter().any(|agent| agent == "codex")
+                {
+                    Ok(None)
+                } else {
+                    engine
+                        .attachments
+                        .prompt(id, &entry.text, &entry.attachment_ids, false)
+                        .and_then(|listing| {
+                            Ok(Some((
+                                listing,
+                                engine.attachments.turn_files(id, &entry.attachment_ids)?,
+                            )))
+                        })
+                };
+                let codex_files = match codex_files {
+                    Ok(files) => files,
                     Err(error) => {
                         mark_not_sent(session, index, error);
                         continue;
@@ -206,6 +228,7 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
                 prepared.push(Ready {
                     entry,
                     prompt,
+                    codex_files,
                     initial,
                     follow: plan.follow,
                 });
@@ -250,7 +273,8 @@ pub fn pump(app: &AppHandle, engine: &Arc<Engine>, id: &str) -> Result<Session, 
             next.entry,
             snapshot.shared_brief.clone(),
             receivers,
-        );
+        )
+        .with_codex_files(next.codex_files);
         tauri::async_runtime::spawn(run.finish(next.initial, next.follow));
     }
     publish_session(app, &snapshot);
@@ -298,6 +322,11 @@ pub(crate) fn enqueue_checked(
     validate: impl FnOnce(&Session) -> Result<(), String>,
 ) -> Result<Session, String> {
     let settings = current_settings(engine)?;
+    if let Ok(settings) = engine.store.load_settings() {
+        entry.delivery = entry
+            .delivery
+            .with_default_rounds(crate::shell_settings::discussion_rounds(&settings));
+    }
     {
         let _jobs = lock(&engine.jobs)?;
         let prompt = attachment_prompt(engine, id, &entry.text, &entry.attachment_ids)?;
@@ -389,8 +418,8 @@ pub fn edit_queued(
     text: &str,
 ) -> Result<Session, String> {
     let text = text.trim();
-    if text.is_empty() || text.len() > 256 * 1024 {
-        return Err("Enter a message up to 256 KB.".into());
+    if text.is_empty() || !queue::within_typed_limit(text) {
+        return Err(queue::TYPED_LIMIT_ERROR.into());
     }
     let _jobs = lock(&engine.jobs)?;
     let snapshot = engine
@@ -547,7 +576,9 @@ pub fn retry_unsent(
                     "Finish or clear the current draft before restoring another message.".into(),
                 );
             }
-            session.draft = Some(queue::Draft::from(&entry));
+            let mut draft = queue::Draft::from(&entry);
+            draft.delivery = draft.delivery.without_removed_route();
+            session.draft = Some(draft);
             session.queue[index].status = Status::Cancelled;
             Ok(false)
         })?

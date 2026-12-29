@@ -42,6 +42,8 @@ export type QueueEntry = {
   decisionRoute?: { agent: string } | null;
 };
 export type Session = {
+  routeBindings?: Record<string,string>;
+  claudePermissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | null;
   revision?: number;
   queuePaused?: boolean;
   queue?: QueueEntry[];
@@ -70,6 +72,8 @@ export type Session = {
   } | null;
 };
 export type Preferences = {
+  composerHeight?: number;
+  openaiSpeed?: number;
   theme: "system" | "dark" | "light";
   transcriptionBackend?: "whisper" | "openai";
   speechBackend?: "windows" | "openai";

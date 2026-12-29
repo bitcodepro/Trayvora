@@ -3,26 +3,33 @@
 mod account_login;
 mod account_probe;
 mod account_runtime;
+mod activity_log;
 mod activity_runtime;
 mod agent_activity;
 mod attachments;
 mod audio_files;
 mod audio_playback;
 mod autostart;
+mod capture;
+mod chat_folders;
 mod claude_binding;
 mod claude_cli;
 mod claude_followup;
 mod claude_history;
 mod claude_permissions;
 mod codex_desktop;
+mod codex_registry;
 mod collaboration;
 mod command_runtime;
 mod decision_runtime;
 mod decisions;
 mod delivery_runtime;
+mod desktop_registration;
 mod diagnostics;
 mod discussion_folders;
+mod error_log;
 mod explorer_runtime;
+mod explorer_watch;
 mod external_dictation;
 mod floating_voice;
 mod folder_runtime;
@@ -33,8 +40,10 @@ mod key_phrases;
 mod legacy_appearance;
 mod legacy_catalog;
 mod legacy_import;
+mod legacy_links;
 mod legacy_preferences;
 mod legacy_preferences_runtime;
+mod legacy_shell;
 mod loopback;
 mod maintenance;
 mod mcp;
@@ -44,7 +53,9 @@ mod media_runtime;
 mod microphone;
 mod notifications;
 mod openai_audio;
+mod openai_http;
 mod openai_questions;
+mod package_check;
 mod portable_update;
 mod power;
 mod preview_diff;
@@ -55,13 +66,17 @@ mod providers;
 mod queue;
 mod queue_runtime;
 mod reconciliation;
+mod request_history;
 mod secret;
 mod session_changes;
+mod shared_explorer;
+mod shell_settings;
 mod storage;
 mod team_profiles;
 mod terminal_commands;
 mod terminal_pty;
 mod terminal_runtime;
+mod tray;
 mod update_apply;
 mod update_runtime;
 mod usage;
@@ -75,6 +90,7 @@ mod whisper_models;
 mod windows_speech;
 mod workbench;
 mod workspace;
+mod workspace_actions;
 mod workspace_git;
 
 use serde::{Deserialize, Serialize};
@@ -99,13 +115,20 @@ struct Settings {
     claude_profile: Option<PathBuf>,
     whisper_path: Option<PathBuf>,
     whisper_model_path: Option<PathBuf>,
+    #[serde(deserialize_with = "pane_width")]
     sessions_width: Option<u16>,
+    #[serde(deserialize_with = "pane_width")]
     files_width: Option<u16>,
+    /// Message box height set with the divider above it; missing means the default.
+    #[serde(deserialize_with = "pane_width", skip_serializing_if = "Option::is_none")]
+    composer_height: Option<u16>,
     allow_appearance_mcp: bool,
     transcription_backend: TranscriptionBackend,
     speech_backend: SpeechBackend,
     openai_transcription_model: String,
     openai_voice: String,
+    /// OpenAI speed multiplier, separate from the Windows voice rate (C# PlaybackOptions).
+    openai_speed: f32,
     speech_rate: i32,
     openai_question_model: String,
     allow_audio_mcp: bool,
@@ -125,11 +148,13 @@ impl Default for Settings {
             whisper_model_path: None,
             sessions_width: None,
             files_width: None,
+            composer_height: None,
             allow_appearance_mcp: false,
             transcription_backend: TranscriptionBackend::Whisper,
             speech_backend: SpeechBackend::Windows,
-            openai_transcription_model: "gpt-4o-mini-transcribe".into(),
-            openai_voice: "alloy".into(),
+            openai_transcription_model: "gpt-transcribe".into(),
+            openai_voice: "marin".into(),
+            openai_speed: 1.15,
             speech_rate: 0,
             openai_question_model: openai_questions::DEFAULT_MODEL.into(),
             allow_audio_mcp: false,
@@ -139,6 +164,23 @@ impl Default for Settings {
             appearance: serde_json::Value::Null,
         }
     }
+}
+
+/// A dragged splitter measures fractional pixels (262.19…); keep the nearest whole width instead of
+/// refusing the whole settings save.
+fn pane_width<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    value
+        .map(|width| {
+            if width.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&width) {
+                Ok(width.round() as u16)
+            } else {
+                Err(serde::de::Error::custom(
+                    "Panel width is outside the supported range.",
+                ))
+            }
+        })
+        .transpose()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -161,7 +203,7 @@ struct Engine {
     store: Store,
     recovery: reconciliation::Recovery,
     route_settings: Mutex<()>,
-    claude_active: Mutex<std::collections::HashSet<(String, String)>>,
+    claude_active: claude_binding::ActiveChats,
     data_root: PathBuf,
     discussion_folders: Mutex<discussion_folders::FolderTree>,
     explorer: explorer_runtime::ExplorerCache,
@@ -191,6 +233,18 @@ struct AudioState {
     stop: Option<watch::Sender<bool>>,
     reply_room: Option<String>,
     recording: Option<ActiveRecording>,
+    last_recording: Option<RecordingSummary>,
+}
+
+/// Live meter while recording, then the summary of the last recording (C# "loudest level").
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingSummary {
+    recording: bool,
+    level: f32,
+    loudest: f32,
+    seconds: f64,
+    silent: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -230,6 +284,30 @@ impl Recording {
             Self::System(recorder) => recorder.stop(),
         }
     }
+    fn level(&self) -> Arc<capture::Level> {
+        match self {
+            Self::Microphone(recorder) => recorder.level(),
+            Self::System(recorder) => recorder.level(),
+        }
+    }
+}
+
+#[tauri::command]
+fn get_recording_level(engine: AppState<'_>) -> Result<Option<RecordingSummary>, String> {
+    let state = lock(&engine.audio)?;
+    Ok(match &state.recording {
+        Some(active) => {
+            let level = active.recording.level();
+            Some(RecordingSummary {
+                recording: true,
+                level: level.current(),
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent: false,
+            })
+        }
+        None => state.last_recording,
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
@@ -271,7 +349,7 @@ fn import_session(engine: AppState<'_>, path: PathBuf) -> Result<Session, String
     engine.store.import_legacy(&path)
 }
 
-fn edit_session(
+pub(crate) fn edit_session(
     engine: &Engine,
     id: &str,
     edit: impl FnOnce(&mut Session) -> Result<(), String>,
@@ -360,7 +438,9 @@ fn sync_window_theme(app: &AppHandle, theme: &str) {
 }
 
 fn current_settings(engine: &Engine) -> Result<Settings, String> {
-    serde_json::from_value(engine.store.load_settings()?).map_err(|error| error.to_string())
+    let mut settings: Settings=serde_json::from_value(engine.store.load_settings()?).map_err(|error| error.to_string())?;
+    if let Ok(model)=openai_audio::transcription_model(&settings.openai_transcription_model){settings.openai_transcription_model=model.to_owned();}
+    Ok(settings)
 }
 #[tauri::command]
 fn get_settings(engine: AppState<'_>) -> Result<Settings, String> {
@@ -370,7 +450,7 @@ fn get_settings(engine: AppState<'_>) -> Result<Settings, String> {
 fn save_settings(
     app: AppHandle,
     engine: AppState<'_>,
-    settings: Settings,
+    mut settings: Settings,
 ) -> Result<Settings, String> {
     let _route_settings = lock(&engine.route_settings)?;
     if let Some(profile) = settings.claude_profile.as_deref() {
@@ -389,12 +469,13 @@ fn save_settings(
             return Err("Panel width is outside the supported range.".into());
         }
     }
-    if !matches!(
-        settings.openai_transcription_model.as_str(),
-        "gpt-transcribe" | "gpt-4o-mini-transcribe" | "gpt-4o-transcribe" | "whisper-1"
-    ) {
-        return Err("Choose a supported transcription model.".into());
+    if settings
+        .composer_height
+        .is_some_and(|height| !(60..=2000).contains(&height))
+    {
+        return Err("Message box height is outside the supported range.".into());
     }
+    settings.openai_transcription_model=openai_audio::transcription_model(&settings.openai_transcription_model)?.into();
     if !matches!(
         settings.openai_voice.as_str(),
         "alloy"
@@ -415,6 +496,9 @@ fn save_settings(
     }
     if !(-10..=10).contains(&settings.speech_rate) {
         return Err("Set a playback rate between -10 and 10.".into());
+    }
+    if !settings.openai_speed.is_finite() || !(0.25..=4.0).contains(&settings.openai_speed) {
+        return Err("Set an OpenAI speed between 0.25 and 4.".into());
     }
     if settings.openai_question_model.is_empty()
         || settings.openai_question_model.len() > 100
@@ -572,40 +656,8 @@ fn attachment_prompt(
     text: &str,
     ids: &[String],
 ) -> Result<String, String> {
-    if ids.is_empty() {
-        return Ok(text.to_owned());
-    }
-    if ids.len() > 20 {
-        return Err("Choose up to 20 attachments per message.".into());
-    }
-    let files = engine.attachments.list(id)?;
-    let mut prompt = format!("{text}\n\nUser-selected attachments:\n");
-    for attachment_id in ids {
-        let entry = files
-            .iter()
-            .find(|file| &file.id == attachment_id)
-            .ok_or("An attachment no longer exists.")?;
-        let path = engine.attachments.path(id, attachment_id)?;
-        prompt.push_str(&format!(
-            "- {} ({}): {}\n",
-            serde_json::json!(entry.name),
-            entry.mime,
-            serde_json::json!(path)
-        ));
-        if entry.size <= 16 * 1024 {
-            if let Some(content) = engine
-                .attachments
-                .preview(id, attachment_id)
-                .ok()
-                .and_then(|preview| preview.text)
-            {
-                if prompt.len() + content.len() <= text.len() + 128 * 1024 {
-                    prompt.push_str(&format!("  Text data: {}\n", serde_json::json!(content)));
-                }
-            }
-        }
-    }
-    Ok(prompt)
+    // Paths of all attachments, with readable text files included whole (see attachments.rs).
+    engine.attachments.prompt(id, text, ids, true)
 }
 
 #[tauri::command]
@@ -617,6 +669,40 @@ async fn list_desktop_threads(
     let executable = providers::native_codex(settings.codex_path.as_deref())?;
     let mut connection = codex_desktop::Client::connect(&executable, None).await?;
     let result = connection.list_threads(cursor).await;
+    connection.close().await;
+    result
+}
+
+/// The models the default Codex profile offers, for the composer's Codex model picker.
+#[tauri::command]
+async fn codex_models(
+    engine: AppState<'_>,
+    id: Option<String>,
+) -> Result<Vec<codex_desktop::CodexModel>, String> {
+    let settings = current_settings(&engine)?;
+    // Ask the Codex profile and executable this discussion's next request will use, as
+    // captured for a delivery, so a linked Desktop chat is offered only its own models.
+    let route = match id {
+        Some(id) => {
+            let session = engine.store.get_session(&id)?;
+            decision_runtime::capture(&session, &settings, &["codex".to_owned()])
+                .routes
+                .into_iter()
+                .next()
+        }
+        None => None,
+    };
+    let configured = match &route {
+        Some(route) => route.executable.clone(),
+        None => settings.codex_path.clone(),
+    };
+    let profile = route
+        .as_ref()
+        .and_then(|route| route.profile.as_deref())
+        .map(std::path::Path::new);
+    let executable = providers::native_codex(configured.as_deref())?;
+    let mut connection = codex_desktop::Client::connect(&executable, profile).await?;
+    let result = connection.list_models().await;
     connection.close().await;
     result
 }
@@ -872,18 +958,6 @@ fn publish_session(app: &AppHandle, session: &Session) {
 }
 
 #[tauri::command]
-fn set_shared_brief(engine: AppState<'_>, id: String, brief: String) -> Result<Session, String> {
-    let brief = brief.trim();
-    if brief.chars().count() > 8_000 {
-        return Err("Keep the shared brief within 8,000 characters.".into());
-    }
-    edit_session(&engine, &id, |session| {
-        session.shared_brief = (!brief.is_empty()).then(|| brief.to_owned());
-        Ok(())
-    })
-}
-
-#[tauri::command]
 async fn search_discussions(engine: AppState<'_>, query: String) -> Result<Vec<String>, String> {
     let query = discussion_folders::search_query(&query)?;
     if query.is_empty() {
@@ -891,6 +965,7 @@ async fn search_discussions(engine: AppState<'_>, query: String) -> Result<Vec<S
     }
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(rows)=engine.store.search_rows(&query){return Ok(rows.into_iter().map(|row|row.id).collect());}
         Ok(engine
             .store
             .list_sessions()?
@@ -960,36 +1035,6 @@ async fn export_discussion_markdown(
 }
 
 #[tauri::command]
-fn pin_message_to_brief(
-    engine: AppState<'_>,
-    id: String,
-    message_id: String,
-) -> Result<Session, String> {
-    edit_session(&engine, &id, |session| {
-        let message = session
-            .messages
-            .iter()
-            .find(|message| message.id == message_id && message.status == "complete")
-            .ok_or("The selected message is no longer complete or available.")?;
-        let item = message.content.trim();
-        if item.is_empty() {
-            return Err("This message has no text to pin.".into());
-        }
-        let existing = session.shared_brief.as_deref().unwrap_or_default();
-        let combined = [existing, item]
-            .into_iter()
-            .filter(|item| !item.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if combined.chars().count() > 8_000 {
-            return Err("This message would exceed the 8,000-character shared brief limit.".into());
-        }
-        session.shared_brief = Some(combined);
-        Ok(())
-    })
-}
-
-#[tauri::command]
 fn send_message(
     app: AppHandle,
     engine: AppState<'_>,
@@ -999,15 +1044,11 @@ fn send_message(
     attachment_ids: Option<Vec<String>>,
     delivery: Option<collaboration::Delivery>,
 ) -> Result<Session, String> {
-    let delivery = delivery
-        .unwrap_or_default()
-        .with_phrase(|| key_phrases::detect(&engine.data_root, &agent, &text));
-    let entry = queue::Entry::new(
-        agent,
-        text.trim().to_owned(),
-        attachment_ids.unwrap_or_default(),
-        delivery,
-    )?;
+    let (delivery, text, typed) =
+        key_phrases::apply(&engine.data_root, &agent, delivery.unwrap_or_default(), &text);
+    let mut entry =
+        queue::Entry::new(agent, text, attachment_ids.unwrap_or_default(), delivery)?;
+    entry.typed = typed;
     queue_runtime::enqueue(&app, engine.inner(), &id, entry)
 }
 
@@ -1134,21 +1175,25 @@ async fn submit_message(
     intent: SubmitIntent,
     expected_delivery: Option<String>,
 ) -> Result<SubmitOutcome, String> {
-    let text = text.trim();
     if matches!(intent, SubmitIntent::Update) && expected_delivery.is_none() {
         return Err("Choose a running task to update.".into());
     }
-    let delivery = if agent == "both" || matches!(intent, SubmitIntent::Update) {
-        delivery
+    let (delivery, routed, typed) = if agent == "both" {
+        (delivery, text.trim().to_owned(), None)
+    } else if matches!(intent, SubmitIntent::Update) {
+        (delivery, text.trim().to_owned(), None)
     } else {
-        delivery.with_phrase(|| key_phrases::detect(&engine.data_root, &agent, text))
+        key_phrases::apply(&engine.data_root, &agent, delivery, &text)
     };
-    let entry = queue::Entry::new(
+    if delivery.held_for_removed_route() {return Err(collaboration::LEGACY_ROUTE_HELD.into())}
+    let text = routed.as_str();
+    let mut entry = queue::Entry::new(
         agent.clone(),
         text.to_owned(),
         attachment_ids,
         delivery.clone(),
     )?;
+    entry.typed = typed;
     if !matches!(intent, SubmitIntent::Queue) {
         if let Some(id) = id
             .as_deref()
@@ -1176,6 +1221,7 @@ async fn submit_message(
         }
     }
 
+    account_runtime::check_targets(engine.inner(),id.as_deref(),&entry.touches.iter().map(String::as_str).collect::<Vec<_>>(),false).await?;
     let id = match id {
         Some(id) => id,
         None => folder_runtime::create_session(&engine, choose_title("New session")?, None)?.id,
@@ -1189,6 +1235,24 @@ async fn submit_message(
 #[cfg(test)]
 mod composer_tests {
     use super::*;
+
+    #[test]
+    fn dragged_fractional_panel_widths_are_saved_as_whole_pixels() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "sessionsWidth": 262.199951171875,
+            "filesWidth": 300
+        }))
+        .unwrap();
+        assert_eq!(settings.sessions_width, Some(262));
+        assert_eq!(settings.files_width, Some(300));
+        let tall: Settings =
+            serde_json::from_value(serde_json::json!({"composerHeight": 240.6})).unwrap();
+        assert_eq!(tall.composer_height, Some(241));
+        let missing: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(missing.sessions_width, None);
+        let negative = serde_json::from_value::<Settings>(serde_json::json!({"filesWidth": -5}));
+        assert!(negative.is_err());
+    }
 
     #[test]
     fn only_short_single_recipient_replies_can_update_an_active_turn() {
@@ -1215,7 +1279,7 @@ mod composer_tests {
     }
 }
 
-fn require_empty_queue(session: &Session) -> Result<(), String> {
+pub(crate) fn require_empty_queue(session: &Session) -> Result<(), String> {
     if session.queue.iter().any(|entry| {
         matches!(
             entry.status,
@@ -1320,8 +1384,8 @@ fn set_draft(
     draft: Option<queue::Draft>,
 ) -> Result<Session, String> {
     if let Some(value) = &draft {
-        if value.text.len() > 256 * 1024 || value.attachment_ids.len() > 20 {
-            return Err("Keep drafts within 256 KB and 20 attachments.".into());
+        if !queue::within_typed_limit(&value.text) || value.attachment_ids.len() > 20 {
+            return Err("Keep drafts within 2,000,000 characters and 20 attachments.".into());
         }
         collaboration::plan(&value.recipient, Some(value.delivery.clone()))?;
     }
@@ -1490,7 +1554,7 @@ impl Transcriber {
         preferences: &voice_preferences::Preferences,
         place: voice_preferences::Place,
     ) -> Result<Self, String> {
-        match preferences.backend_for(place) {
+        match preferences.backend_with_key(place, secret::configured(&engine.data_root)) {
             voice_preferences::Backend::Whisper => {
                 let (executable, model) = whisper_paths(settings, preferences)?;
                 Ok(Self::Whisper {
@@ -1630,12 +1694,41 @@ async fn finish_recording_for(engine: &Engine, owner: Option<&str>) -> Result<St
             language,
             ..
         } = recorder;
+        let level = recording.level();
         let path = tauri::async_runtime::spawn_blocking(move || recording.stop())
             .await
             .map_err(|error| error.to_string())??;
-        let result = transcriber
-            .transcribe(&path, Some(&language), &mut stop)
-            .await;
+        let checked = path.clone();
+        let peak = tauri::async_runtime::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|peak| peak);
+        let silent = peak.as_ref().is_ok_and(|peak| capture::is_silent(*peak));
+        if let Ok(mut state) = lock(&engine.audio) {
+            state.last_recording = Some(RecordingSummary {
+                recording: false,
+                level: 0.0,
+                loudest: level.loudest(),
+                seconds: level.seconds(),
+                silent,
+            });
+        }
+        // Silence never reaches Whisper or OpenAI; an empty transcript means "No speech detected".
+        // Long recordings are split near two-minute marks so no upload exceeds the OpenAI limit.
+        let result = match peak {
+            Ok(_) if silent => Ok(String::new()),
+            Ok(_) => transcribe_selected_file(
+                &transcriber,
+                &path,
+                &engine.recording_directory,
+                &language,
+                false,
+                &mut stop,
+            )
+            .await
+            .map(|(text, _)| text),
+            Err(error) => Err(error),
+        };
         let _ = std::fs::remove_file(path);
         result
     }
@@ -1661,9 +1754,17 @@ async fn transcribe_audio(
         &mut stop,
     )
     .await
-    .map(|(text, _)| text);
+    .and_then(|(text, _)| require_transcript(text));
     lock(&engine.audio)?.stop = None;
     result
+}
+
+fn require_transcript(text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        Err("No speech detected.".into())
+    } else {
+        Ok(text)
+    }
 }
 
 async fn transcribe_selected_file(
@@ -1701,6 +1802,13 @@ async fn transcribe_selected_file(
         .map_err(|_| "Audio segmentation stopped.")??;
         audio = rest;
         let Some(clip) = clip else { break };
+        let checked = clip.audio.clone();
+        let peak = tokio::task::spawn_blocking(move || capture::wav_peak(&checked))
+            .await
+            .map_err(|_| "Audio level check stopped.")?;
+        if peak.is_ok_and(capture::is_silent) {
+            continue;
+        }
         let text = match transcriber {
             Transcriber::Whisper {
                 executable,
@@ -1725,14 +1833,6 @@ async fn transcribe_selected_file(
                 captions.import(&srt, clip.offset_ms)?;
                 read_generated_transcript(&stem.with_extension("txt"))?
             }
-            Transcriber::OpenAi { key, model } if subtitles && model == "whisper-1" => {
-                let language = (language != "auto").then_some(language);
-                let (text, srt) =
-                    openai_audio::transcribe_with_subtitles(key, &clip.audio, language, stop)
-                        .await?;
-                captions.import(&srt, clip.offset_ms)?;
-                text
-            }
             _ => {
                 let text = transcriber
                     .transcribe(&clip.audio, Some(language), stop)
@@ -1754,9 +1854,6 @@ async fn transcribe_selected_file(
             output.push_str("\n\n");
         }
         output.push_str(text);
-    }
-    if output.is_empty() {
-        return Err("No usable transcript was produced.".into());
     }
     let captions = captions.finish();
     Ok((output, (!captions.is_empty()).then_some(captions)))
@@ -1834,7 +1931,8 @@ async fn transcribe_audio_batch(
             subtitles,
             &mut stop,
         )
-        .await;
+        .await
+        .and_then(|(text, subtitles)| Ok((require_transcript(text)?, subtitles)));
         match result {
             Ok((text, subtitles)) => rows.push(AudioTranscript {
                 name,
@@ -2012,9 +2110,9 @@ async fn synthesize_speech(
             openai_audio::synthesize(
                 &key,
                 text,
-                "gpt-4o-mini-tts",
+                openai_audio::SPEECH_MODEL,
                 &settings.openai_voice,
-                1.0 + (rate as f32) * 0.075,
+                settings.openai_speed,
                 stop,
             )
             .await
@@ -2042,19 +2140,40 @@ async fn export_speech_file(
     let rate = settings.speech_rate;
     let mut stop = start_audio(&engine)?;
     let result = async {
+        // OpenAI reads at most 4096 characters per request: longer text is generated in pieces
+        // split at sentence ends and joined into one file (C# TextToAudioView).
+        let pieces = audio_files::split_speech(&text, OPENAI_SPEECH_PIECE);
         let bytes = match (settings.speech_backend, format) {
-            (SpeechBackend::OpenAi, SpeechFormat::Mp3) => {
+            (SpeechBackend::OpenAi, SpeechFormat::Mp3) if pieces.len() <= 1 => {
                 let key = secret::get(&engine.data_root)?;
                 openai_audio::synthesize_formatted(
                     &key,
                     &text,
-                    "gpt-4o-mini-tts",
+                    openai_audio::SPEECH_MODEL,
                     &settings.openai_voice,
-                    1.0 + (rate as f32) * 0.075,
+                    settings.openai_speed,
                     format,
                     &mut stop,
                 )
                 .await?
+            }
+            (SpeechBackend::OpenAi, format) => {
+                let mut clips = Vec::with_capacity(pieces.len());
+                for piece in &pieces {
+                    if *stop.borrow() {
+                        return Err("Speech cancelled.".into());
+                    }
+                    clips.push(synthesize_speech(&engine, &settings, piece, rate, &mut stop).await?);
+                }
+                let wav = tauri::async_runtime::spawn_blocking(move || audio_files::join_wav(&clips))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                match format {
+                    SpeechFormat::Wav => wav,
+                    SpeechFormat::Mp3 => {
+                        windows_speech::encode_mp3(&engine.data_root, wav, stop.clone()).await?
+                    }
+                }
             }
             (_, format) => {
                 let wav = synthesize_speech(&engine, &settings, &text, rate, &mut stop).await?;
@@ -2089,10 +2208,15 @@ async fn export_speech_file(
         } else {
             diagnostics::Event::AudioExportFailed
         };
+        if let Err(error) = &result {
+            error_log::write(&engine.data_root, "Audio export", None, error);
+        }
         diagnostics::record(&engine.data_root, event);
     }
     result
 }
+
+const OPENAI_SPEECH_PIECE: usize = 4000;
 
 async fn play_speech(engine: &Engine, text: &str, rate: Option<i32>) -> Result<(), String> {
     speech_with_scope(engine, text, rate, None).await
@@ -2119,28 +2243,16 @@ async fn speech_with_scope(
     let result = async {
         let playback = audio_playback::load_settings(&engine.data_root)?;
         let limit = if matches!(settings.speech_backend, SpeechBackend::OpenAi) {
-            3900
+            OPENAI_SPEECH_PIECE
         } else {
             30_000
         };
-        let mut remaining = text.trim();
-        while !remaining.is_empty() && !*stop.borrow() {
-            let end = remaining
-                .char_indices()
-                .nth(limit)
-                .map_or(remaining.len(), |(index, _)| index);
-            let split = if end < remaining.len() {
-                remaining[..end]
-                    .rfind(char::is_whitespace)
-                    .filter(|&i| i > end / 2)
-                    .unwrap_or(end)
-            } else {
-                end
-            };
-            let (part, rest) = remaining.split_at(split);
-            let wav = synthesize_speech(engine, &settings, part, rate, &mut stop).await?;
+        for part in audio_files::split_speech(text, limit) {
+            if *stop.borrow() {
+                break;
+            }
+            let wav = synthesize_speech(engine, &settings, &part, rate, &mut stop).await?;
             audio_playback::play_wav_with_settings(wav, &stop, &playback).await?;
-            remaining = rest.trim_start();
         }
         Ok(())
     }
@@ -2312,7 +2424,8 @@ fn configured_shortcuts(engine: &Engine) -> Result<hotkeys::Preferences, String>
         Some(shortcuts) => {
             serde_json::from_value(shortcuts.clone()).map_err(|error| error.to_string())
         }
-        None => Ok(hotkeys::Preferences::default()),
+        // Distinct defaults apply only while the user has not saved shortcuts.
+        None => Ok(hotkeys::Preferences::defaults()),
     }
 }
 
@@ -2342,13 +2455,14 @@ async fn save_shortcuts(
         let next = hotkeys::Shortcuts::parse(&shortcuts)?;
         let mut active = lock(&engine.shortcuts)?;
         let previous = *active;
-        active.apply(&app, next)?;
+        // A shortcut Windows refuses keeps every previous binding and is not saved.
+        active.apply(&mut hotkeys::AppRegistrar(&app), next, true)?;
         if let Err(error) = mcp::update_settings(&engine.data_root, |mut settings| {
             settings["shortcuts"] =
                 serde_json::to_value(&shortcuts).map_err(|error| error.to_string())?;
             Ok(settings)
         }) {
-            let _ = active.apply(&app, previous);
+            let _ = active.apply(&mut hotkeys::AppRegistrar(&app), previous, true);
             return Err(error);
         }
         Ok(shortcuts)
@@ -2371,6 +2485,12 @@ fn on_shortcut(app: &AppHandle, key: tauri_plugin_global_shortcut::Shortcut) {
         let action = lock(&engine.shortcuts)
             .ok()
             .and_then(|active| active.action(&key));
+        if let Some(action) = action {
+            activity_log::add(
+                activity_log::PRESS_KIND,
+                format!("{} pressed", activity_log::describe(action)),
+            );
+        }
         use hotkeys::Action;
         use voice_routes::Mode;
         let mode = match action {
@@ -2410,11 +2530,22 @@ fn maintain_desktop_settings(app: AppHandle, engine: Arc<Engine>) {
     let shortcut_engine = engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = (|| {
-            let desired = hotkeys::Shortcuts::parse(&configured_shortcuts(&shortcut_engine)?)?;
-            lock(&shortcut_engine.shortcuts)?.apply(&shortcut_app, desired)
+            let (desired, mut warnings) =
+                hotkeys::Shortcuts::parse_lenient(&configured_shortcuts(&shortcut_engine)?);
+            warnings.extend(lock(&shortcut_engine.shortcuts)?.apply(
+                &mut hotkeys::AppRegistrar(&shortcut_app),
+                desired,
+                false,
+            )?);
+            Ok::<_, String>(warnings)
         })();
-        if let Err(error) = result {
-            shortcut_event(&shortcut_app, "error", Some(error));
+        match result {
+            Ok(warnings) if warnings.is_empty() => {}
+            Ok(warnings) => shortcut_event(&shortcut_app, "error", Some(warnings.join(" "))),
+            Err(error) => {
+                error_log::write(&shortcut_engine.data_root, "Global shortcuts", None, &error);
+                shortcut_event(&shortcut_app, "error", Some(error));
+            }
         }
     });
     tauri::async_runtime::spawn(async move {
@@ -2454,7 +2585,7 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
     std::fs::create_dir_all(&working_directory).map_err(|error| error.to_string())?;
     let recording_directory = root.join("recordings");
     std::fs::create_dir_all(&recording_directory).map_err(|error| error.to_string())?;
-    for mut session in store.list_sessions()? {
+    for mut session in store.sessions_to_recover()? {
         let mut interrupted = queue::recover_interrupted(&mut session.queue);
         if !session.queue_paused
             && session.queue.iter().any(|entry| {
@@ -2482,7 +2613,7 @@ fn setup_engine(root: PathBuf) -> Result<Engine, String> {
         store,
         recovery: reconciliation::Recovery::default(),
         route_settings: Mutex::new(()),
-        claude_active: Mutex::new(Default::default()),
+        claude_active: Default::default(),
         data_root: root,
         discussion_folders: Mutex::new(folder_layout),
         explorer: explorer_runtime::ExplorerCache::default(),
@@ -2517,85 +2648,35 @@ fn show_workspace(app: &AppHandle) {
     }
 }
 
-fn configure_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
-
-    let show = MenuItem::with_id(app, "show", "Show Trayvora", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Trayvora", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "Hide to tray", true, None::<&str>)?;
-    let floating = MenuItem::with_id(
-        app,
-        "floating",
-        "Show floating microphone",
-        true,
-        None::<&str>,
-    )?;
-    let quick = MenuItem::with_id(app, "quick", "Quick questions", true, None::<&str>)?;
-    let deep = MenuItem::with_id(app, "deep", "Deep questions", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let updates = MenuItem::with_id(app, "updates", "Updates…", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "stop-audio", "Stop audio", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show, &hide, &floating, &quick, &deep, &settings, &updates, &stop, &quit,
-        ],
-    )?;
-    let mut builder = TrayIconBuilder::with_id("trayvora")
-        .tooltip("Trayvora")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_workspace(app),
-            "hide" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
-            "floating" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = floating_voice::show(&app) {
-                        shortcut_event(&app, "error", Some(error));
-                    }
-                });
-            }
-            "quick" | "deep" | "settings" | "updates" => {
-                show_workspace(app);
-                let _ = app.emit_to("main", "tray-open", event.id().as_ref());
-            }
-            "stop-audio" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let engine = app.state::<Arc<Engine>>();
-                    let _ = stop_question(engine.clone());
-                    let _ = voice_runtime::cancel_audio(&app, &engine);
-                    shortcut_event(&app, "cancelled", None);
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
-                show_workspace(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+/// Shows a startup failure that happened before the window could open.
+fn startup_failed(message: &str) {
+    eprintln!("Trayvora: {message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let text = wide(&format!(
+            "Trayvora could not start.\n\n{message}\n\nThe error was saved in the error log."
+        ));
+        let title = wide("Trayvora");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
-    builder.build(app)?;
-    Ok(())
 }
 
 fn main() {
+    if let Ok(data) = data_directory() {
+        error_log::install_panic_hook(data);
+    }
+    if std::env::args_os().any(|arg| arg == package_check::ARGUMENT) {
+        std::process::exit(package_check::run());
+    }
     let mut args = std::env::args_os().skip(1);
     if args
         .next()
@@ -2618,7 +2699,7 @@ fn main() {
         }
         return;
     }
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, key, event| {
@@ -2632,8 +2713,21 @@ fn main() {
             show_workspace(app)
         }))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // Closing the main window keeps Trayvora in the tray; Quit in the tray menu exits.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let data = data_directory().map_err(io::Error::other)?;
+            error_log::notify_with(app.handle().clone());
+            activity_log::start(&data, app.handle().clone());
+            let pruned = data.clone();
+            std::thread::spawn(move || error_log::prune(&pruned));
             maintenance::before_webview(&data);
             let engine = Arc::new(setup_engine(data.clone()).map_err(io::Error::other)?);
             let theme = window_theme(&current_settings(&engine).unwrap_or_default().theme);
@@ -2644,7 +2738,9 @@ fn main() {
                 .data_directory(data.join("webview"))
                 .visible(!std::env::args_os().any(|arg| arg == "--start-hidden"))
                 .build()?;
-            configure_tray(app)?;
+            tray::configure(app)?;
+            // Adds Codex Desktop chats that wait until it is closed (created here or imported from Classic).
+            codex_registry::watch(data.clone());
             diagnostics::record(&data, diagnostics::Event::Started);
             if let Ok(playback) = audio_playback::load_settings(&data) {
                 volume_wheel::set_enabled(playback.alt_wheel);
@@ -2656,7 +2752,10 @@ fn main() {
                         *state = subscription;
                     }
                 }
-                Err(error) => eprintln!("Trayvora: {error}"),
+                Err(error) => {
+                    eprintln!("Trayvora: {error}");
+                    error_log::write(&data, "Windows power events", None, &error);
+                }
             }
             maintain_desktop_settings(
                 app.handle().clone(),
@@ -2674,9 +2773,16 @@ fn main() {
             delete_session,
             folder_runtime::import_legacy_organizer,
             legacy_preferences_runtime::import_legacy_preferences,
+            error_log::error_log_entries,
+            error_log::clear_error_log,
+            activity_log::activity_log_entries,
+            activity_log::clear_activity_log,
+            shell_settings::get_shell_preferences,
+            shell_settings::save_ui_language,
+            shell_settings::save_discussion_rounds,
+            autostart::remove_legacy_startup,
             folder_runtime::get_discussion_folders,
             folder_runtime::effective_session_workspace,
-            folder_runtime::set_discussion_folder_workspace,
             folder_runtime::history_warnings,
             maintenance::space_report,
             maintenance::clear_cache,
@@ -2686,6 +2792,7 @@ fn main() {
             folder_runtime::add_discussion_folder,
             folder_runtime::rename_discussion_folder,
             folder_runtime::collapse_discussion_folder,
+            folder_runtime::set_discussion_folder_workspace,
             folder_runtime::validate_discussion_move,
             folder_runtime::move_discussion_items,
             folder_runtime::remove_discussion_folder,
@@ -2703,6 +2810,11 @@ fn main() {
             account_runtime::delivery_check,
             account_runtime::begin_account_login,
             account_runtime::cancel_account_login,
+            account_runtime::account_sign_out,
+            claude_binding::set_claude_permissions,
+            claude_binding::set_claude_options,
+            claude_binding::set_codex_options,
+            codex_models,
             get_shortcuts,
             get_voice_capture_settings,
             save_voice_capture_settings,
@@ -2767,8 +2879,14 @@ fn main() {
             explorer_runtime::explorer_read_file,
             explorer_runtime::explorer_read_diff,
             explorer_runtime::explorer_adjacent_change,
+            workspace_actions::open_workspace_folder,
+            workspace_actions::workspace_git_head,
+            workspace_actions::initialize_workspace_git,
+            explorer_watch::watch_explorer,
+            explorer_watch::unwatch_explorer,
             preview_runtime::open_code_preview,
             preview_runtime::ask_about_preview,
+            preview_runtime::open_local_preview,
             activity_runtime::draft_activity_question,
             start_recording,
             stop_recording,
@@ -2790,8 +2908,6 @@ fn main() {
             check_reply,
             set_recovery_session,
             stop_agent,
-            set_shared_brief,
-            pin_message_to_brief,
             search_discussions,
             export_discussion_markdown,
             workbench::draft_peer_review,
@@ -2814,12 +2930,19 @@ fn main() {
             workbench::visit_discussion,
             workbench::get_prompt_templates,
             workbench::request_history,
+            request_history::history_chats,
+            request_history::history_select_chat,
+            request_history::history_requests,
+            request_history::history_request,
+            request_history::history_delete,
             diagnostics::app_diagnostics,
             workbench::edit_prompt_template,
             answer_approval,
             stop_message,
             transcribe_audio,
             transcribe_audio_batch,
+            get_recording_level,
+            volume_wheel::volume_wheel_available,
             export_transcript,
             export_audio_batch,
             get_playback_settings,
@@ -2830,9 +2953,19 @@ fn main() {
             export_speech_file,
             stop_audio
         ])
-        .build(tauri::generate_context!())
-        .expect("Could not start Trayvora")
-        .run(|app, event| {
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            let message = error.to_string();
+            if let Ok(data) = data_directory() {
+                error_log::write_kind(&data, "Startup", None, "Startup", &message, "");
+            }
+            startup_failed(&message);
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let engine = app.state::<Arc<Engine>>();
                 if let Ok(jobs) = engine.jobs.lock() {

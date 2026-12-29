@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { makePolicy, policyKey, signingBytes, signUpdate, verifyUpdate } from "./update-channel.mjs";
+import { makeGithubPolicy, makePolicy, policyKey, signingBytes, signUpdate, verifyUpdate } from "./update-channel.mjs";
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const policy = makePolicy(publicKey, "https://updates.example.test/rust/manifest.json");
@@ -46,4 +46,26 @@ test("unapproved origins, invalid versions, invalid headers, managed binaries an
   assert.throws(() => build(asset, managed));
   assert.throws(() => build(asset, Buffer.alloc(1000)));
   assert.throws(() => policyKey({...policy, privateKey:"unwanted"}));
+});
+
+test("GitHub release policy pins owner, repository, channel and versioned EXE", () => {
+  const channel = makeGithubPolicy(publicKey, "example/Trayvora");
+  const base = "https://github.com/example/Trayvora/releases/download";
+  const url = base + "/trayvora-rust-v0.2.0/Trayvora-Rust.exe";
+  assert.equal(channel.approvedOrigin, "https://github.com");
+  assert.equal(channel.manifestUrl, base + "/trayvora-rust-channel/manifest.json");
+  const signed = signUpdate(channel, "0.2.0", exe, url, privateKey);
+  verifyUpdate(channel, signed, "0.2.0", exe);
+  assert.throws(() => verifyUpdate(channel, { payload:signed.payload }, "0.2.0", exe));
+  assert.throws(() => policyKey({...channel, githubRepository:"other/Trayvora"}));
+  assert.throws(() => policyKey({...channel, manifestUrl:base + "/latest/manifest.json"}));
+  for (const invalid of ["example/../app", "example/.", "/app", "bad/", "bad/repo%2fapp", "bad/app?token=x", null]) {
+    assert.throws(() => makeGithubPolicy(publicKey, invalid));
+  }
+  for (const invalid of [
+    url.replace("example/", "other/"), url.replace("0.2.0", "0.1.0"), url.replace("Trayvora-Rust.exe", "installer.exe"),
+    url + "?token=x", url.replace("github.com", "release-assets.githubusercontent.com"),
+  ]) {
+    assert.throws(() => signUpdate(channel, "0.2.0", exe, invalid, privateKey));
+  }
 });

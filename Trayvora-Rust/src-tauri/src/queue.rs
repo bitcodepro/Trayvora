@@ -2,6 +2,15 @@ use crate::collaboration::{self, Delivery};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Longest typed or forwarded message (C# DiscussionWindow.MaxTypedLength). Longer text would make
+/// the discussion file too large to keep. Agents receive long messages as files.
+pub const MAX_TYPED_CHARS: usize = 2_000_000;
+pub const TYPED_LIMIT_ERROR: &str = "Enter a message of up to 2,000,000 characters.";
+
+pub fn within_typed_limit(text: &str) -> bool {
+    text.len() <= MAX_TYPED_CHARS * 4 && text.chars().count() <= MAX_TYPED_CHARS
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
@@ -28,7 +37,7 @@ pub struct Draft {
 
 impl Draft {
     pub(crate) fn consume(&mut self, entry: &Entry) {
-        if self.text.trim() == entry.text {
+        if self.text.trim() == entry.text || entry.typed.as_deref() == Some(self.text.trim()) {
             self.text.clear();
             if self.delivery.verify_entry_id.is_some() {
                 self.delivery = Delivery::default();
@@ -290,6 +299,9 @@ pub struct Entry {
     pub resume_started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_review: Option<String>,
+    /// The text as typed when a routing phrase was removed from `text`; clears the composer draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
 }
 
 impl Entry {
@@ -299,8 +311,8 @@ impl Entry {
         attachment_ids: Vec<String>,
         delivery: Delivery,
     ) -> Result<Self, String> {
-        if text.trim().is_empty() || text.len() > 256 * 1024 {
-            return Err("Enter a message up to 256 KB.".into());
+        if text.trim().is_empty() || !within_typed_limit(&text) {
+            return Err(TYPED_LIMIT_ERROR.into());
         }
         let plan = collaboration::plan(&recipient, Some(delivery.clone()))?;
         delivery.check_task(&text)?;
@@ -328,6 +340,7 @@ impl Entry {
             resume_started_at: None,
             last_review: None,
             error: None,
+            typed: None,
         })
     }
 
@@ -357,8 +370,11 @@ impl Entry {
         if self.touches != expected {
             return Err("Queued recipient bindings do not match the delivery plan.".into());
         }
-        if self.text.trim().is_empty() || self.text.len() > 256 * 1024 {
+        if self.text.trim().is_empty() || !within_typed_limit(&self.text) {
             return Err("Queued text is empty or too large.".into());
+        }
+        if self.delivery.held_for_removed_route() {
+            return Err(collaboration::LEGACY_ROUTE_HELD.into());
         }
         Ok(())
     }
@@ -440,6 +456,17 @@ mod tests {
         assert_eq!(entries[0].status, Status::Unconfirmed);
         assert_eq!(select_ready(&entries, &[]), vec![1]);
         assert!(!recover_interrupted(&mut entries));
+    }
+    #[test]
+    fn long_typed_messages_are_accepted_up_to_the_character_limit() {
+        let long = "я".repeat(MAX_TYPED_CHARS);
+        let entry = Entry::new("codex".into(), long, vec![], Delivery::default()).unwrap();
+        assert!(entry.validate().is_ok());
+        let over = "x".repeat(MAX_TYPED_CHARS + 1);
+        assert_eq!(
+            Entry::new("codex".into(), over, vec![], Delivery::default()).unwrap_err(),
+            TYPED_LIMIT_ERROR
+        );
     }
     #[test]
     fn invalid_persisted_lane_cannot_dispatch_to_a_different_agent() {
@@ -562,6 +589,22 @@ mod tests {
         assert_ne!(standard.permissions, restricted.permissions);
         d.review_mode = collaboration::ReviewMode::Independent;
         assert!(!binding.workspace_conflict(path, "codex", &d).unwrap());
+    }
+
+    #[test]
+    fn a_message_queued_for_direct_git_by_an_older_build_is_not_dispatched() {
+        let mut saved = serde_json::to_value(entry("codex")).unwrap();
+        saved["delivery"] = serde_json::json!({"next":"reply","route":"local-git"});
+        let entries = [serde_json::from_value::<Entry>(saved).unwrap()];
+        assert_eq!(
+            entries[0].validate().unwrap_err(),
+            collaboration::LEGACY_ROUTE_HELD
+        );
+        assert!(select_ready(&entries, &[]).is_empty());
+        // Restored to the composer, the user's new choice is sent normally.
+        let mut draft = Draft::from(&entries[0]);
+        draft.delivery = draft.delivery.without_removed_route();
+        assert!(!draft.delivery.held_for_removed_route());
     }
 
     #[test]

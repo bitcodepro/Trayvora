@@ -15,6 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import "./discussion-tree.css";
+import { t } from "./i18n";
 
 export type TreeItem = { kind: "folder" | "session"; id: string };
 export type FolderLayout = {
@@ -52,6 +53,7 @@ export type DiscussionRow = TreeItem & {
   depth: number;
   parent: string | null;
   collapsed: boolean;
+  workspace?: string | null;
 };
 type Row = DiscussionRow;
 const EMPTY_ROWS: Row[] = [];
@@ -323,7 +325,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
               setMenu({
                 row,
                 x: Math.min(event.clientX, window.innerWidth - 245),
-                y: Math.min(event.clientY, window.innerHeight - 328),
+                y: Math.min(event.clientY, window.innerHeight - 340),
               });
             }}
             onDragStart={(event) => beginDrag(event, row)}
@@ -387,7 +389,7 @@ export function DiscussionTree(props: DiscussionTreeProps) {
                   setMenu({
                     row,
                     x: Math.min(event.clientX, window.innerWidth - 245),
-                    y: Math.min(event.clientY, window.innerHeight - 328),
+                    y: Math.min(event.clientY, window.innerHeight - 340),
                   });
               }}
             >

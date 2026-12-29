@@ -70,6 +70,8 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Choose an absolute workspace folder.".into());
     }
+    // Saved roots may use the verbatim form of a local drive path.
+    workspace::local_folder(Path::new(&display(path)))?;
     let directory = std::fs::canonicalize(path)
         .map_err(|error| format!("Workspace is unavailable: {error}"))?;
     if !directory.is_dir() {
@@ -82,6 +84,12 @@ fn identity(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| "This workspace path cannot be displayed.".into())
+}
+
+/// The identity of an existing local folder, as saved in a discussion's Explorer folders.
+pub(crate) fn folder_id(path: &Path) -> Result<String, String> {
+    workspace::local_folder(path)?;
+    identity(&canonical(path)?)
 }
 
 fn add_root(list: &mut RootList, path: &Path, source: &'static str) {
@@ -118,6 +126,10 @@ fn roots(engine: &Engine, session: &Session, settings: &Settings) -> Result<Root
         }
         if let Some(claude) = &session.claude_binding {
             add_root(&mut list, &claude.workspace, "claude");
+        }
+        // Classic's global Explorer folders appear in every discussion without its own workspace.
+        for path in crate::shared_explorer::load(&engine.data_root) {
+            add_root(&mut list, Path::new(&path), "additional");
         }
     }
     for path in &session.explorer_folders {
@@ -195,6 +207,7 @@ pub(crate) async fn add_explorer_folder(
 ) -> Result<Session, String> {
     let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        workspace::local_folder(&path)?;
         let path = identity(&canonical(&path)?)?;
         edit_session(&engine, &id, |session| {
             if session.explorer_folders.len() >= 16 && !session.explorer_folders.contains(&path) {
@@ -216,6 +229,12 @@ pub(crate) fn remove_explorer_folder(
     id: String,
     root_id: String,
 ) -> Result<Session, String> {
+    let session = engine.store.get_session(&id)?;
+    if !session.explorer_folders.contains(&root_id)
+        && crate::shared_explorer::remove(&engine.data_root, &root_id)?
+    {
+        return Ok(session);
+    }
     edit_session(&engine, &id, |session| {
         let size = session.explorer_folders.len();
         session.explorer_folders.retain(|path| path != &root_id);

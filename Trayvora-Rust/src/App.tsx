@@ -6,8 +6,10 @@ import {
   Children,
   isValidElement,
   lazy,
+  memo,
   Suspense,
   type ReactNode,
+  type RefObject,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -28,6 +30,7 @@ import CodePreview, {
 } from "./CodePreview";
 import ImageViewer from "./ImageViewer";
 import DiagnosticsDialog from "./DiagnosticsDialog";
+import RequestHistoryDialog from "./RequestHistoryDialog";
 import type { InteractiveTerminalRoute } from "./InteractiveTerminal";
 import AccountReadiness, {
   type AccountAgent,
@@ -36,7 +39,9 @@ import MediaThumbnail from "./MediaThumbnail";
 import SettingsDialog, { type SettingsSection } from "./SettingsDialog";
 import LegacyOrganizerImport from "./LegacyOrganizerImport";
 import LegacyPreferencesImport from "./LegacyPreferencesImport";
-import WorkLog from "./WorkLog";
+import ShellLogButtons from "./ShellLogs";
+import ShellPreferences, { LegacyStartupNotice } from "./ShellPreferences";
+import WorkLog, { type AgentActivity } from "./WorkLog";
 import VoiceCaptureSettings from "./VoiceCaptureSettings";
 import RoutingPhraseSettings from "./RoutingPhraseSettings";
 import PlaybackSettings from "./PlaybackSettings";
@@ -80,11 +85,16 @@ import {
   Download,
   Volume2,
   Mic,
+  SlidersHorizontal,
+  ChevronUp,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import RecordingLevel from "./RecordingLevel";
 import ReadableReply from "./ReadableReply";
+import { t } from "./i18n";
 import "./theme.css";
 import "./app.css";
 import "./appearance.css";
@@ -115,7 +125,129 @@ type FilePreview = {
   line?: number;
   snapshot?: PreviewSnapshot;
   error?: string;
+  /** A file chosen anywhere on a local drive: read-only, without agent questions. */
+  local?: boolean;
 };
+
+// A settings save: the discussion it was for, and whether the backend kept it.
+type SaveResult = { id: string; ok: boolean } | undefined;
+const SETTINGS_NOT_SAVED =
+  "A settings change was not saved, so the message was not sent. Save it again, or send with the previous settings.";
+
+type ReplyActions = {
+  previewHtml: (sessionId: string, source: string) => void | Promise<void>;
+  openLink: (sessionId: string, href: string, messageId?: string) => void | Promise<void>;
+  openImage: (sessionId: string, target: ImageTarget) => void | Promise<void>;
+};
+
+// A reply's Markdown, parsed again only when its own text changes, so a streaming reply in a
+// long discussion does not re-render every earlier reply. Actions come through a ref that the
+// discussion keeps current.
+const ReplyMarkdown = memo(function ReplyMarkdown({
+  content,
+  sessionId,
+  messageId,
+  agent,
+  media,
+  actions,
+}: {
+  content: string;
+  sessionId: string;
+  messageId: string;
+  agent: string;
+  media: boolean;
+  actions: RefObject<ReplyActions>;
+}) {
+  return (
+    <ReactMarkdown
+      skipHtml
+      remarkPlugins={[remarkGfm]}
+      urlTransform={(value) => value}
+      components={{
+        pre: ({ children }) => {
+          const [element] = Children.toArray(children);
+          const code = isValidElement<{
+            className?: string;
+            children?: ReactNode;
+          }>(element)
+            ? element.props
+            : null;
+          const source =
+            code?.className === "language-html" &&
+            typeof code.children === "string"
+              ? code.children
+              : null;
+          return source ? (
+            <div className="message-html-card">
+              <button
+                type="button"
+                onClick={() =>
+                  void actions.current.previewHtml(sessionId, source)
+                }
+              >
+                Preview HTML
+              </button>
+              <pre>{children}</pre>
+            </div>
+          ) : (
+            <pre>{children}</pre>
+          );
+        },
+        img: ({ alt, src }) =>
+          src && /^https?:\/\//i.test(src) ? (
+            <button
+              type="button"
+              className="markdown-link"
+              onClick={() =>
+                void actions.current.openLink(sessionId, src)
+              }
+            >
+              {alt
+                ? "Open image: " + alt
+                : "Open image in browser"}
+            </button>
+          ) : src && media ? (
+            <MediaThumbnail
+              sessionId={sessionId}
+              target={{
+                kind: "link",
+                reference: src,
+                messageId,
+              }}
+              label={alt || "Image from " + agent}
+              onOpen={() =>
+                void actions.current.openImage(sessionId, {
+                  kind: "link",
+                  reference: src,
+                  messageId,
+                })
+              }
+            />
+          ) : (
+            <span className="subtle">{alt || "Image"}</span>
+          ),
+        a: ({ children, href }) =>
+          href ? (
+            <button
+              type="button"
+              className="markdown-link"
+              title={href}
+              onClick={() =>
+                void actions.current.openLink(sessionId, href, messageId)
+              }
+            >
+              {children}
+            </button>
+          ) : (
+            <span>{children}</span>
+          ),
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+const PlainReply = memo(ReadableReply);
 
 export default function App() {
   const [attachments, setAttachments] = useState<
@@ -219,27 +351,15 @@ export default function App() {
   const [maximized,setMaximized]=useState(false);
   const [dark,setDark]=useState(true);
   const [briefOpen, setBriefOpen] = useState(false);
+  const [briefDraft, setBriefDraft] = useState("");
   const [catchUpOpen, setCatchUpOpen] = useState(false);
   const [highlights, setHighlights] = useState<
     { messageId: string; label: string; section:string }[]
   >([]);
   const lastVisit = useRef<string | null>(null);
   const [templates, setTemplates] = useState<string[] | null>(null);
-  const [requestHistory, setRequestHistory] = useState<
-    | {
-        sessionId: string;
-        messageId: string;
-        title: string;
-        request: string;
-        agent: string;
-        status: string;
-        error?: string;
-      }[]
-    | null
-  >(null);
-  const [historyErrors, setHistoryErrors] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [briefDraft, setBriefDraft] = useState("");
   const [approvals, setApprovals] = useState<
     {
       id: string;
@@ -251,6 +371,8 @@ export default function App() {
     }[]
   >([]);
   const [settings, setSettings] = useState<Preferences>({ theme: "dark" });
+  // A stopped send belongs to its discussion; Send there shows it again while it still applies.
+  useEffect(() => setBlockedSend(null), [active?.id]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>();
   const [legacyPreferencesRevision, setLegacyPreferencesRevision] = useState(0);
@@ -270,6 +392,7 @@ export default function App() {
   const [startup, setStartup] = useState<{
     enabled: boolean;
     otherInstallation: boolean;
+    legacyEntry?: boolean;
   } | null>(null);
   const [startupBusy, setStartupBusy] = useState(false);
   useEffect(() => {
@@ -392,6 +515,14 @@ export default function App() {
   >([]);
   const [batchIndex, setBatchIndex] = useState<number | null>(null);
   const batchProcessing = useRef(false);
+  // The panel under the toolbar that picks the Codex and Claude chats (C# "header").
+  const [headerCollapsed, setHeaderCollapsed] = useState(
+    () => localStorage.getItem("trayvora.headerCollapsed") === "true",
+  );
+  useEffect(() => {
+    localStorage.setItem("trayvora.headerCollapsed", String(headerCollapsed));
+  }, [headerCollapsed]);
+  const [headerEditor, setHeaderEditor] = useState<"codex" | "claude" | null>(null);
   const [discussionMic, setDiscussionMic] = useState(false);
   const [discussionMicBusy, setDiscussionMicBusy] = useState(false);
   const [audioText, setAudioText] = useState("");
@@ -403,6 +534,17 @@ export default function App() {
     files?: number;
   }>({});
   const panelLayout = usePanelLayout(() => { setLeft(true); setRight(true); setPaneWidths({}); void save({ ...settings, sessionsWidth: undefined, filesWidth: undefined }); setPreviewWidth(null); setPreviewMaximized(false); });
+  // Message box height while its divider is dragged; saved as composerHeight when released.
+  const [composerHeight, setComposerHeight] = useState<number>();
+  // The window height: a message box sized in pixels shrinks with it, so the buttons under the
+  // box stay on screen when the window gets shorter.
+  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
+  useEffect(() => {
+    const resized = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", resized);
+    return () => window.removeEventListener("resize", resized);
+  }, []);
+  // Model and effort picked before the first message; applied to the discussion it creates.
   const audioVersion = useRef(0);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [newTitle, setNewTitle] = useState("");
@@ -417,6 +559,20 @@ export default function App() {
   const deleted = useRef(new Set<string>());
   const scroll = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const creating = useRef<Promise<{ session: Session; applied: boolean } | null> | null>(null);
+  const savingSettings = useRef(new Set<Promise<unknown>>());
+  const unsavedSettings = useRef(new Map<string, Set<string>>());
+  // A send stopped by a refused settings change: shown until that setting is saved, or the user
+  // chooses to send with the previous settings.
+  const [blockedSend, setBlockedSend] = useState<{
+    targets: string[];
+    intent: "automatic" | "queue";
+  } | null>(null);
+  const replyActions = useRef<ReplyActions>({
+    previewHtml: () => undefined,
+    openLink: () => undefined,
+    openImage: () => undefined,
+  });
 
   async function run<T>(
     name: string,
@@ -463,7 +619,6 @@ export default function App() {
     setDraft(session.draft?.text ?? "");
     setAttachmentSelection(session.draft?.attachmentIds ?? []);
     setAgent(session.draft?.recipient ?? "codex");
-    setNextRecipient(session.draft?.delivery.next ?? "reply");
     restoreDelivery(session.draft?.delivery);
     setPreview(null);
     setImagePreview(null);
@@ -657,8 +812,18 @@ export default function App() {
       if(activeId.current===payload.id)setActive(payload);
     }
     const off=listen<Session|ProgressEvent>("session-updated",({payload})=>receive(payload));
+    const offPreview=listen<{id:string;replyPatch:Message}>("reply-preview",({payload:{id,replyPatch}})=>{
+      if(disposed || deleted.current.has(id)||activeId.current!==id)return;
+      setActive(current=>{
+        if(!current||current.id!==id)return current;
+        const i=current.messages.findIndex(m=>m.id===replyPatch.id&&m.status==="running");
+        if(i<0)return current;
+        const messages=current.messages.slice();messages[i]=replyPatch;
+        return {...current,messages};
+      });
+    });
     return () => {
-      disposed=true;
+      disposed=true;void offPreview.then(unlisten=>unlisten());
       void off.then(unlisten=>unlisten());
     };
   }, []);
@@ -709,7 +874,7 @@ export default function App() {
     settings.claudePath,
     settings.claudeProfile,
   ]);
-  const {accounts, accountLogin, checkAccounts, signInAccount, cancelAccountLogin, readinessError} = useAgentAccounts(readinessScope, activeId);
+  const {accounts, accountLogin, checkAccounts, signInAccount, cancelAccountLogin, signOutAccount, signingOut, readinessError} = useAgentAccounts(readinessScope, activeId);
 
   const explorerScope = JSON.stringify([
     project?.path,
@@ -789,6 +954,8 @@ export default function App() {
     if (session) {
       upsert(session);
       if (activeId.current === id) setActive(session);
+      // A shared Explorer folder leaves every discussion without changing this one.
+      if (activeId.current === id) void loadExplorerRoots();
     }
   }
 
@@ -885,7 +1052,10 @@ export default function App() {
     setCommandDismissed(true);
   }
 
-  async function startConsole(provider: AccountAgent, receipt?: string) {
+  async function startConsole(
+    provider: AccountAgent | "powershell",
+    receipt?: string,
+  ) {
     if (consoleLock.current) return;
     consoleLock.current = true;
     setConsoleStarting(true);
@@ -1082,15 +1252,8 @@ export default function App() {
     }
   }
 
-  async function openRequestHistory(failedOnly = false) {
-    const rows = await run<NonNullable<typeof requestHistory>>(
-      "request_history",
-      { failedOnly },
-    );
-    if (rows) {
-      setHistoryErrors(failedOnly);
-      setRequestHistory(rows);
-    }
+  function openRequestHistory() {
+    setHistoryOpen(true);
   }
 
   async function exportMarkdown(id: string) {
@@ -1165,10 +1328,12 @@ export default function App() {
           recording: "Recording from global shortcut…",
           transcribing: "Transcribing…",
           finished: "Transcript ready.",
+          nospeech: "No speech detected.",
+          draft: "The destination changed. Your transcript was kept as a draft.",
           error: "Shortcut action failed.",
         };
         setAudioStatus(labels[payload.phase] ?? "");
-        if(payload.phase==="finished"&&payload.text) {
+        if((payload.phase==="finished"||payload.phase==="draft")&&payload.text) {
           const target=voicePin.current;
           const text=payload.text;
           if(payload.discussion&&(target.id!==(payload.room??null)||(payload.recipient&&target.agent!==payload.recipient)))
@@ -1203,6 +1368,11 @@ export default function App() {
         setSettingsSection(payload === "updates" ? "updates" : undefined);
         setSettingsOpen(true);
       }
+      if (payload === "accounts") {
+        setSettingsSection("agentAccounts");
+        setSettingsOpen(true);
+      }
+      if (payload === "history") setHistoryOpen(true);
     });
     const batchProgress = listen<{
       index: number;
@@ -1240,7 +1410,7 @@ export default function App() {
   useEffect(() => {
     if (!preview?.line || !preview.snapshot || preview.mode !== "source")
       return;
-    const number = preview.line - 1;
+    const number = preview.line - (preview.snapshot.firstLine ?? 1);
     if (!Number.isSafeInteger(number) || number < 0) return;
     const frame = requestAnimationFrame(() => {
       document
@@ -1276,7 +1446,10 @@ export default function App() {
     }
   }
 
-  async function linkClaude(chatId: string | null) {
+  function linkClaude(chatId: string | null) {
+    return trackSave("claude-chat", linkClaudeNow(chatId));
+  }
+  async function linkClaudeNow(chatId: string | null): Promise<SaveResult> {
     const picker = claudePicker;
     if (!picker || claudeChoiceLock.current || activeId.current !== picker.id)
       return;
@@ -1288,15 +1461,17 @@ export default function App() {
         chatId,
         profile: picker.profile,
       });
-      if (!result || deleted.current.has(picker.id)) return;
+      if (!result) return { id: picker.id, ok: false };
+      if (deleted.current.has(picker.id)) return;
       if (
         result.revision !== undefined &&
         result.revision < (revisions.current.get(result.id) ?? -1)
       )
-        return;
+        return { id: picker.id, ok: true };
       upsert(result);
       if (activeId.current === picker.id) setActive(result);
       setClaudePicker((open) => (open?.id === picker.id ? null : open));
+      return { id: picker.id, ok: true };
     } finally {
       claudeChoiceLock.current = false;
       setClaudeChoosing(false);
@@ -1315,7 +1490,10 @@ export default function App() {
       setDesktopCursor(value.nextCursor ?? null);
     }
   }
-  async function createDesktop() {
+  function createDesktop() {
+    return trackSave("codex-chat", createDesktopNow());
+  }
+  async function createDesktopNow(): Promise<SaveResult> {
     const id = activeId.current;
     if (!id || desktopCreateLock.current) return;
     const selectedVersion = selectVersion.current;
@@ -1324,12 +1502,13 @@ export default function App() {
     try {
       await flushDraft();
       const value = await run<Session>("create_desktop_thread", { id });
-      if (!value || deleted.current.has(id)) return;
+      if (!value) return { id, ok: false };
+      if (deleted.current.has(id)) return;
       if (
         value.revision !== undefined &&
         value.revision < (revisions.current.get(id) ?? -1)
       )
-        return;
+        return { id, ok: true };
       upsert(value);
       if (
         activeId.current === id &&
@@ -1338,12 +1517,16 @@ export default function App() {
         setActive(value);
         setDesktopThreads(null);
       }
+      return { id, ok: true };
     } finally {
       desktopCreateLock.current = false;
       setCreatingDesktop(false);
     }
   }
-  async function linkDesktop(threadId: string | null) {
+  function linkDesktop(threadId: string | null) {
+    return trackSave("codex-chat", linkDesktopNow(threadId));
+  }
+  async function linkDesktopNow(threadId: string | null): Promise<SaveResult> {
     if (!active) return;
     const id = active.id;
     const value = await run<Session>("link_desktop_thread", { id, threadId });
@@ -1352,6 +1535,7 @@ export default function App() {
       if (activeId.current === id) setActive(value);
       setDesktopThreads(null);
     }
+    return { id, ok: Boolean(value) };
   }
   async function addAttachments() {
     const id = activeId.current;
@@ -1603,6 +1787,99 @@ export default function App() {
   const previewRoute=useRoute(active?.id,agent,delivery,draft,selectedAttachments,
      JSON.stringify([readinessScope,active?.codexModel,active?.codexEffort,active?.claudeModel,active?.claudeEffort,active?.sharedBrief]),dialog==="plan");
 
+  // A new discussion carrying the model and effort picked before it existed.
+  // One creation at a time: the chat pickers, Claude's permissions and the first send all wait
+  // for the same new discussion instead of each making their own.
+  function createDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
+    creating.current ??= makeDiscussion().finally(() => {
+      creating.current = null;
+    });
+    return creating.current;
+  }
+  // Settings saves still running (permissions, models, linked chats); a send waits for them so
+  // its request uses what the user picked just before.
+  // Each save reports its discussion and whether the backend kept it; a refused save is
+  // remembered until the same setting is saved, and stops the next send there. `kind` names each
+  // setting the save carries, so saving one setting never clears another one's refusal.
+  function trackSave(
+    kind: string | string[],
+    save: Promise<SaveResult>,
+  ): Promise<SaveResult> {
+    const settingKinds = typeof kind === "string" ? [kind] : kind;
+    const tracked = save
+      .catch((reason) => {
+        setError(String(reason));
+        return { id: activeId.current ?? "", ok: false };
+      })
+      .then((result) => {
+        if (result) {
+          const kinds = unsavedSettings.current.get(result.id) ?? new Set<string>();
+          for (const settingKind of settingKinds)
+            if (result.ok) kinds.delete(settingKind);
+            else kinds.add(settingKind);
+          if (kinds.size) unsavedSettings.current.set(result.id, kinds);
+          else unsavedSettings.current.delete(result.id);
+          setBlockedSend((blocked) =>
+            blocked?.targets.some((target) => unsavedSettings.current.has(target))
+              ? blocked
+              : null,
+          );
+        }
+        return result;
+      });
+    savingSettings.current.add(tracked);
+    void tracked.finally(() => savingSettings.current.delete(tracked));
+    return tracked;
+  }
+  async function settingsSaved() {
+    while (creating.current || savingSettings.current.size) {
+      await Promise.allSettled([creating.current, ...savingSettings.current]);
+    }
+  }
+  async function makeDiscussion(): Promise<{ session: Session; applied: boolean } | null> {
+    const session=await run<Session>("create_session",{parent:null});
+    return session?{session,applied:true}:null;
+  }
+  // Chat pickers need a discussion; make one without clearing the composer.
+  async function ensureDiscussion(): Promise<string | null> {
+    if (activeId.current) return activeId.current;
+    // Joining a creation already under way (a send) must not cancel that send's view update.
+    const version = creating.current ? selectVersion.current : ++selectVersion.current;
+    const made = await createDiscussion();
+    if (!made) return null;
+    upsert(made.session);
+    if (version !== selectVersion.current) return null;
+    if (activeId.current !== made.session.id) {
+      activeId.current = made.session.id;
+      setActive(made.session);
+    }
+    return made.applied ? made.session.id : null;
+  }
+  function setClaudePermissions(mode: string) {
+    return trackSave(
+      "claude-permissions",
+      (async () => {
+        const id = await ensureDiscussion();
+        // No discussion to save them in: a send that has to create one stops too.
+        if (!id) return { id: "", ok: false };
+        const updated = await run<Session>("set_claude_permissions", { id, mode });
+        if (updated) {
+          upsert(updated);
+          if (activeId.current === updated.id) setActive(updated);
+        }
+        return { id, ok: Boolean(updated) };
+      })(),
+    );
+  }
+
+  function sendWithPreviousSettings() {
+    const blocked = blockedSend;
+    if (!blocked) return;
+    for (const target of blocked.targets) unsavedSettings.current.delete(target);
+    setBlockedSend(null);
+    void submit(blocked.intent);
+  }
+
   async function submit(intent: "automatic" | "queue" | "update") {
     if(intent==="automatic")intent=canSteer?"update":"queue";
     const text = draft.trim();
@@ -1618,13 +1895,42 @@ export default function App() {
     setSteerStatus("");
     try {
       await flushDraft();
+      // A discussion being created or settings being saved (Claude's permissions picked just
+      // before Send, for example) finish first, so the message goes where they were saved.
+      await settingsSaved();
+      if (selectVersion.current !== selectedVersion) return;
+      let roomId = room?.id ?? activeId.current ?? undefined;
+      if (intent !== "update") {
+        // A refused settings change (Claude's permissions, a linked chat, a model) would
+        // otherwise send with the old setting; stop once, keep the draft and say why.
+        const targets = [roomId ?? "", ...(room ? [] : [""])];
+        // The block stays until the setting is saved or the user sends with the previous ones.
+        if (targets.some((target) => unsavedSettings.current.has(target))) {
+          setBlockedSend({ targets, intent });
+          return;
+        }
+      }
+      if (!roomId && intent !== "update") {
+        // Create the discussion first (through the shared creation) so its first request
+        // already uses the picked model.
+        const made = await createDiscussion();
+        if (!made) return;
+        roomId = made.session.id;
+        // Open it before sending: if saving the picks or the message is refused, the
+        // discussion keeps the picked model and the message can be resent there.
+        upsert(made.session);
+        if (selectVersion.current !== selectedVersion) return;
+        activeId.current = made.session.id;
+        setActive(made.session);
+        if (!made.applied) return;
+      }
       if(selectedVersion!==selectVersion.current)return;
-      let plan=previewRoute?.route;
+      let plan=room?.id===roomId?previewRoute?.route:undefined;
       if(intent!=="update"){
-        if(!plan)plan=await run<Route>("preview_route",{id:room?.id,agent,delivery:chosen,text,attachmentIds});
+        if(!plan)plan=await run<Route>("preview_route",{id:roomId,agent,delivery:chosen,text,attachmentIds});
         if(!plan||selectedVersion!==selectVersion.current)return;
         if(plan.workspaceConflict&&!chosen.allowDifferentWorkspaces){setDialog("plan");return}
-        const problem=await run<string|null>("delivery_check",{id:room?.id,agent,text,delivery:chosen});
+        const problem=await run<string|null>("delivery_check",{id:roomId,agent,text,delivery:chosen});
         if(problem===undefined || selectedVersion!==selectVersion.current)return;
         if(problem){setSendIssue({room:room?.id,agent,message:problem});return}
         setSendIssue(undefined);
@@ -1632,7 +1938,7 @@ export default function App() {
       const result = await run<
         { kind: "queued"; session: Session } | { kind: "updated"; agent: string }
       >("submit_message", {
-        id: room?.id,
+        id: roomId,
         agent,
         text,
         attachmentIds,
@@ -1673,6 +1979,17 @@ export default function App() {
     } finally {
       if (intent === "update") setSteering(false);
       else setSending(false);
+    }
+  }
+
+  async function reloadAfterFolderChange() {
+    await refresh();
+    const id = activeId.current;
+    if (!id) return;
+    const session = await run<Session>("get_session", { id });
+    if (session && activeId.current === id) {
+      upsert(session);
+      setActive(session);
     }
   }
 
@@ -1762,11 +2079,12 @@ export default function App() {
   }
 
   async function moveTreeItems(items: TreeItem[], parent: string | null) {
-    await changeFolder("move_discussion_items", {
+    const layout = await changeFolder("move_discussion_items", {
       items,
       parent,
       revision: folderLayout.revision,
     });
+    if (layout) await reloadAfterFolderChange();
   }
 
   async function removeFolder(id: string, recursive: boolean) {
@@ -1776,10 +2094,10 @@ export default function App() {
           "Remove this folder and move its contents to the parent folder?",
         )
       )
-        await changeFolder("remove_discussion_folder", {
+        (await changeFolder("remove_discussion_folder", {
           id,
           revision: folderLayout.revision,
-        });
+        })) && (await reloadAfterFolderChange());
       return;
     }
     setDeleteTarget({ id, kind: "folder" });
@@ -1914,10 +2232,38 @@ export default function App() {
         rootId,
         relative: path,
         diff: type !== "source",
+        line: type === "source" && line ? line : null,
       });
       if (current()) setPreview({ ...view, snapshot });
     } catch (error) {
       if (current()) setPreview({ ...draft, error: String(error) });
+    }
+  }
+
+  async function openLocalFile(chosen?: string, line?: number) {
+    const path =
+      chosen ??
+      (await open({ multiple: false, directory: false, title: "Choose file" }));
+    if (typeof path !== "string") return;
+    const version = ++previewVersion.current;
+    const draft: FilePreview = {
+      rootId: null,
+      path,
+      mode: "source",
+      line,
+      local: true,
+    };
+    if (!chosen) setPreview(draft);
+    try {
+      const snapshot = await invoke<PreviewSnapshot>("open_local_preview", {
+        path,
+        line: line ?? null,
+      });
+      if (version === previewVersion.current)
+        setPreview({ ...draft, path: snapshot.path, snapshot });
+    } catch (error) {
+      if (version === previewVersion.current)
+        setPreview({ ...draft, error: String(error) });
     }
   }
 
@@ -2054,7 +2400,9 @@ export default function App() {
         180,
         Math.min(
           600,
-          initial + (event.clientX - startX) * (side === "sessions" ? 1 : -1),
+          Math.round(
+            initial + (event.clientX - startX) * (side === "sessions" ? 1 : -1),
+          ),
         ),
       );
       setPaneWidths((old) => ({ ...old, [side]: width }));
@@ -2071,6 +2419,41 @@ export default function App() {
     window.addEventListener("pointerup", finish, { once: true });
   }
 
+  /** Limits the message box so the conversation keeps at least a few lines on screen. In a
+   * short window the box also shrinks in the layout, so the buttons under it stay visible. */
+  function composerLimit(height: number) {
+    const most = Math.max(120, Math.round(viewportHeight * 0.6));
+    return Math.max(60, Math.min(most, Math.round(height)));
+  }
+
+  function resizeComposer(startY: number) {
+    const input = composerInput.current;
+    if (!input) return;
+    const initial = input.getBoundingClientRect().height;
+    let height = composerLimit(initial);
+    const move = (event: PointerEvent) => {
+      height = composerLimit(initial + (startY - event.clientY));
+      setComposerHeight(height);
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      void save({ ...settings, composerHeight: height });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish, { once: true });
+  }
+
+  function composerKey(key: string) {
+    const input = composerInput.current;
+    if (!input || (key !== "ArrowUp" && key !== "ArrowDown")) return;
+    const height = composerLimit(
+      input.getBoundingClientRect().height + (key === "ArrowUp" ? 16 : -16),
+    );
+    setComposerHeight(height);
+    void save({ ...settings, composerHeight: height });
+  }
+
   function paneKey(
     side: "sessions" | "files",
     key: string,
@@ -2081,7 +2464,7 @@ export default function App() {
       180,
       Math.min(
         600,
-        element.getBoundingClientRect().width +
+        Math.round(element.getBoundingClientRect().width) +
           (key === "ArrowRight" ? 16 : -16) * (side === "sessions" ? 1 : -1),
       ),
     );
@@ -2182,7 +2565,8 @@ export default function App() {
         setAudioStatus("Transcribing microphone recording…");
         setRecording(false);
         const text = await run<string>("stop_recording");
-        if (text !== undefined) {
+        if (text === "") setAudioStatus("No speech detected.");
+        else if (text !== undefined) {
           setAudioText(text);
           if (selected === selectVersion.current) setDraft(text);
           setAudioStatus("Transcript ready.");
@@ -2519,6 +2903,7 @@ export default function App() {
         <button type="button" onClick={() => setShowDiagnostics(true)}>
           Diagnostics
         </button>
+        <ShellLogButtons />
               <button
                 onClick={() => {
                   setAudioText(
@@ -2540,15 +2925,8 @@ export default function App() {
             </button>
             <LegacyOrganizerImport
               className="new"
-              onImported={async (result) => {
-                const ids = new Set([
-                  ...result.imported,
-                  ...result.alreadyImported,
-                ]);
-                const imported = (
-                  await invoke<Session[]>("list_sessions")
-                ).filter((session) => ids.has(session.id));
-                for (const session of imported) upsert(session);
+              onImported={async () => {
+                await refresh();
                 await refreshFolders();
               }}
             />
@@ -2649,6 +3027,7 @@ export default function App() {
             {(!left||panelLayout.focused)&&needs.length>0&&<button onClick={()=>setDialog("inbox")}><Bell size={15}/>{needs.length}</button>}
             {(queue.some(q=>q.status!=="running")||active?.queuePaused)&&<button title="Queue" onClick={()=>setDialog("queue")}><ListOrdered size={16}/>{active?.queuePaused?"Paused":queue.length}</button>}
             <button onClick={()=>void openBrief()} title={active?.sharedBrief||"Set a shared goal and constraints"}><NotebookText size={15}/>Shared brief</button>
+            {headerCollapsed&&<button aria-label="Show chat settings" title="Show chat settings" onClick={()=>setHeaderCollapsed(false)}><ChevronDown size={16}/></button>}
             <button aria-label="Discussion options" title="Discussion options" popoverTarget="discussion-tools"><MoreHorizontal size={18}/></button>
             <div id="discussion-tools" className="workbench-tools" popover="auto" onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
               <button onClick={openRunPlan}><FlowIcon size={15}/>Workflow plan</button>
@@ -2668,6 +3047,123 @@ export default function App() {
               </button>}
             </div>
           </div>
+          {!headerCollapsed && (
+            <div className="agent-header" role="group" aria-label="Chat settings">
+              <div className="agent-header-chips">
+                <button
+                  className={"agent-chip" + (headerEditor === "codex" ? " selected" : "")}
+                  aria-expanded={headerEditor === "codex"}
+                  title="Where Codex answers: Trayvora's own Codex or a Codex Desktop chat"
+                  onClick={() => setHeaderEditor(headerEditor === "codex" ? null : "codex")}
+                >
+                  <span className="agent-chip-name">Codex</span>
+                  <span className="agent-chip-value">
+                    {active?.desktopDraft
+                      ? "New Desktop chat"
+                      : active?.providerSessions?.["codex-desktop"]
+                        ? "Desktop chat"
+                        : "Trayvora's own"}
+                  </span>
+                  <ChevronDown size={13} />
+                </button>
+                <button
+                  className={"agent-chip" + (headerEditor === "claude" ? " selected" : "")}
+                  aria-expanded={headerEditor === "claude"}
+                  title={
+                    active?.claudeBinding
+                      ? active.claudeBinding.title +
+                        "\n" +
+                        active.claudeBinding.workspace +
+                        "\nProfile: " +
+                        active.claudeBinding.profile
+                      : "Which Claude Code chat Claude continues, and what it may do"
+                  }
+                  onClick={() => setHeaderEditor(headerEditor === "claude" ? null : "claude")}
+                >
+                  <span className="agent-chip-name">Claude</span>
+                  <span className="agent-chip-value" data-i18n-skip={active?.claudeBinding ? true : undefined}>
+                    {active?.claudeBinding ? active.claudeBinding.title : "New chat"}
+                  </span>
+                  <ChevronDown size={13} />
+                </button>
+                <button
+                  className="agent-header-hide"
+                  title="Hide chat settings; the arrow in the toolbar shows them again"
+                  aria-label="Hide chat settings"
+                  onClick={() => {
+                    setHeaderEditor(null);
+                    setHeaderCollapsed(true);
+                  }}
+                >
+                  <ChevronUp size={13} />
+                  Hide
+                </button>
+              </div>
+              {headerEditor === "codex" && (
+                <div className="agent-header-editor">
+                  <button
+                    className="field-button"
+                    onClick={async () => {
+                      if (await ensureDiscussion()) void findDesktop();
+                    }}
+                  >
+                    Choose Codex Desktop chat…
+                  </button>
+                  {(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]) && (
+                    <button className="field-button" onClick={() => void linkDesktop(null)}>
+                      Use Trayvora's own Codex
+                    </button>
+                  )}
+                  {active?.providerSessions?.["codex-desktop"] && (
+                    <button
+                      className="field-button"
+                      onClick={() => void run("open_original_codex_chat", { id: active.id })}
+                    >
+                      Open in Codex
+                    </button>
+                  )}
+                  {(active?.desktopDraft || active?.providerSessions?.["codex-desktop"]) && (
+                    <span className="subtle">
+                      {active?.desktopDraft
+                        ? "Your first message creates the Codex Desktop chat in the selected workspace."
+                        : "Codex answers in the linked Codex Desktop chat."}
+                    </span>
+                  )}
+                </div>
+              )}
+              {headerEditor === "claude" && (
+                <div className="agent-header-editor">
+                  <button
+                    className="field-button"
+                    onClick={async () => {
+                      if (await ensureDiscussion()) void findClaude();
+                    }}
+                  >
+                    Choose Claude chat…
+                  </button>
+                  <select
+                    aria-label="Claude permissions"
+                    title={
+                      "Ask: tools that need approval ask in Trayvora or are declined.\n" +
+                      "Allow file edits: Claude creates and changes files; commands still ask.\n" +
+                      "Allow everything: any command without asking. Use only for trusted tasks."
+                    }
+                    value={active?.claudePermissionMode ?? "default"}
+                    onChange={(event) => void setClaudePermissions(event.target.value)}
+                  >
+                    <option value="default">Claude: Ask</option>
+                    <option value="acceptEdits">Claude: Allow file edits</option>
+                    <option value="bypassPermissions">Claude: Allow everything</option>
+                  </select>
+                  <span className="subtle">
+                    {active?.claudeBinding
+                      ? "Claude continues the chosen Claude Code chat."
+                      : "The first message to Claude starts a new Claude Code chat."}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
           {!!active?.missingLegacyAttachments?.length && (
             <details className="notice">
               <summary>
@@ -3173,6 +3669,16 @@ export default function App() {
                   {consoleStarting ? "Opening…" : "Open interactive console"}
                 </button>
               )}
+              {composerMode !== "chat" && (
+                <button
+                  type="button"
+                  title="Plain PowerShell in this discussion's workspace"
+                  onClick={() => void startConsole("powershell")}
+                  disabled={consoleStarting}
+                >
+                  <Terminal size={16} /> PowerShell
+                </button>
+              )}
               {displayedConsole && !consoleVisible && (
                 <button type="button" onClick={() => setConsoleVisible(true)}>
                   Show consoles
@@ -3182,6 +3688,16 @@ export default function App() {
             </div>
             <textarea
               ref={composerInput}
+              style={
+                (composerHeight ?? settings.composerHeight)
+                  ? {
+                      height: composerLimit(
+                        composerHeight ?? settings.composerHeight ?? 87,
+                      ),
+                      maxHeight: "none",
+                    }
+                  : undefined
+              }
               placeholder={
                 composerMode !== "chat"
                   ? "Type / for " +
@@ -3295,6 +3811,14 @@ export default function App() {
               </p>
             )}
             {previewRoute?.error&&composerMode==="chat"&&<button className="route-error" onClick={openRunPlan}>{previewRoute.error}</button>}
+            {blockedSend && (
+              <div role="alert" className="settings-blocked">
+                <span>{SETTINGS_NOT_SAVED}</span>
+                <button type="button" onClick={() => sendWithPreviousSettings()}>
+                  Send with the previous settings
+                </button>
+              </div>
+            )}
             {draftFiles.length > 0 && (
               <div className="attachment-list">
                 {draftFiles.map((file) => (
@@ -3377,18 +3901,10 @@ export default function App() {
               {composerMode === "chat" && (
                 <>
                   <button
-                    type="button"
-                    title={
-                      discussionMic ? "Stop recording" : "Dictate a message"
-                    }
-                    aria-label={
-                      discussionMic ? "Stop recording" : "Dictate a message"
-                    }
-                    className={discussionMic ? "selected" : ""}
-                    disabled={discussionMicBusy}
-                    onClick={() => void toggleDiscussionMic()}
+                    disabled={!draft.trim() || steering || sending}
+                    onClick={() => void submit("update")}
                   >
-                    {discussionMic ? <Square size={15} /> : <Mic size={15} />}
+                    {steering ? "Sending update…" : "Update current task"}
                   </button>
                 </>
               )}
@@ -3408,7 +3924,7 @@ export default function App() {
         </main>
         {right && (
           <div
-            className="pane-divider"
+            className="pane-divider pane-divider-files"
             role="separator"
             aria-label="Resize Files"
             aria-orientation="vertical"
@@ -3457,6 +3973,7 @@ export default function App() {
             chooseFolder={() => void chooseExplorerFolder()}
             removeFolder={(rootId) => void removeExplorerFolder(rootId)}
             refreshRoots={() => void loadExplorerRoots(true)}
+            chooseFile={() => void openLocalFile()}
             onOpen={(rootId, path, showDiff) =>
               void openFile(rootId, path, showDiff ? "unified" : undefined)
             }
@@ -3629,8 +4146,14 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                title="Open any local text file read-only"
+                onClick={() => void openLocalFile()}
+              >
+                Choose file…
+              </button>
               <div className="spacer" />
-              {preview.snapshot && (
+              {preview.snapshot && !preview.local && (
                 <select
                   aria-label="Ask agent"
                   value={previewAgent}
@@ -3675,7 +4198,12 @@ export default function App() {
               <CodePreview
                 snapshot={preview.snapshot}
                 mode={preview.mode}
-                askDisabled={askingPreview}
+                askDisabled={askingPreview || Boolean(preview.local)}
+                onLoadLine={(line) =>
+                  void (preview.local
+                    ? openLocalFile(preview.path, line)
+                    : openFile(preview.rootId, preview.path, "source", line))
+                }
                 onAsk={(selection, action) =>
                   void askFromPreview(selection, action)
                 }
@@ -3748,6 +4276,7 @@ export default function App() {
                   <strong>{exchange.question}</strong>
                   <ReactMarkdown
                     skipHtml
+                    remarkPlugins={[remarkGfm]}
                     disallowedElements={["a", "img"]}
                     unwrapDisallowed
                   >
@@ -3760,6 +4289,7 @@ export default function App() {
               <div className="question-stream">
                 <ReactMarkdown
                   skipHtml
+                  remarkPlugins={[remarkGfm]}
                   disallowedElements={["a", "img"]}
                   unwrapDisallowed
                 >
@@ -3833,7 +4363,7 @@ export default function App() {
               </p>
             )}
             {settings.speechBackend === "openai" && (
-              <p className="subtle">OpenAI generates the speech you hear.</p>
+              <p className="subtle">OpenAI generates the reading with gpt-audio-1.5. Speech speed is approximate.</p>
             )}
             <button
               className="new"
@@ -4013,6 +4543,7 @@ export default function App() {
             <p role="status" className="subtle">
               {audioStatus}
             </p>
+            <RecordingLevel active={recording} />
           </div>
         </div>
       )}
@@ -4172,61 +4703,23 @@ export default function App() {
         </div>
       )}
       {showDiagnostics && <DiagnosticsDialog close={() => setShowDiagnostics(false)} />}
-      {requestHistory && (
-        <div className="modal-backdrop">
-          <section className="modal" role="dialog" aria-label="Request history">
-            <div className="bar">
-              <h2>Request history</h2>
-              <div className="spacer" />
-              <button
-                onClick={() => setRequestHistory(null)}
-                aria-label="Close history"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="bar">
-              <button
-                type="button"
-                aria-pressed={!historyErrors}
-                onClick={() => void openRequestHistory()}
-              >
-                All requests
-              </button>
-              <button
-                type="button"
-                aria-pressed={historyErrors}
-                onClick={() => void openRequestHistory(true)}
-              >
-                Errors
-              </button>
-            </div>
-            {requestHistory.length === 0 && (
-              <p className="subtle">No matching requests.</p>
-            )}
-            {requestHistory.map((row) => (
-              <details key={row.messageId}>
-                <summary>
-                  {row.title} · {row.agent} · {row.status} · {row.request}
-                </summary>
-                {row.error && <p>{row.error}</p>}
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setRequestHistory(null);
-                    await select(row.sessionId);
-                    if (activeId.current === row.sessionId)
-                      requestAnimationFrame(() =>
-                        revealMessage(row.messageId),
-                      );
-                  }}
-                >
-                  Open request
-                </button>
-              </details>
-            ))}
-          </section>
-        </div>
+      {historyOpen && (
+        <RequestHistoryDialog
+          currentChat={active?.id ?? null}
+          currentTitle={active?.title ?? null}
+          discussionIds={new Set(sessions.map((session) => session.id))}
+          close={() => setHistoryOpen(false)}
+          openRequest={async (sessionId, messageId) => {
+            setHistoryOpen(false);
+            await select(sessionId);
+            if (activeId.current === sessionId)
+              requestAnimationFrame(() =>
+                document
+                  .getElementById("message-" + messageId)
+                  ?.scrollIntoView({ block: "center" }),
+              );
+          }}
+        />
       )}
       {catchUpOpen && (
         <div className="modal-backdrop">
@@ -4423,6 +4916,10 @@ export default function App() {
                   )}
                 </label>
               )}
+              {startup && (
+                <LegacyStartupNotice status={startup} onChange={setStartup} />
+              )}
+              <ShellPreferences />
               <LegacyPreferencesImport />
               <h3>OpenAI</h3>
               <p className="subtle">
@@ -4504,31 +5001,37 @@ export default function App() {
             <>
               <p className="subtle">
                 Press the same recording shortcut again to stop. Leave a field
-                empty to disable it.
+                empty to disable it. Use Ctrl, Alt or Win with a letter, digit,
+                Space or F-key; F1–F24 may be used alone. A shortcut that
+                Windows or another app already uses is not saved.
               </p>
               {(
                 [
-                  ["dictate", "Dictate to composer", "Ctrl+Shift+Z"],
-                  ["anywhere", "Dictate anywhere", "Ctrl+Shift+X"],
+                  ["dictate", "Dictate to composer", "Ctrl+Alt+Shift+D"],
+                  ["anywhere", "Dictate anywhere", "Ctrl+Alt+Shift+A"],
                   [
                     "desktopDictation",
                     "Dictate into Codex Desktop",
-                    "Ctrl+Shift+D",
+                    "Ctrl+Alt+Shift+C",
                   ],
-                  ["autoSend", "Record and send in background", "Ctrl+Shift+G"],
-                  ["review", "Record and review", "Ctrl+Shift+J"],
+                  [
+                    "autoSend",
+                    "Record and send in background",
+                    "Ctrl+Alt+Shift+X",
+                  ],
+                  ["review", "Record and review", "Ctrl+Shift+Z"],
                   [
                     "sendReview",
                     "Send reviewed transcript",
-                    "Ctrl+Shift+Enter",
+                    "Ctrl+Alt+Shift+V",
                   ],
-                  ["quick", "Quick question by voice", "Ctrl+Shift+Q"],
-                  ["deep", "Deep question by voice", "Ctrl+Shift+D"],
-                  ["systemAudio", "Ask about system audio", "Ctrl+Shift+L"],
-                  ["stopAudio", "Stop audio", "Ctrl+Shift+X"],
+                  ["quick", "Quick question by voice", "Ctrl+Alt+Shift+Q"],
+                  ["deep", "Deep question by voice", "Ctrl+Alt+Shift+L"],
+                  ["systemAudio", "Ask about system audio", "Ctrl+Alt+Shift+W"],
+                  ["stopAudio", "Stop audio", "Ctrl+Alt+Shift+S"],
                 ] as const
               ).map(([key, label, example]) => (
-                <label key={key}>
+                <label key={key} className="settings-row">
                   {label}
                   <input
                     key={shortcuts[key] ?? ""}
@@ -4548,6 +5051,59 @@ export default function App() {
           }
           agentAccounts={
             <>
+              <AccountReadiness
+                accounts={accounts}
+                onRefresh={(agent) => void checkAccounts(agent, true)}
+                onSignIn={(agent) => void signInAccount(agent)}
+                onCancel={(agent) => void cancelAccountLogin(agent)}
+                onSignOut={(agent) => void signOutAccount(agent)}
+                signingOut={signingOut}
+                signingIn={Object.fromEntries(
+                  accountLogin
+                    .filter((item) => item.scope === readinessScope)
+                    .map((item) => [item.agent, true]),
+                )}
+                error={readinessError}
+              />
+              <h3>Agent executables</h3>
+              <p className="subtle">
+                Leave a path empty to discover the installed CLI.
+              </p>
+              <label>
+                Codex
+                <input
+                  placeholder="Found automatically"
+                  defaultValue={settings.codexPath ?? ""}
+                  onBlur={(e) =>
+                    void save({ ...settings, codexPath: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Claude Code
+                <input
+                  placeholder="Found automatically"
+                  defaultValue={settings.claudePath ?? ""}
+                  onBlur={(e) =>
+                    void save({ ...settings, claudePath: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                Claude profile directory
+                <input
+                  key={settings.claudeProfile ?? ""}
+                  defaultValue={settings.claudeProfile ?? ""}
+                  placeholder="Use the installed Claude profile"
+                  onBlur={(event) =>
+                    void save({
+                      ...settings,
+                      claudeProfile: event.currentTarget.value.trim() || null,
+                    })
+                  }
+                />
+              </label>
+              <h3>VS Code</h3>
               <label>
                 <input
                   type="checkbox"
@@ -4579,54 +5135,6 @@ export default function App() {
               >
                 Export VS Code extension…
               </button>
-              <AccountReadiness
-                accounts={accounts}
-                onRefresh={(agent) => void checkAccounts(agent, true)}
-                onSignIn={(agent) => void signInAccount(agent)}
-                onCancel={(agent) => void cancelAccountLogin(agent)}
-                signingIn={Object.fromEntries(
-                  accountLogin
-                    .filter((item) => item.scope === readinessScope)
-                    .map((item) => [item.agent, true]),
-                )}
-                error={readinessError}
-              />
-              <h3>Agent executables</h3>
-              <p className="subtle">
-                Leave a path empty to discover the installed CLI.
-              </p>
-              <label>
-                Codex
-                <input
-                  defaultValue={settings.codexPath ?? ""}
-                  onBlur={(e) =>
-                    void save({ ...settings, codexPath: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Claude Code
-                <input
-                  defaultValue={settings.claudePath ?? ""}
-                  onBlur={(e) =>
-                    void save({ ...settings, claudePath: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Claude profile directory
-                <input
-                  key={settings.claudeProfile ?? ""}
-                  defaultValue={settings.claudeProfile ?? ""}
-                  placeholder="Use the installed Claude profile"
-                  onBlur={(event) =>
-                    void save({
-                      ...settings,
-                      claudeProfile: event.currentTarget.value.trim() || null,
-                    })
-                  }
-                />
-              </label>
             </>
           }
           audio={
@@ -4653,7 +5161,7 @@ export default function App() {
                 <select
                   value={
                     settings.openaiTranscriptionModel ??
-                    "gpt-4o-mini-transcribe"
+                    "gpt-transcribe"
                   }
                   onChange={(event) =>
                     void save({
@@ -4664,9 +5172,6 @@ export default function App() {
                 >
                   {[
                     "gpt-transcribe",
-                    "gpt-4o-mini-transcribe",
-                    "gpt-4o-transcribe",
-                    "whisper-1",
                   ].map((model) => (
                     <option key={model}>{model}</option>
                   ))}
@@ -4690,7 +5195,7 @@ export default function App() {
               <label>
                 OpenAI voice
                 <select
-                  value={settings.openaiVoice ?? "alloy"}
+                  value={settings.openaiVoice ?? "marin"}
                   onChange={(event) =>
                     void save({ ...settings, openaiVoice: event.target.value })
                   }
@@ -4715,7 +5220,26 @@ export default function App() {
                 </select>
               </label>
               <label>
-                Speech rate
+                OpenAI speed
+                <input
+                  key={"openai-speed-" + legacyPreferencesRevision}
+                  type="number"
+                  min={0.25}
+                  max={4}
+                  step={0.05}
+                  defaultValue={settings.openaiSpeed ?? 1.15}
+                  onBlur={(event) => {
+                    const speed = event.currentTarget.valueAsNumber;
+                    if (speed >= 0.25 && speed <= 4)
+                      void save({
+                        ...settings,
+                        openaiSpeed: Math.round(speed * 100) / 100,
+                      });
+                  }}
+                />
+              </label>
+              <label>
+                Windows speech rate
                 <input
                   key={legacyPreferencesRevision}
                   type="number"
@@ -4775,27 +5299,6 @@ export default function App() {
                 />
                 Allow appearance changes from MCP
               </label>
-              <button
-                onClick={() =>
-                  void run<string>("get_mcp_config").then(
-                    (value) => value && setMcpConfig(value),
-                  )
-                }
-              >
-                Show MCP configuration
-              </button>
-              {mcpConfig && (
-                <>
-                  <pre className="mcp-config">{mcpConfig}</pre>
-                  <button
-                    onClick={() =>
-                      void navigator.clipboard.writeText(mcpConfig)
-                    }
-                  >
-                    Copy configuration
-                  </button>
-                </>
-              )}
               <label>
                 <input
                   type="checkbox"
@@ -4809,6 +5312,31 @@ export default function App() {
                 />
                 Allow audio requests from MCP
               </label>
+              <h3>Configuration</h3>
+              <p className="subtle">
+                Add this server to an MCP client to let it reach Trayvora.
+              </p>
+              <div className="bar">
+                <button
+                  onClick={() =>
+                    void run<string>("get_mcp_config").then(
+                      (value) => value && setMcpConfig(value),
+                    )
+                  }
+                >
+                  Show MCP configuration
+                </button>
+                {mcpConfig && (
+                  <button
+                    onClick={() =>
+                      void navigator.clipboard.writeText(mcpConfig)
+                    }
+                  >
+                    Copy configuration
+                  </button>
+                )}
+              </div>
+              {mcpConfig && <pre className="mcp-config">{mcpConfig}</pre>}
             </>
           }
         />

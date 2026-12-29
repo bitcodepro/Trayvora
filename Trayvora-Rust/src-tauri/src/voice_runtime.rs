@@ -227,7 +227,7 @@ fn ide_route(engine: &Engine, ide: crate::ide_bridge::Target) -> Result<Route, S
     let id = ide.id.to_string();
     let matches = engine
         .store
-        .list_sessions()?
+        .discussion_index()?
         .into_iter()
         .filter(|session| {
             session
@@ -249,6 +249,13 @@ fn ide_route(engine: &Engine, ide: crate::ide_bridge::Target) -> Result<Route, S
         .ok_or(
             "Link the exact IDE chat in a single Trayvora discussion before sending voice input.",
         )?;
+    // Candidate lookup needs only metadata. Pin the route from the selected
+    // record and verify its thread is still the one observed in the IDE.
+    let selected = engine.store.get_session(&session.id)?;
+    let session = &selected;
+    if !session.provider_sessions.get(key).is_some_and(|thread| thread.eq_ignore_ascii_case(&id)) {
+        return Err("The linked IDE chat changed. Select it again before sending voice input.".into());
+    }
     if let Some(target) = active.filter(|t| t.room == session.id && t.recipient == recipient) {
         let mut pinned = route(session, &settings, recipient, &target.delivery)?;
         pinned.selection = selection;
@@ -371,9 +378,13 @@ fn deliver(
 ) -> Result<(), String> {
     let settings_guard = lock(&engine.route_settings)?;
     let settings = current_settings(engine)?;
-    let entry = voice_entry(pinned, text.clone(), || {
-        crate::key_phrases::detect(&engine.data_root, &pinned.recipient, text.trim())
+    let mut stripped=None;
+    let mut entry = voice_entry(pinned, text.clone(), || {
+        let (next, rest)=crate::key_phrases::detect(&engine.data_root, &pinned.recipient, text.trim())?;
+        stripped=rest;
+        Some(next)
     })?;
+    if let Some(routed)=stripped {entry.typed=Some(text);entry.text=routed;}
     let entry_id = entry.id.clone();
     let result = queue_runtime::enqueue_checked(app, engine, &pinned.room, entry, |session| {
         let mut actual = route(session, &settings, &pinned.recipient, &pinned.delivery)?;
@@ -450,6 +461,10 @@ pub(crate) async fn toggle(
     mode: Mode,
 ) -> Result<(), String> {
     let result = toggle_capture(app, engine, mode).await;
+    if let Err(error) = &result {
+        crate::error_log::write(&engine.data_root, "Voice shortcut", Some(&format!("{mode:?}")), error);
+        crate::activity_log::add("Error", error.clone());
+    }
     if result.is_err() {
         crate::diagnostics::record(
             &engine.data_root,
@@ -515,6 +530,14 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
             if !is_active(engine, &capture_id) {
                 return Ok(());
             }
+            crate::activity_log::add(
+                "Recording",
+                if source == Source::SystemLoopback {
+                    "Listening to the computer sound."
+                } else {
+                    "Listening to the microphone."
+                },
+            );
             set_tray_status(app, "Trayvora · Recording");
             if mode == Mode::AutoSend {
                 crate::floating_voice::update(app, engine, "recording", None);
@@ -539,7 +562,16 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
                 return Ok(());
             }
             let text = match finished {
-                Ok(text) => text,
+                Ok(text) => {
+                    crate::activity_log::add(
+                        "Recognized",
+                        match text.trim().chars().count() {
+                            0 => "No speech detected.".to_owned(),
+                            count => format!("{count} characters."),
+                        },
+                    );
+                    text
+                }
                 Err(error) => {
                     lock(&engine.voice_runtime.routes)?.cancel(&capture_id);
                     return Err(error);
@@ -625,14 +657,44 @@ async fn toggle_capture(app: &AppHandle, engine: &Arc<Engine>, mode: Mode) -> Re
                 } => present_review(app, engine, token)
                     .map_err(|error| preserve_transcript(app, engine, Some(&route), &text, &error)),
                 Completion::Quick { text } => {
-                    question(app, engine, openai_questions::Mode::Short, text).await
+                    let read_aloud = reads_answer_aloud(engine, mode);
+                    question(app, engine, openai_questions::Mode::Short, text, read_aloud).await
                 }
                 Completion::Deep { text } => {
-                    question(app, engine, openai_questions::Mode::Long, text).await
+                    let read_aloud = reads_answer_aloud(engine, mode);
+                    question(app, engine, openai_questions::Mode::Long, text, read_aloud).await
+                }
+                Completion::NoSpeech => {
+                    if visible {
+                        shortcut_event(app, "nospeech", None);
+                    }
+                    set_tray_status(app, "Trayvora · No speech detected");
+                    Ok(())
+                }
+                Completion::Draft { text } => {
+                    show_workspace(app);
+                    shortcut_event(app, "draft", Some(text));
+                    Ok(())
                 }
             }
         }
     }
+}
+
+/// Computer-sound questions are always answered aloud; voice questions only when read-aloud
+/// (Voice mode) is on (C# VoiceOverlay.AskQuestionAsync).
+fn reads_answer_aloud(engine: &Engine, mode: Mode) -> bool {
+    answer_aloud(
+        mode,
+        lock(&engine.voice_runtime.target)
+            .ok()
+            .and_then(|target| target.as_ref().map(|target| target.voice_mode))
+            .unwrap_or(false),
+    )
+}
+
+fn answer_aloud(mode: Mode, read_aloud: bool) -> bool {
+    mode == Mode::System || read_aloud
 }
 
 async fn question(
@@ -640,16 +702,47 @@ async fn question(
     engine: &Engine,
     mode: openai_questions::Mode,
     text: String,
+    read_aloud: bool,
 ) -> Result<(), String> {
+    let kind = if matches!(mode, openai_questions::Mode::Short) {
+        "quick"
+    } else {
+        "deep"
+    };
+    crate::activity_log::add(
+        "OpenAI",
+        format!("Request sent ({kind} question, {} characters).", text.chars().count()),
+    );
     let history = crate::ask_question(app, engine, mode, &text).await?;
+    if let Some(last) = history.exchanges.last() {
+        crate::activity_log::add(
+            "OpenAI",
+            format!("Answer received ({} characters).", last.answer.chars().count()),
+        );
+    }
     let _ = app.emit(
         "voice-question-finished",
         serde_json::json!({"mode":mode,"history":history}),
     );
-    if let Some(last) = history.exchanges.last() {
-        crate::play_speech(engine, &last.answer, None).await?;
+    if read_aloud {
+        if let Some(last) = history.exchanges.last() {
+            crate::play_speech(engine, &last.answer, None).await?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    #[test]
+    fn only_computer_sound_or_read_aloud_speaks_the_answer() {
+        assert!(answer_aloud(Mode::System, false));
+        assert!(!answer_aloud(Mode::Quick, false));
+        assert!(!answer_aloud(Mode::Deep, false));
+        assert!(answer_aloud(Mode::Quick, true));
+        assert!(answer_aloud(Mode::Deep, true));
+    }
 }
 
 fn present_review(app: &AppHandle, engine: &Arc<Engine>, token: String) -> Result<(), String> {

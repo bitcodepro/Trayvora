@@ -1,0 +1,16 @@
+Trayvora Rust (portable)
+
+1. Unpack this folder anywhere you can write to (for example Downloads\Trayvora-Rust) and double-click
+   Trayvora-Rust.exe. Microsoft Edge WebView2 Runtime is required; it is part of current Windows 10 and 11.
+   Trayvora appears in the notification area (tray). Click the icon to open it. Closing the window keeps
+   Trayvora in the tray; use Quit Trayvora in the tray menu to exit.
+2. Trayvora uses the Codex and Claude CLIs and their existing sign-in. Check them in
+   Settings -> Agents & accounts, or set the executable paths there.
+3. Optional: tray menu -> Start with Windows.
+4. Choose a discussion, type a short question and send it.
+
+Sessions, settings, logs and the WebView2 profile are stored in the trayvora-data folder next to the
+executable. The bundled whisper and models folders provide local speech recognition.
+This is the separate Rust edition: it does not read or change a Trayvora Classic folder unless you
+import from it in Settings. VERSION.txt names the release; SHA256SUMS next to the download lists the
+expected checksums.

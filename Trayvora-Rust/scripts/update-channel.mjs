@@ -28,8 +28,26 @@ export function makePolicy(publicKey, manifestUrl) {
   return { manifestUrl, approvedOrigin: url(manifestUrl).origin, publicKey: bytes.toString("base64") };
 }
 
+function githubBase(repository) {
+  requireValue(typeof repository === "string" &&
+    /^(?!-)[A-Za-z0-9-]{1,39}(?<!-)\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(repository),
+    "Expected a public GitHub repository in owner/repo form.");
+  return `https://github.com/${repository}/releases/download`;
+}
+
+export function makeGithubPolicy(publicKey, githubRepository) {
+  const manifestUrl = githubBase(githubRepository) + "/trayvora-rust-channel/manifest.json";
+  return { ...makePolicy(publicKey, manifestUrl), githubRepository };
+}
+
 export function policyKey(policy) {
-  exactFields(policy, ["manifestUrl", "approvedOrigin", "publicKey"]);
+  const fields = ["manifestUrl", "approvedOrigin", "publicKey"];
+  if (Object.hasOwn(policy, "githubRepository")) {
+    fields.push("githubRepository");
+    requireValue(policy.manifestUrl === githubBase(policy.githubRepository) + "/trayvora-rust-channel/manifest.json",
+      "Expected the pinned GitHub Releases manifest.");
+  }
+  exactFields(policy, fields);
   requireValue(url(policy.manifestUrl).origin === policy.approvedOrigin, "Channel origin mismatch.");
   const bytes = Buffer.from(policy.publicKey, "base64");
   requireValue(bytes.length === 32 && bytes.toString("base64") === policy.publicKey, "Expected a base64 Ed25519 public key.");
@@ -66,6 +84,10 @@ export function manifest(policy, version, exe, assetUrl) {
   requireValue(typeof version === "string" && version.length <= 64 &&
     new RegExp("^" + [part, part, part].join("\\.") + "$").test(version) &&
     version.split(".").every(n => BigInt(n) < (1n << 64n)), "Expected a stable version such as 1.2.3.");
+  if (policy.githubRepository !== undefined) {
+    requireValue(assetUrl === githubBase(policy.githubRepository) + "/trayvora-rust-v" + version + "/Trayvora-Rust.exe",
+      "Expected the versioned executable from the pinned GitHub repository.");
+  }
   requireValue(exe.length >= 256 && exe.length <= 512 * 1024 * 1024, "Invalid executable size.");
   const pe = exe.readUInt32LE(60), opt = pe + 24;
   requireValue(exe.readUInt16LE(0) === 0x5a4d && pe <= 60000 && opt + 240 <= exe.length &&
@@ -113,10 +135,11 @@ function save(file, value) {
 
 function main([command, ...args]) {
   const [file, second, third, output] = args;
-  if (command === "init" && args.length === 3) {
+  if (["init", "init-github"].includes(command) && args.length === 3) {
     const pem = readFileSync(file, "utf8");
     requireValue(pem.startsWith("-----BEGIN PUBLIC KEY-----"), "Supply a public SPKI PEM file.");
-    save(third, makePolicy(createPublicKey(pem), second));
+    const init = command === "init-github" ? makeGithubPolicy : makePolicy;
+    save(third, init(createPublicKey(pem), second));
     return;
   }
   if (command === "check-policy" && args.length === 2) {
@@ -127,7 +150,7 @@ function main([command, ...args]) {
     return;
   }
   requireValue((command === "sign" && args.length === 4) || (command === "verify" && args.length === 3),
-    "Expected init, sign, or verify. See RELEASE.md.");
+    "Expected init, init-github, check-policy, sign, or verify. See RELEASE.md.");
   const policy = readJson(file, 8192);
   policyKey(policy);
   const exePath = resolve(second);

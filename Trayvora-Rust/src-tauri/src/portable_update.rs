@@ -34,9 +34,10 @@ struct Envelope {
     signature: String,
 }
 /// Consumed only in native Rust. Never accept trust key/origin from the manifest itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    pub github_repository: Option<String>,
     pub manifest_url: String,
     pub approved_origin: String,
     pub public_key: String,
@@ -143,8 +144,37 @@ fn approved(text: &str, policy: &Policy) -> Result<reqwest::Url, String> {
     }
     Ok(url)
 }
+fn github_base(repository: &str) -> Result<String, String> {
+    let (owner, repo) = repository
+        .split_once('/')
+        .ok_or("Invalid GitHub repository.")?;
+    if !(1..=39).contains(&owner.len())
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || !(1..=100).contains(&repo.len())
+        || matches!(repo, "." | "..")
+        || !repo
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        return Err("Invalid GitHub repository.".into());
+    }
+    Ok(format!("https://github.com/{repository}/releases/download"))
+}
+
 fn key(policy: &Policy) -> Result<VerifyingKey, String> {
     approved(&policy.manifest_url, policy)?;
+    if let Some(repo) = &policy.github_repository {
+        let base = github_base(repo)?;
+        if policy.approved_origin != "https://github.com"
+            || policy.manifest_url != format!("{base}/trayvora-rust-channel/manifest.json")
+        {
+            return Err("Expected the pinned GitHub Releases manifest.".into());
+        }
+    }
     version(&policy.current_version)?;
     let bytes: [u8; 32] = STANDARD
         .decode(&policy.public_key)
@@ -183,6 +213,19 @@ fn verify(envelope: &Envelope, policy: &Policy) -> Result<(), String> {
         return Err("Invalid update SHA-256.".into());
     }
     let asset = approved(&payload.asset_url, policy)?;
+    if let Some(repo) = &policy.github_repository {
+        let base = github_base(repo)?;
+        if payload.asset_url
+            != format!(
+                "{base}/trayvora-rust-v{}/Trayvora-Rust.exe",
+                payload.version
+            )
+        {
+            return Err(
+                "Expected the versioned executable from the pinned GitHub repository.".into(),
+            );
+        }
+    }
     if !asset.path().to_ascii_lowercase().ends_with(".exe") {
         return Err("Only a native portable EXE update is accepted.".into());
     }
@@ -248,6 +291,7 @@ pub fn load_policy(folder: &Path, current_version: &str) -> Result<Option<Policy
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Config {
+        github_repository: Option<String>,
         manifest_url: String,
         approved_origin: String,
         public_key: String,
@@ -255,6 +299,7 @@ pub fn load_policy(folder: &Path, current_version: &str) -> Result<Option<Policy
     let config: Config =
         serde_json::from_slice(&bytes).map_err(|_| "Invalid update channel configuration.")?;
     let policy = Policy {
+        github_repository: config.github_repository,
         manifest_url: config.manifest_url,
         approved_origin: config.approved_origin,
         public_key: config.public_key,
@@ -275,6 +320,8 @@ pub fn validate_manifest(raw: &[u8], policy: &Policy) -> Result<VerifiedUpdate, 
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .https_only(true)
+        .user_agent("Trayvora-Rust-Updater")
+        .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
@@ -298,6 +345,70 @@ fn ensure_live(cancel: &watch::Receiver<bool>) -> Result<(), String> {
         Ok(())
     }
 }
+// The publisher signs only stable URLs. GitHub's expiring CDN URL never enters the
+// manifest, logs, error messages or persisted state. Only one extra GET is allowed.
+fn github_redirect(policy: &Policy, location: &str) -> Result<reqwest::Url, String> {
+    const PREFIX: &str =
+        "https://release-assets.githubusercontent.com/github-production-release-asset/";
+    const REJECT: &str = "Unexpected update redirect.";
+    if policy.github_repository.is_none() || location.len() > 8192 || !location.starts_with(PREFIX)
+    {
+        return Err(REJECT.into());
+    }
+    let url = reqwest::Url::parse(location).map_err(|_| REJECT)?;
+    let (repo_id, asset_id) = url
+        .path()
+        .strip_prefix("/github-production-release-asset/")
+        .and_then(|value| value.split_once('/'))
+        .ok_or(REJECT)?;
+    if url.as_str() != location
+        || url.fragment().is_some()
+        || repo_id.is_empty()
+        || !repo_id.bytes().all(|b| b.is_ascii_digit())
+        || asset_id.is_empty()
+        || !asset_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(REJECT.into());
+    }
+    Ok(url)
+}
+
+// Callers have already verified the policy and the exact release path (including
+// the signature for the EXE). Use a fresh GET without forwarding any headers.
+async fn download(
+    policy: &Policy,
+    url: reqwest::Url,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<reqwest::Response, String> {
+    let client = client()?;
+    let get = |url| client.get(url).send();
+    let mut response = tokio::select! {
+        _ = cancelled(cancel) => return Err("Update cancelled.".into()),
+        result = get(url) => result.map_err(|_| "Could not reach the update server.")?,
+    };
+    if response.status() == reqwest::StatusCode::FOUND {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or("Invalid update redirect.")?;
+        let target = github_redirect(policy, location)?;
+        ensure_live(cancel)?;
+        response = tokio::select! {
+            _ = cancelled(cancel) => return Err("Update cancelled.".into()),
+            result = get(target) => result.map_err(|_| "Could not download the GitHub release asset.")?,
+        };
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "Update download failed (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
+    Ok(response)
+}
 pub async fn check(
     policy: &Policy,
     mut cancel: watch::Receiver<bool>,
@@ -305,13 +416,7 @@ pub async fn check(
     key(policy)?;
     ensure_live(&cancel)?;
     let url = approved(&policy.manifest_url, policy)?;
-    let client = client()?;
-    let mut response = tokio::select! {_ = cancelled(&mut cancel)=>return Err("Update cancelled.".into()),response=client.get(url).send()=>response.map_err(|_|"Could not download the Rust update manifest.")?};
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(
-            "Update manifest server did not return HTTP 200; redirects are not accepted.".into(),
-        );
-    }
+    let mut response = download(policy, url, &mut cancel).await?;
     if response
         .content_length()
         .is_some_and(|length| length > MANIFEST_LIMIT as u64)
@@ -382,13 +487,7 @@ pub async fn stage(
     }
     let payload = &update.envelope.payload;
     let url = approved(&payload.asset_url, policy)?;
-    let client = client()?;
-    let mut response = tokio::select! {_ = cancelled(&mut cancel)=>return Err("Update cancelled.".into()),response=client.get(url).send()=>response.map_err(|_|"Could not download the Rust portable update.")?};
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(
-            "Update asset server did not return HTTP 200; redirects are not accepted.".into(),
-        );
-    }
+    let mut response = download(policy, url, &mut cancel).await?;
     if response
         .content_length()
         .is_some_and(|length| length != payload.size)
@@ -574,6 +673,7 @@ mod tests {
     fn fixture() -> (Policy, Envelope, SigningKey) {
         let signer = SigningKey::from_bytes(&[7; 32]);
         let policy = Policy {
+            github_repository: None,
             manifest_url: "https://updates.example.test/rust/manifest.json".into(),
             approved_origin: "https://updates.example.test".into(),
             public_key: STANDARD.encode(signer.verifying_key().as_bytes()),
@@ -732,6 +832,78 @@ mod tests {
         std::fs::write(&path, [0; 2]).unwrap();
         assert!(verify_staged(&copy, &policy, &path).is_err());
         assert!(verify_staged(&copy, &policy, Path::new("relative.exe")).is_err());
+    }
+    #[test]
+    fn github_release_requires_exact_repository_tag_and_signature() {
+        let (mut policy, mut envelope, signer) = fixture();
+        let base = "https://github.com/example/Trayvora/releases/download";
+        policy.approved_origin = "https://github.com".into();
+        policy.github_repository = Some("example/Trayvora".into());
+        policy.manifest_url = format!("{base}/trayvora-rust-channel/manifest.json");
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({"manifestUrl":policy.manifest_url,"approvedOrigin":policy.approved_origin,"publicKey":policy.public_key,"githubRepository":"example/Trayvora"});
+        std::fs::write(
+            dir.path().join("update-channel.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_policy(dir.path(), "0.1.0").unwrap().unwrap(), policy);
+        let asset = format!("{base}/trayvora-rust-v0.2.0/Trayvora-Rust.exe");
+        envelope.payload.asset_url = asset.clone();
+        assert!(verify(&envelope, &policy).is_err());
+        envelope.signature =
+            STANDARD.encode(signer.sign(&signing_bytes(&envelope.payload)).to_bytes());
+        verify(&envelope, &policy).unwrap();
+        for bad in [
+            asset.replace("example/", "other/"),
+            asset.replace("v0.2.0", "v0.1.0"),
+            asset.replace("Trayvora-Rust.exe", "setup.exe"),
+            asset.replace("Trayvora-Rust.exe", "other/../Trayvora-Rust.exe"),
+            format!("{asset}?token=foo"),
+        ] {
+            envelope.payload.asset_url = bad;
+            envelope.signature =
+                STANDARD.encode(signer.sign(&signing_bytes(&envelope.payload)).to_bytes());
+            assert!(verify(&envelope, &policy).is_err());
+        }
+        policy.manifest_url = policy.manifest_url.replace("example/", "other/");
+        assert!(key(&policy).is_err());
+        for invalid in [
+            "example/..",
+            "example/./app",
+            "bad/path/repo",
+            "bad/repo%2fapp",
+            "bad//repo",
+        ] {
+            assert!(github_base(invalid).is_err());
+        }
+    }
+    #[test]
+    fn only_github_policies_allow_a_release_asset_redirect() {
+        let (mut policy, _, _) = fixture();
+        let target = "https://release-assets.githubusercontent.com/github-production-release-asset/123/ab-cd?sig=example";
+        assert!(github_redirect(&policy, target).is_err());
+        policy.github_repository = Some("example/app".into());
+        policy.approved_origin = "https://github.com".into();
+        policy.manifest_url =
+            "https://github.com/example/app/releases/download/trayvora-rust-channel/manifest.json"
+                .into();
+        assert_eq!(github_redirect(&policy, target).unwrap().as_str(), target);
+        for bad in [
+            target.replace("https:", "http:"),
+            target.replace("https://", "https://user@"),
+            target.replace(".com/", ".com.evil.example/"),
+            target.replace(".com/", ".com:443/"),
+            target.replace(".com/", ".com@evil.example/"),
+            target.replace("/123/", "/../"),
+            target.replace("/123/", "/123/x/"),
+            target.replace("/123/", "/%2f/"),
+            format!("{target}#fragment"),
+            format!("{target}{}", "x".repeat(8192)),
+            policy.manifest_url.clone(),
+        ] {
+            assert!(github_redirect(&policy, &bad).is_err());
+        }
     }
     #[test]
     fn local_policy_is_bounded_strict_and_optional() {

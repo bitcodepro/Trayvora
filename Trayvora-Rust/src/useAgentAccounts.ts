@@ -147,5 +147,42 @@ export function useAgentAccounts(readinessScope: string, activeId: RefObject<str
     }
   }
 
-  return {accounts, accountLogin, checkAccounts, signInAccount, cancelAccountLogin, readinessError};
+  const [signingOut, setSigningOut] = useState<
+    Partial<Record<AccountAgent, boolean>>
+  >({});
+  async function signOutAccount(agent: AccountAgent) {
+    const scope = readinessScopeRef.current;
+    const row = accounts.find((row) => row.agent === agent);
+    const lockKey = scope + agent;
+    if (!row?.routeId || accountLoginLocks.current.has(lockKey)) return;
+    accountLoginLocks.current.add(lockKey);
+    setSigningOut((previous) => ({ ...previous, [agent]: true }));
+    setReadinessError("");
+    try {
+      const result = await invoke<AccountRow>("account_sign_out", {
+        id: activeId.current,
+        agent,
+        routeId: row.routeId,
+      });
+      if (scope === readinessScopeRef.current)
+        setReadiness((previous) =>
+          previous?.scope === scope
+            ? {
+                scope,
+                rows: previous.rows.map((item) =>
+                  item.agent === agent ? result : item,
+                ),
+              }
+            : previous,
+        );
+    } catch (error) {
+      if (scope === readinessScopeRef.current) setReadinessError(String(error));
+    } finally {
+      accountLoginLocks.current.delete(lockKey);
+      setSigningOut((previous) => ({ ...previous, [agent]: false }));
+      if (scope === readinessScopeRef.current)
+        void checkAccounts(agent, true, true);
+    }
+  }
+  return {accounts, signOutAccount, signingOut, accountLogin, checkAccounts, signInAccount, cancelAccountLogin, readinessError};
 }

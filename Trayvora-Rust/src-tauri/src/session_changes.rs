@@ -9,6 +9,7 @@ use crate::{
     AppState, Engine,
 };
 mod disk;
+mod transfer;
 pub(crate) use disk::purge_disk;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1123,6 +1124,32 @@ fn stamp(patch: &Patch) -> String {
     hash.update(patch.after.as_deref().unwrap_or_default().as_bytes());
     format!("{:x}", hash.finalize())
 }
+// The queue drops terminal deliveries whenever another task is enqueued. A
+// completed user post alone is insufficient: failed/cancelled turns can also
+// leave one. Check the replies for the *same* delivery, including relay steps.
+fn finished(session: &Session, id: &str) -> bool {
+    if let Some(entry) = session.queue.iter().find(|entry| entry.id == id) {
+        return entry.status == crate::queue::Status::Complete;
+    }
+    let mut task = false;
+    let mut reply = false;
+    for message in session
+        .messages
+        .iter()
+        .filter(|m| m.delivery_id.as_deref() == Some(id))
+    {
+        match message.role.as_str() {
+            "user" if !task => task = true,
+            "assistant" => reply = true,
+            _ => continue,
+        }
+        if message.status != "complete" || message.error.is_some() {
+            return false;
+        }
+    }
+    task && reply
+}
+
 fn validates(session: &Session, entry: &str) -> bool {
     entry == WORKTREE
         || !entry.is_empty()
@@ -1201,10 +1228,7 @@ pub(crate) async fn session_changes(
             stamp: stamp(patch),
         });
     }
-    let finished = current
-        .queue
-        .iter()
-        .any(|q| q.id == delivery_id && q.status == crate::queue::Status::Complete);
+    let finished = finished(&current, &delivery_id);
     for item in &mut evidence.findings {
         if let Some(file) = evidence.files.iter().find(|file| file.path == item.path) {
             item.revision.clone_from(&file.stamp);
@@ -1357,8 +1381,18 @@ async fn compare_copies(data: &Path, copy: &Path) -> Result<Changes, String> {
 }
 
 /// Only a file explicitly reviewed in the sibling checkout can be transferred.
-/// Nothing is staged. Git verifies context again at the time of application.
+/// Nothing is staged. Git checks context without mutating the original file.
 async fn take_file(data: &Path, copy: &Path, path: &str, revision: &str) -> Result<(), String> {
+    take_file_checked(data, copy, path, revision, || {}).await
+}
+
+async fn take_file_checked(
+    data: &Path,
+    copy: &Path,
+    path: &str,
+    revision: &str,
+    before_commit: impl FnOnce(),
+) -> Result<(), String> {
     let invalid = "Select a regular text file in a verified worktree comparison.";
     if excluded(path)
         || path.contains(['*', '?', '[', ']', '"'])
@@ -1380,9 +1414,10 @@ async fn take_file(data: &Path, copy: &Path, path: &str, revision: &str) -> Resu
         .ok_or(invalid)?
         .0;
     let original = copy.with_file_name(name);
-    if patch.after.is_none() {
-        return Err("File deletion is not transferred. Review it separately.".into());
-    }
+    let after = patch
+        .after
+        .as_deref()
+        .ok_or("File deletion is not transferred. Review it separately.")?;
     let at_start = read(&original, path)?;
     let status = run(
         &original,
@@ -1418,7 +1453,9 @@ async fn take_file(data: &Path, copy: &Path, path: &str, revision: &str) -> Resu
         )
         .await?;
         if Some(as_text(blob)?) != at_start {
-            return Err("The original does not exactly match HEAD. Apply the file manually.".into());
+            return Err(
+                "The original does not exactly match HEAD. Apply the file manually.".into(),
+            );
         }
     }
     // Generate and store the patch locally. Never take patch contents from IPC.
@@ -1426,6 +1463,19 @@ async fn take_file(data: &Path, copy: &Path, path: &str, revision: &str) -> Resu
         .prefix("transfer-")
         .tempdir_in(data)
         .map_err(|_| "Cannot prepare the selected patch.")?;
+    // Reconstruct the delta from the exact original we will guard. This catches
+    // a changed HEAD outside the patch context during the comparison.
+    let checked = make_patch(
+        scratch.path(),
+        path,
+        at_start.clone(),
+        patch.after.clone(),
+        false,
+    )
+    .await?;
+    if checked.raw != patch.raw {
+        return Err("The working copy changed. Review again.".into());
+    }
     let delta = scratch.path().join("selected.diff");
     fs::write(&delta, &patch.raw).map_err(|_| "Cannot prepare the selected patch.")?;
     let delta = display(&delta);
@@ -1444,26 +1494,16 @@ async fn take_file(data: &Path, copy: &Path, path: &str, revision: &str) -> Resu
     )
     .await
     .map_err(|_| "The patch no longer applies cleanly. No files were transferred.")?;
-    if read(&original, path)? != at_start
+    if git_line(&original, &["rev-parse", "HEAD"]).await?
+        != git_line(copy, &["rev-parse", "HEAD"]).await?
         || stale(copy, path, patch)
-        || git_line(&original, &["rev-parse", "HEAD"]).await?
-            != git_line(copy, &["rev-parse", "HEAD"]).await?
     {
         return Err("The working copy changed. Review again.".into());
     }
-    run(
-        &original,
-        &["apply", "--whitespace=nowarn", &only, "--", &delta],
-        8192,
-    )
-    .await
-    .map_err(|_| "Git could not apply this file. Refresh and check for changes.")?;
-    if read(&original, path)? != patch.after {
-        return Err(
-            "Check the original file. Its contents differ from the selected revision.".into(),
-        );
-    }
-    Ok(())
+    // A real git apply can succeed with concurrent changes outside the hunks.
+    // Never ask it to write. Commit only the fully reviewed image.
+    before_commit();
+    transfer::commit(&original, path, at_start.as_deref(), after)
 }
 
 #[tauri::command]
@@ -1704,6 +1744,79 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+    #[test]
+    fn finished_review_survives_queue_pruning_but_not_incomplete_or_failed_turns() {
+        let mut room: Session = serde_json::from_value(serde_json::json!({
+            "id":"test","title":"review","updatedAt":0
+        }))
+        .unwrap();
+        let mut entry =
+            crate::queue::Entry::new("codex".into(), "review".into(), vec![], Default::default())
+                .unwrap();
+        let id = entry.id.clone();
+        let mut user = crate::message("user", "codex", "review".into(), "complete");
+        user.delivery_id = Some(id.clone());
+        let mut reply = crate::message("assistant", "codex", "file.rs:1 check".into(), "complete");
+        reply.delivery_id = Some(id.clone());
+        room.messages = vec![user, reply.clone()];
+        entry.status = crate::queue::Status::Running;
+        room.queue.push(entry);
+        assert!(!finished(&room, &id));
+        room.queue[0].status = crate::queue::Status::Complete;
+        assert!(finished(&room, &id));
+        room.queue.clear();
+        let room = serde_json::from_slice::<Session>(&serde_json::to_vec(&room).unwrap()).unwrap();
+        assert!(finished(&room, &id));
+        assert!(!finished(&room, "different"));
+        let mut room = room;
+        reply.status = "failed".into();
+        room.messages.push(reply);
+        assert!(!finished(&room, &id));
+        room.messages.pop();
+        room.messages[0].error = Some("Stopped".into());
+        assert!(!finished(&room, &id));
+    }
+
+    #[tokio::test]
+    async fn transfer_refuses_an_edit_outside_the_hunk_after_git_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project(&dir.path().join("concurrent")).await;
+        let original = root.join("app.rs");
+        let before = format!("first line\n{}last line\n", "unchanged\n".repeat(20));
+        fs::write(&original, &before).unwrap();
+        run(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-am",
+                "Long file",
+                "--quiet",
+            ],
+            4096,
+        )
+        .await
+        .unwrap();
+        let copy = fs::canonicalize(isolated(&root).await.unwrap()).unwrap();
+        fs::write(
+            copy.join("app.rs"),
+            before.replace("first line", "agent's change"),
+        )
+        .unwrap();
+        let changes = compare_copies(dir.path(), &copy).await.unwrap();
+        let revision = stamp(&changes.patches["app.rs"]);
+        let concurrent = before.replace("last line", "editor's unrelated change");
+        let result = take_file_checked(dir.path(), &copy, "app.rs", &revision, || {
+            fs::write(&original, &concurrent).unwrap();
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(original).unwrap(), concurrent);
+    }
+
     #[test]
     fn recognizes_verification_commands_without_promoting_echo_or_read_operations() {
         assert_eq!(check_label("pnpm test checkout --run"), Some("Tests"));

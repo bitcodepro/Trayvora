@@ -8,7 +8,10 @@ const rules = [
   ["discussWithClaude", "Ask Codex to discuss with Claude"],
 ] as const;
 
-type Options = { enabled: boolean } & Record<(typeof rules)[number][0], string[]>;
+type Options = { enabled: boolean; builtIn: boolean } & Record<
+  (typeof rules)[number][0],
+  string[]
+>;
 
 export default function RoutingPhraseSettings() {
   const [options, setOptions] = useState<Options | null>(null);
@@ -81,9 +84,10 @@ export default function RoutingPhraseSettings() {
     <details className="voice-capture-settings">
       <summary>Routing phrases</summary>
       <p className="subtle">
-        Use phrases such as “обсуди с Клодом” when sending a message from the
-        discussion composer. One phrase per line. An explicitly selected review
-        or discussion takes priority.
+        Use phrases such as “обсуди с Клодом” or “… перешли Клоду” anywhere in
+        a message sent from the discussion composer. One phrase per line. A
+        forwarding phrase is removed from the sent text. An explicitly selected
+        review or discussion takes priority.
       </p>
       {options && (
         <>
@@ -94,6 +98,16 @@ export default function RoutingPhraseSettings() {
               onChange={(event) => update({ enabled: event.target.checked })}
             />
             Recognize routing phrases
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={options.builtIn}
+              disabled={!options.enabled}
+              onChange={(event) => update({ builtIn: event.target.checked })}
+            />
+            Also catch built-in variations (other word forms, “потом/затем/then
+            …”, → Claude, #codex)
           </label>
           {rules.map(([key, label]) => (
             <label key={key}>

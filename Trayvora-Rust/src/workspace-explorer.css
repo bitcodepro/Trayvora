@@ -162,3 +162,33 @@
 .workspace-root-heading:focus-within .workspace-remove {
   opacity: 1;
 }
+.workspace-root-action {
+  padding: 3px 5px;
+  opacity: 0;
+  flex-shrink: 0;
+}
+.workspace-root-heading:hover .workspace-root-action,
+.workspace-root-heading:focus-within .workspace-root-action {
+  opacity: 1;
+}
+.workspace-root-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 8px 6px 24px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace-root-note.is-error {
+  color: var(--red);
+}
+.workspace-root-note span {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-root-note button {
+  padding: 0 4px;
+}

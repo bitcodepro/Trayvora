@@ -247,7 +247,7 @@ pub async fn start_worker(
   let worker=stage.join("worker.exe");copy_new(&current,&worker)?;copy_new(&candidate,&stage.join("candidate.exe"))?;
   // Revalidate the staged COPY, not just its original download path.
   portable_update::verify_staged(&verified,&policy,&stage.join("candidate.exe"))?;
-  let plan=Plan{target:target.clone(),parent_pid:std::process::id(),parent_created:created,nonce:nonce.clone(),old_sha256:digest(&current)?,old_version:env!("CARGO_PKG_VERSION").into(),new_version:verified.manifest().version.clone()};
+  let plan=Plan{target:target.clone(),parent_pid:std::process::id(),parent_created:created,nonce:nonce.clone(),old_sha256:digest(&current)?,old_version:crate::package_check::VERSION.into(),new_version:verified.manifest().version.clone()};
   write_new(&stage.join("manifest.json"),&envelope)?;write_new(&stage.join("plan.json"),&serde_json::to_vec(&plan).map_err(|_|"Could not serialize update plan")?)?;
   use std::os::windows::process::CommandExt;let mut child=Command::new(&worker).arg("--apply-portable-update").arg(stage.join("plan.json")).current_dir(&stage).creation_flags(0x08000000).spawn().map_err(|_|"Could not start updater worker")?;
   let deadline=Instant::now()+Duration::from_secs(120);
@@ -281,7 +281,7 @@ pub fn run_worker(plan_path: &Path) -> Result<(), String> {
         }
         let policy = portable_update::load_policy(
             plan.target.parent().ok_or("Missing app folder")?,
-            env!("CARGO_PKG_VERSION"),
+            crate::package_check::VERSION,
         )?
         .ok_or("Rust update channel is not configured.")?;
         let update = portable_update::validate_manifest(
@@ -289,7 +289,7 @@ pub fn run_worker(plan_path: &Path) -> Result<(), String> {
             &policy,
         )?;
         if update.manifest().version != plan.new_version
-            || plan.old_version != env!("CARGO_PKG_VERSION")
+            || plan.old_version != crate::package_check::VERSION
         {
             return Err("Updater plan version scope mismatch.".into());
         }
@@ -441,7 +441,7 @@ pub fn acknowledge_startup(plan_path: &Path) -> Result<(), String> {
             &policy,
         )?;
         if update.manifest().version != plan.new_version
-            || plan.new_version != env!("CARGO_PKG_VERSION")
+            || plan.new_version != crate::package_check::VERSION
         {
             return Err("Updated binary does not match the signed release version.".into());
         }

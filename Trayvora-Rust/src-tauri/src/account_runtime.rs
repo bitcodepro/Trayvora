@@ -361,7 +361,7 @@ pub(crate) async fn delivery_check(
     let delivery = if agent == "both" {
         delivery
     } else {
-        delivery.with_phrase(|| crate::key_phrases::detect(&engine.data_root, &agent, text.trim()))
+        crate::key_phrases::apply(&engine.data_root, &agent, delivery, &text).0
     };
     let plan = crate::collaboration::plan(&agent, Some(delivery.clone()))?;
     let mut agents = vec![];
@@ -371,25 +371,75 @@ pub(crate) async fn delivery_check(
             agents.push(name)
         }
     }
-    let before = routes(&engine, id.as_deref(), &agents)?;
-    for row in &before {
-        if !row.workspace.is_dir() {
-            return Ok(Some("workspace".into()));
-        }
-        let checked = engine.accounts.row(row, false).await?;
-        if matches!(
-            checked.status.state,
-            AccountState::Unavailable | AccountState::SignInRequired
-        ) {
-            return Ok(Some(format!(
-                "{} · {}",
-                row.label(),
-                checked.status.summary
-            )));
-        }
+    match check_targets(&engine, id.as_deref(), &agents, false).await {
+        Ok(()) => Ok(None),
+        Err(reason) if reason == MISSING_WORKSPACE => Ok(Some("workspace".into())),
+        Err(reason) => Ok(Some(reason)),
     }
-    assert_current(&engine, id.as_deref(), &agents, &before)?;
-    Ok(None)
+}
+
+const MISSING_WORKSPACE: &str = "Choose an existing workspace folder before sending.";
+
+fn require_available(status: &AccountStatus, profile: &str) -> Result<(), String> {
+    match status.state {
+        // A custom local model provider may not expose sign-in status.
+        AccountState::SignedIn | AccountState::Unknown => Ok(()),
+        _ => Err(format!("{profile} · {}", status.summary)),
+    }
+}
+
+/// UI checks may use the short-lived cache. Every scheduled agent, including
+/// resumed queues and handoffs, must refresh its actual route before dispatch.
+pub(crate) async fn check_targets(
+    engine: &Engine,
+    id: Option<&str>,
+    targets: &[&str],
+    force: bool,
+) -> Result<(), String> {
+    let agents = targets
+        .iter()
+        .map(|target| agent(target))
+        .collect::<Result<Vec<_>, _>>()?;
+    let before = routes(engine, id, &agents)?;
+    for row in &before {
+        if let Some(error) = &row.error {
+            return Err(error.clone());
+        }
+        if !row.workspace.is_absolute() || !row.workspace.is_dir() {
+            return Err(MISSING_WORKSPACE.into());
+        }
+        let checked = engine.accounts.row(row, force).await?;
+        require_available(&checked.status, &row.label())?;
+    }
+    assert_current(engine, id, &agents, &before)
+}
+
+#[test]
+fn dispatch_rejects_unavailable_agents_and_in_progress_logins() {
+    for state in [
+        AccountState::Checking,
+        AccountState::SignInRequired,
+        AccountState::Unavailable,
+    ] {
+        let status = AccountStatus {
+            state,
+            summary: "not ready".into(),
+        };
+        assert_eq!(
+            require_available(&status, "test route").unwrap_err(),
+            "test route · not ready"
+        );
+    }
+    for state in [AccountState::Unknown, AccountState::SignedIn] {
+        assert!(require_available(
+            &AccountStatus {
+                state,
+                summary: String::new()
+            },
+            "profile"
+        )
+        .is_ok());
+    }
 }
 
 #[tauri::command]
@@ -497,6 +547,64 @@ pub(crate) async fn begin_account_login(
     Ok(row)
 }
 
+/// Signs the selected CLI profile out after the user confirmed it in the UI.
+#[tauri::command]
+pub(crate) async fn account_sign_out(
+    engine: AppState<'_>,
+    id: Option<String>,
+    agent: String,
+    route_id: String,
+) -> Result<Row, String> {
+    let selected = self::agent(&agent)?;
+    let agents = [selected];
+    let (before, lease) = {
+        let _settings = lock(&engine.route_settings)?;
+        let before = routes(&engine, id.as_deref(), &agents)?;
+        let route = &before[0];
+        if let Some(error) = &route.error {
+            return Err(error.clone());
+        }
+        if engine.accounts.slot(route)?.route_id != route_id {
+            return Err(
+                "The selected account profile changed. Refresh its status before signing out."
+                    .into(),
+            );
+        }
+        let (sender, _stop) = watch::channel(false);
+        {
+            let mut logins = lock(&engine.accounts.logins)?;
+            if logins.contains_key(&route.profile_key) {
+                return Err("Finish or cancel the sign-in for this profile first.".into());
+            }
+            logins.insert(
+                route.profile_key.clone(),
+                Login {
+                    route_id: route_id.clone(),
+                    stop: sender,
+                },
+            );
+        }
+        engine.accounts.invalidate(&route.profile_key);
+        let lease = Lease {
+            accounts: &engine.accounts,
+            profile: route.profile_key.clone(),
+        };
+        (before, lease)
+    };
+    let route = &before[0];
+    let result = account_login::sign_out(
+        selected,
+        route.executable.as_deref(),
+        route.profile.as_deref(),
+        &route.workspace,
+    )
+    .await;
+    drop(lease);
+    result?;
+    assert_current(&engine, id.as_deref(), &agents, &before)?;
+    engine.accounts.row(route, true).await
+}
+
 #[tauri::command]
 pub(crate) fn cancel_account_login(
     engine: AppState<'_>,
@@ -529,6 +637,38 @@ mod tests {
             workspace: "workspace".into(),
             error: None,
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_refresh_does_not_trust_cached_ready_status() {
+        let workspace = tempfile::tempdir().unwrap();
+        let accounts = Accounts::default();
+        let mut target = route("codex", "profile", "interactive");
+        target.workspace = workspace.path().to_owned();
+        target.profile = None;
+        target.executable = Some(
+            workspace
+                .path()
+                .join("absent.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let slot = accounts.slot(&target).unwrap();
+        *slot.cached.lock().await = Some(Cached {
+            checked: Instant::now() - Duration::from_secs(1),
+            epoch: 0,
+            status: AccountStatus {
+                state: AccountState::SignedIn,
+                summary: "cached".into(),
+            },
+        });
+        assert_eq!(
+            accounts.row(&target, false).await.unwrap().status.state,
+            AccountState::SignedIn
+        );
+        let fresh = accounts.row(&target, true).await.unwrap();
+        assert_eq!(fresh.status.state, AccountState::Unavailable);
+        assert!(require_available(&fresh.status, "Codex").is_err());
     }
 
     #[test]

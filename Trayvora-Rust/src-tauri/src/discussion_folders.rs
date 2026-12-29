@@ -31,6 +31,9 @@ pub struct Folder {
     pub name: String,
     pub parent: Option<String>,
     pub collapsed: bool,
+    /// The working folder of every discussion in this folder (and in folders below it without
+    /// their own) that has not chosen one itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -63,6 +66,9 @@ pub(crate) struct VisibleRow {
     depth: usize,
     parent: Option<String>,
     collapsed: bool,
+    /// A folder's own workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 pub(crate) fn search_query(query: &str) -> Result<String, String> {
@@ -172,6 +178,7 @@ pub(crate) fn rows_from_index(
                     depth,
                     parent: container.map(str::to_owned),
                     collapsed: false,
+                    workspace: None,
                 }));
             }
             continue;
@@ -188,6 +195,7 @@ pub(crate) fn rows_from_index(
                 depth: depth - 1,
                 parent: parent(layout, folder.parent.as_deref()).map(str::to_owned),
                 collapsed: folder.collapsed,
+                workspace: folder.workspace.clone(),
             });
             if folder.collapsed && query.is_empty() {
                 continue;
@@ -713,6 +721,36 @@ mod tests {
         assert_eq!(search[2].id, hidden.id);
         assert_eq!(search[2].parent.as_deref(), Some(child.as_str()));
         assert!(search[0].collapsed);
+    }
+
+    #[test]
+    fn the_nearest_folder_workspace_is_inherited_and_survives_a_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("folders.json");
+        let mut tree = FolderTree::default();
+        let outer = tree.add("Outer", None).unwrap();
+        let inner = tree.add("Inner", Some(outer.clone())).unwrap();
+        let room = Uuid::new_v4().to_string();
+        tree.assign(&room, Some(inner.clone())).unwrap();
+        let resolve = |t: &FolderTree, id: &str| effective_workspace(t, id, None).unwrap().path;
+        assert_eq!(resolve(&tree, &room), None);
+        tree.set_workspace(&outer, Some("D:\\outer".into()))
+            .unwrap();
+        assert_eq!(resolve(&tree, &room).as_deref(), Some("D:\\outer"));
+        tree.set_workspace(&inner, Some("D:\\inner".into()))
+            .unwrap();
+        assert_eq!(resolve(&tree, &room).as_deref(), Some("D:\\inner"));
+        assert_eq!(resolve(&tree, "not-in-a-folder"), None);
+        // Removing the inner folder moves the discussion up, to the outer workspace.
+        let mut removed = tree.clone();
+        removed.remove_only(&inner).unwrap();
+        assert_eq!(resolve(&removed, &room).as_deref(), Some("D:\\outer"));
+        save(&path, &tree).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.folders[&inner].workspace.as_deref(),
+            Some("D:\\inner")
+        );
     }
 
     #[test]

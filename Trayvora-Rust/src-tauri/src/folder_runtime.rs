@@ -78,7 +78,11 @@ pub(crate) async fn discussion_rows(
             }
         }
         // An unavailable index must never hide discussions.
-        let sessions = engine.store.list_sessions()?;
+        let sessions = if query.is_empty() {
+            engine.store.discussion_index()?
+        } else {
+            engine.store.list_sessions()?
+        };
         let layout = tree(&engine)?;
         Ok(discussion_folders::visible_rows(&layout, sessions, &query))
     })
@@ -91,40 +95,9 @@ pub(crate) async fn discussion_rows(
 #[tauri::command]
 pub(crate) async fn discussion_index(engine: AppState<'_>) -> Result<Vec<Session>, String> {
     let engine = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut rows = engine.store.list_sessions()?;
-        engine.store.warm_search.call_once(|| {
-            let engine = engine.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = engine.store.search_rows("");
-            });
-        });
-        for session in &mut rows {
-            session.messages.retain(|m| {
-                m.decision
-                    .as_ref()
-                    .is_some_and(|d| d.resolution_post_id.is_none())
-            });
-            for m in &mut session.messages {
-                m.content.clear();
-                m.activity.clear();
-                m.activity_details.clear();
-            }
-            session.queue.retain(|entry| {
-                matches!(
-                    entry.status,
-                    crate::queue::Status::NotSent | crate::queue::Status::Unconfirmed
-                ) || entry.pending_handoff.is_some()
-            });
-            session.draft = None;
-            session.shared_brief = None;
-            session.last_visit = None;
-            session.review_marks.clear();
-        }
-        Ok(rows)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || engine.store.discussion_index())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 struct OrganizerImport<'a>(&'a Engine);

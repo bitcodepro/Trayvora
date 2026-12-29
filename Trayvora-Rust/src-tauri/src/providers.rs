@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -15,6 +15,97 @@ pub struct ProviderRequest {
     pub prompt: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Image files passed to `codex exec --image`. Not sent over IPC.
+    #[serde(skip)]
+    pub images: Vec<std::path::PathBuf>,
+}
+
+/// Config overrides for Trayvora's own `codex exec` runs (C# CodexSession and AppServerConnection).
+/// Login options are left to the CLI profile, which Trayvora uses for authentication.
+const EXEC_CONFIG: [&str; 3] = [
+    "web_search=\"disabled\"",
+    "approval_policy=\"never\"",
+    "model_provider=\"openai\"",
+];
+
+/// Codex features turned off for Trayvora's own Codex runs (C# CodexSession.DisabledFeatures).
+/// Without `shell_tool` Codex cannot open files by path, so everything it must read is put into
+/// the prompt ([`exec_prompt`]). Linked Codex Desktop chats keep their own features.
+pub const DISABLED_FEATURES: [&str; 14] = [
+    "shell_tool",
+    "unified_exec",
+    "hooks",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "computer_use",
+    "browser_use",
+    "in_app_browser",
+    "multi_agent",
+    "multi_agent_v2",
+    "goals",
+    "code_mode",
+    "memories",
+];
+
+/// Arguments after the executable. The run is read-only: Codex may inspect the workspace and
+/// attached files, but it cannot change them and never waits for an approval.
+fn exec_args(request: &ProviderRequest) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["exec".into(), "--sandbox".into(), "read-only".into()];
+    for value in EXEC_CONFIG {
+        args.push("-c".into());
+        args.push(value.into());
+    }
+    for feature in DISABLED_FEATURES {
+        args.push("--disable".into());
+        args.push(feature.into());
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .filter(|effort| crate::codex_desktop::CODEX_EFFORTS.contains(effort))
+    {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort=\"{effort}\"").into());
+    }
+    for image in &request.images {
+        // `--image` accepts several comma-separated values; the `=` form binds exactly one path.
+        let mut arg = std::ffi::OsString::from("--image=");
+        arg.push(image);
+        args.push(arg);
+    }
+    if let Some(id) = &request.session_id {
+        args.push("resume".into());
+        args.push(id.into());
+    }
+    args.push("--json".into());
+    if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    args.push("-".into());
+    args
+}
+
+/// The one prompt `codex exec` reads: the message, then each attached text file in full within
+/// the 4,000,000-character budget (C# CodexSession.AttachmentInput). Trayvora's own Codex has no
+/// shell to open a file by its path. Images go through `--image` instead.
+pub fn exec_prompt(message: &str, files: &[crate::codex_desktop::TurnAttachment]) -> String {
+    let texts: Vec<_> = files.iter().filter(|file| !file.image).cloned().collect();
+    let mut prompt = message.to_owned();
+    for item in crate::codex_desktop::attachment_input(&texts) {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            prompt.push_str("\n\n");
+            prompt.push_str(text);
+        }
+    }
+    prompt
+}
+
+/// Image paths that `codex exec --image` can take unambiguously.
+pub fn exec_image(path: &std::path::Path) -> bool {
+    path.is_absolute() && !path.to_string_lossy().contains(',')
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,24 +205,27 @@ pub async fn run(
         }
         command.current_dir(workspace);
     }
-    command.arg("exec");
     if isolated {
         if request.session_id.is_some() {
             return Err("An isolated review cannot resume an existing Codex chat.".into());
         }
+        command.arg("exec");
         review_flags(&mut command);
+        command.arg("--json");
+        if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
+            command.args(["--model", model]);
+        }
+        if let Some(effort) = request
+            .effort
+            .as_deref()
+            .filter(|effort| crate::codex_desktop::CODEX_EFFORTS.contains(effort))
+        {
+            command.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+        }
+        command.arg("-");
+    } else {
+        command.args(exec_args(&request));
     }
-    if let Some(id) = &request.session_id {
-        command.args(["resume", id]);
-    }
-    command.arg("--json");
-    if let Some(model) = request.model.as_deref().filter(|s| !s.is_empty()) {
-        command.args(["--model", model]);
-    }
-    if let Some(effort) = request.effort.as_deref() {
-        command.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
-    }
-    command.arg("-");
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -169,7 +263,10 @@ pub async fn run(
         stdin.write_all(request.prompt.as_bytes()).await?;
         stdin.shutdown().await
     });
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::codex_desktop::JsonLineReader::new(
+        BufReader::new(stdout),
+        crate::codex_desktop::MAX_PROTOCOL_LINE,
+    );
     let mut session_id = request.session_id;
     let mut text = String::new();
     let mut cancelled = *stop.borrow();
@@ -183,7 +280,18 @@ pub async fn run(
                 if changed.is_err() || *stop.borrow() { cancelled = true; }
             }
             line = lines.next_line() => {
-                let Some(line) = line.map_err(|e| e.to_string())? else { break };
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    // An unfinished last line carries no complete event; the exit status decides.
+                    Err(crate::codex_desktop::LineError::Truncated) => break,
+                    Err(error) => {
+                        terminate(&mut child).await;
+                        errors.abort();
+                        writer.abort();
+                        return Err(error.to_string());
+                    }
+                };
                 let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(id) = value.get("session_id").or_else(|| value.get("thread_id")).and_then(Value::as_str) {
                     session_id = Some(id.to_owned());
@@ -310,20 +418,37 @@ pub fn native_codex(configured: Option<&str>) -> Result<std::path::PathBuf, Stri
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .unwrap_or("codex");
-    let command = cli_command(configured, false)?;
-    if command.as_std().get_args().next().is_some() {
-        return Err("Select the native codex.exe in Settings to connect to Codex Desktop.".into());
-    }
-    Ok(std::path::PathBuf::from(command.as_std().get_program()))
+    native_candidate(cli_candidates(configured, false))
+        .ok_or_else(|| "Select the native codex.exe in Settings to connect to Codex.".into())
 }
 
-pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, String> {
+// App Server must run directly. Never stop at npm's launcher if a native
+// installation follows it on PATH or in a bundled app.
+fn native_candidate(candidates: Vec<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    candidates.into_iter().find(|path| {
+        let extension = path.extension().and_then(|name| name.to_str());
+        let native = extension.is_some_and(|name| name.eq_ignore_ascii_case("exe"))
+            || (!cfg!(windows) && extension.is_none());
+        native && path.is_absolute() && path.is_file()
+    })
+}
+
+fn cli_candidates(executable: &str, claude: bool) -> Vec<std::path::PathBuf> {
     use std::path::{Path, PathBuf};
     let specified = Path::new(executable);
     let mut candidates = Vec::new();
     if specified.is_absolute() {
         candidates.push(specified.to_path_buf());
     } else {
+        // As in Trayvora Classic, VOICEAGENT_CODEX_EXE names codex.exe ahead of PATH.
+        if !claude {
+            if let Some(configured) = std::env::var_os("VOICEAGENT_CODEX_EXE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                candidates.push(configured);
+            }
+        }
         if let Some(path) = std::env::var_os("PATH") {
             for directory in std::env::split_paths(&path).filter(|entry| entry.is_absolute()) {
                 candidates.push(directory.join(executable));
@@ -335,14 +460,33 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
             }
         }
         if let Some(home) = std::env::var_os("USERPROFILE") {
-            candidates.push(PathBuf::from(home).join(".local/bin").join(if claude {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".local/bin").join(if claude {
                 "claude.exe"
             } else {
                 "codex.exe"
             }));
+            if claude && home.is_absolute() {
+                // Claude Desktop bundles Claude Code under its own app data folder.
+                candidates.extend(desktop_bundled_claude(
+                    &home.join("AppData").join("Local").join("Claude-Data"),
+                ));
+            }
+            if !claude && home.is_absolute() {
+                // Like Trayvora Classic: the Codex app's own codex.exe, then the VS Code extension's.
+                candidates.extend(codex_app_executables(installed_codex_apps()));
+                candidates.extend(vscode_codex_executables(
+                    &home.join(".vscode").join("extensions"),
+                ));
+            }
         }
     }
-    for candidate in candidates {
+    candidates
+}
+
+pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, String> {
+    use std::path::Path;
+    for candidate in cli_candidates(executable, claude) {
         if !candidate.is_file() {
             continue;
         }
@@ -363,17 +507,174 @@ pub(crate) fn cli_command(executable: &str, claude: bool) -> Result<Command, Str
             }
             let mut command = Command::new("node");
             command.arg(script);
+            crate::codex_desktop::harden_child_env(&mut command);
             return Ok(command);
         }
         if extension.eq_ignore_ascii_case("bat") {
             continue;
         }
-        return Ok(Command::new(candidate));
+        let mut command = Command::new(candidate);
+        crate::codex_desktop::harden_child_env(&mut command);
+        return Ok(command);
     }
     Err(format!(
         "Could not find {}. Set its executable path in Settings.",
         if claude { "Claude Code" } else { "Codex" }
     ))
+}
+
+fn bundled_version(name: &str) -> Option<Vec<u32>> {
+    let parts = name
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (2..=4).contains(&parts.len()).then_some(parts)
+}
+
+/// Claude Code copies bundled with Claude Desktop:
+/// `Claude-Data\<package>\claude-code\<version>\<build>\claude.exe`, newest version first.
+pub(crate) fn desktop_bundled_claude(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let folders = |path: &std::path::Path| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    let mut versions = folders(root)
+        .into_iter()
+        .map(|package| package.join("claude-code"))
+        .filter(|folder| folder.is_dir())
+        .flat_map(|folder| folders(&folder))
+        .filter_map(|folder| {
+            let version = bundled_version(folder.file_name()?.to_str()?)?;
+            Some((version, folder))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .flat_map(|(_, folder)| {
+            let mut builds = folders(&folder);
+            builds.sort();
+            builds
+        })
+        .map(|build| build.join("claude.exe"))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// codex.exe inside installed Codex app packages (`OpenAI.Codex_<version>_…`), newest first.
+fn codex_app_executables(packages: Vec<(String, std::path::PathBuf)>) -> Vec<std::path::PathBuf> {
+    let mut versions = packages
+        .into_iter()
+        .filter_map(|(name, folder)| {
+            let version = bundled_version(name.split('_').nth(1)?)?;
+            Some((version, folder))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .map(|(_, folder)| folder.join("app").join("resources").join("codex.exe"))
+        .collect()
+}
+
+/// codex.exe bundled with the Codex extension for VS Code (`openai.chatgpt-<version>-…`), newest
+/// first.
+fn vscode_codex_executables(extensions: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut versions = std::fs::read_dir(extensions)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = name
+                .strip_prefix("openai.chatgpt-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(bundled_version)?;
+            Some((version, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .map(|(_, folder)| folder.join("bin").join("windows-x86_64").join("codex.exe"))
+        .collect()
+}
+
+/// Installed Codex app packages and their folders, from the current user's package repository
+/// (C# PortableEnvironment.CodexAppCandidates).
+#[cfg(windows)]
+fn installed_codex_apps() -> Vec<(String, std::path::PathBuf)> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        RRF_RT_REG_SZ,
+    };
+    const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut key: HKEY = null_mut();
+    let path = wide(PACKAGES);
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return Vec::new();
+    }
+    let value = wide("PackageRootFolder");
+    let mut packages = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 512];
+        let mut length = name.len() as u32;
+        let listed = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                name.as_mut_ptr(),
+                &mut length,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if listed != 0 {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name[..length as usize]);
+        if !name.to_ascii_lowercase().starts_with("openai.codex_") {
+            continue;
+        }
+        let mut folder = [0u16; 1024];
+        let mut bytes = std::mem::size_of_val(&folder) as u32;
+        let subkey = wide(&name);
+        let read = unsafe {
+            RegGetValueW(
+                key,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                folder.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if read == 0 {
+            let size = (bytes as usize / 2).saturating_sub(1);
+            packages.push((
+                name,
+                std::path::PathBuf::from(String::from_utf16_lossy(&folder[..size])),
+            ));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    packages
+}
+
+#[cfg(not(windows))]
+fn installed_codex_apps() -> Vec<(String, std::path::PathBuf)> {
+    Vec::new()
 }
 
 fn completed_codex_message(value: &Value) -> Option<&str> {
@@ -393,6 +694,66 @@ pub(crate) fn provider_failed(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_search_skips_npm_wrappers_even_if_they_are_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let shim = folder.path().join("codex.cmd");
+        let script = folder.path().join("codex.ps1");
+        let exe = folder.path().join("codex.EXE");
+        for path in [&shim, &script, &exe] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let mut candidates = vec![shim, script, folder.path().join("absent.exe")];
+        assert!(native_candidate(candidates.clone()).is_none());
+        candidates.push(exe.clone());
+        assert_eq!(native_candidate(candidates), Some(exe));
+    }
+
+    #[test]
+    fn finds_codex_in_the_codex_app_and_the_vs_code_extension_newest_first() {
+        let apps = super::codex_app_executables(vec![
+            ("OpenAI.Codex_26.1111.5.0_x64__abc".into(), "old".into()),
+            ("OpenAI.Codex_26.1209.2770.0_x64__abc".into(), "new".into()),
+            ("OpenAI.Codex_broken".into(), "broken".into()),
+        ]);
+        let resources = std::path::Path::new("app")
+            .join("resources")
+            .join("codex.exe");
+        assert_eq!(
+            apps,
+            vec![
+                std::path::Path::new("new").join(&resources),
+                std::path::Path::new("old").join(&resources)
+            ]
+        );
+        let extensions = tempfile::tempdir().unwrap();
+        for name in [
+            "openai.chatgpt-26.1106.51428-win32-x64",
+            "openai.chatgpt-26.212.1-win32-x64",
+            "openai.chatgpt-latest",
+            "other.extension-99.0.0",
+        ] {
+            std::fs::create_dir(extensions.path().join(name)).unwrap();
+        }
+        let found = super::vscode_codex_executables(extensions.path());
+        let bundled = std::path::Path::new("bin")
+            .join("windows-x86_64")
+            .join("codex.exe");
+        assert_eq!(
+            found,
+            vec![
+                extensions
+                    .path()
+                    .join("openai.chatgpt-26.1106.51428-win32-x64")
+                    .join(&bundled),
+                extensions
+                    .path()
+                    .join("openai.chatgpt-26.212.1-win32-x64")
+                    .join(&bundled)
+            ]
+        );
+    }
+
     use super::*;
     use serde_json::json;
     #[test]
@@ -416,6 +777,38 @@ mod tests {
             &json!({"type":"result","is_error":false,"result":"Done"})
         ));
     }
+    #[test]
+    fn desktop_bundled_claude_prefers_the_newest_numeric_version() {
+        let root = tempfile::tempdir().unwrap();
+        let place = |package: &str, version: &str, build: &str| {
+            let folder = root
+                .path()
+                .join(package)
+                .join("claude-code")
+                .join(version)
+                .join(build);
+            std::fs::create_dir_all(&folder).unwrap();
+            // Placeholder file only; it is never started.
+            std::fs::write(folder.join("claude.exe"), b"").unwrap();
+            folder.join("claude.exe")
+        };
+        let old = place("package-a", "2.9.1", "build");
+        let newest = place("package-b", "2.10.0", "build");
+        place("package-a", "latest", "build");
+        std::fs::create_dir_all(
+            root.path()
+                .join("package-c")
+                .join("claude-code")
+                .join("3.0.0")
+                .join("empty"),
+        )
+        .unwrap();
+        assert_eq!(desktop_bundled_claude(root.path()), vec![newest, old]);
+        assert!(desktop_bundled_claude(&root.path().join("missing")).is_empty());
+        assert_eq!(bundled_version("1.2.3.4"), Some(vec![1, 2, 3, 4]));
+        assert_eq!(bundled_version("1"), None);
+        assert_eq!(bundled_version("1.2-beta"), None);
+    }
     #[tokio::test]
     async fn stopped_request_never_starts_a_process() {
         let (_sender, receiver) = watch::channel(true);
@@ -428,6 +821,7 @@ mod tests {
                 prompt: "hello".into(),
                 model: None,
                 effort: None,
+                images: vec![],
             },
             false,
             receiver,
@@ -437,6 +831,157 @@ mod tests {
         .unwrap();
         assert!(result.cancelled);
         assert_eq!(result.session_id.as_deref(), Some("existing"));
+    }
+
+    fn request(session: Option<&str>, images: Vec<std::path::PathBuf>) -> ProviderRequest {
+        ProviderRequest {
+            provider: "codex".into(),
+            executable: None,
+            workspace: None,
+            session_id: session.map(str::to_owned),
+            prompt: "hello".into(),
+            model: Some("gpt-test".into()),
+            effort: None,
+            images,
+        }
+    }
+
+    fn strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
+        args.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn exec_runs_read_only_with_trayvora_config_and_images() {
+        let image = std::env::temp_dir().join("shot.png");
+        let args = strings(exec_args(&request(None, vec![image.clone()])));
+        let mut expected = vec![
+            "exec".to_owned(),
+            "--sandbox".into(),
+            "read-only".into(),
+            "-c".into(),
+            "web_search=\"disabled\"".into(),
+            "-c".into(),
+            "approval_policy=\"never\"".into(),
+            "-c".into(),
+            "model_provider=\"openai\"".into(),
+        ];
+        for feature in DISABLED_FEATURES {
+            expected.extend(["--disable".to_owned(), feature.to_owned()]);
+        }
+        expected.extend([
+            format!("--image={}", image.display()),
+            "--json".into(),
+            "--model".into(),
+            "gpt-test".into(),
+            "-".into(),
+        ]);
+        assert_eq!(args, expected);
+        let resumed = strings(exec_args(&request(Some("thread-1"), vec![])));
+        let resume = resumed.iter().position(|arg| arg == "resume").unwrap();
+        assert_eq!(resumed[resume + 1], "thread-1");
+        // Options of `exec` precede the `resume` subcommand; the prompt is read from stdin.
+        assert!(resumed.iter().position(|arg| arg == "--sandbox").unwrap() < resume);
+        assert_eq!(resumed.last().map(String::as_str), Some("-"));
+        assert!(exec_image(&image));
+        assert!(!exec_image(std::path::Path::new("relative.png")));
+        assert!(!exec_image(&std::env::temp_dir().join("a,b.png")));
+    }
+
+    #[test]
+    fn exec_passes_the_chosen_codex_reasoning_effort_as_config() {
+        let mut chosen = request(Some("thread-1"), vec![]);
+        chosen.effort = Some("high".into());
+        let args = strings(exec_args(&chosen));
+        let config = args
+            .iter()
+            .position(|arg| arg == "model_reasoning_effort=\"high\"")
+            .unwrap();
+        assert_eq!(args[config - 1], "-c");
+        assert!(config < args.iter().position(|arg| arg == "resume").unwrap());
+        chosen.effort = Some("extreme\"".into());
+        assert!(!strings(exec_args(&chosen))
+            .iter()
+            .any(|arg| arg.starts_with("model_reasoning_effort")));
+    }
+
+    #[test]
+    fn exec_disables_every_codex_feature_trayvora_turns_off() {
+        // The same list as C# CodexSession.DisabledFeatures.
+        let expected = [
+            "shell_tool",
+            "unified_exec",
+            "hooks",
+            "apps",
+            "plugins",
+            "remote_plugin",
+            "computer_use",
+            "browser_use",
+            "in_app_browser",
+            "multi_agent",
+            "multi_agent_v2",
+            "goals",
+            "code_mode",
+            "memories",
+        ];
+        assert_eq!(DISABLED_FEATURES, expected);
+        for session in [None, Some("thread-1")] {
+            let args = strings(exec_args(&request(session, vec![])));
+            for feature in expected {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == "--disable" && pair[1] == feature),
+                    "{feature}"
+                );
+            }
+            let resume = args.iter().position(|arg| arg == "resume");
+            let last_disable = args.iter().rposition(|arg| arg == "--disable").unwrap();
+            assert!(resume.is_none_or(|resume| last_disable < resume));
+        }
+    }
+
+    #[test]
+    fn exec_prompt_includes_text_files_whole_and_leaves_images_to_image_arguments() {
+        let folder = tempfile::tempdir().unwrap();
+        let notes = folder.path().join("notes.txt");
+        std::fs::write(&notes, "First line\nLAST LINE").unwrap();
+        let image = folder.path().join("shot.png");
+        std::fs::write(&image, b"\x89PNG").unwrap();
+        let files = [
+            crate::codex_desktop::TurnAttachment {
+                name: "notes.txt".into(),
+                path: notes,
+                image: false,
+            },
+            crate::codex_desktop::TurnAttachment {
+                name: "shot.png".into(),
+                path: image,
+                image: true,
+            },
+        ];
+        let prompt = exec_prompt("Check this", &files);
+        assert!(prompt.starts_with("Check this\n\nAttached file notes.txt (full content"));
+        assert!(prompt.ends_with("First line\nLAST LINE"));
+        assert!(!prompt.contains("shot.png"));
+        assert_eq!(exec_prompt("Plain", &[]), "Plain");
+    }
+
+    #[test]
+    fn cli_children_do_not_inherit_api_credentials() {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("codex.exe");
+        std::fs::write(&executable, b"fixture").unwrap();
+        let command = cli_command(executable.to_str().unwrap(), false).unwrap();
+        let removed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in crate::codex_desktop::REMOVED_CHILD_ENV {
+            assert!(removed.iter().any(|entry| entry == name), "{name}");
+        }
     }
 }
 

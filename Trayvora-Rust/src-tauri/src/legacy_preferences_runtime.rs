@@ -1,5 +1,6 @@
 use crate::{
-    audio_playback, configured_shortcuts, hotkeys, legacy_appearance, legacy_preferences, lock,
+    audio_playback, configured_shortcuts, hotkeys, legacy_appearance, legacy_links,
+    legacy_preferences, legacy_shell, lock,
     mcp, secret, voice_preferences, AppState,
 };
 use serde::Serialize;
@@ -70,22 +71,15 @@ fn merge_playback(
     if let Some(voice) = &playback.openai_voice {
         stored["openaiVoice"] = json!(voice);
     }
-    let cloud = stored["speechBackend"] == "openai";
-    let rate = if cloud {
-        playback.openai_speed.and_then(|speed| {
-            let step = ((speed - 1.0) / 0.075).round() as i32;
-            if (-10..=10).contains(&step) && (1.0 + step as f32 * 0.075 - speed).abs() < 0.001 {
-                Some(step)
-            } else {
-                warnings.push(
-                    "The legacy OpenAI speed has no exact match. The current rate was kept.".into(),
-                );
-                None
-            }
-        })
-    } else {
-        playback.windows_rate
-    };
+    if let Some(speed) = playback
+        .openai_speed
+        .filter(|speed| speed.is_finite() && (0.25..=4.0).contains(speed))
+    {
+        stored["openaiSpeed"] = json!(speed);
+    }
+    // The OpenAI speed is its own setting now; the shared rate is the Windows voice rate.
+    let _ = warnings;
+    let rate = playback.windows_rate;
     if let Some(rate) = rate {
         stored["speechRate"] = json!(rate);
     }
@@ -200,6 +194,12 @@ pub(crate) async fn import_legacy_preferences(
         if appearance.is_some() {
             imported.push("appearance");
         }
+        let mut shell = legacy_shell::load(&directory)?;
+        imported.extend(shell.labels());
+        plan.warnings.append(&mut shell.warnings);
+        let mut links = legacy_links::load(&directory);
+        imported.extend(links.labels());
+        plan.warnings.append(&mut links.warnings);
         if imported.is_empty() {
             return Err(plan
                 .warnings
@@ -215,7 +215,11 @@ pub(crate) async fn import_legacy_preferences(
             .map(|legacy| configured_shortcuts(&engine).map(|current| legacy.merge(current)))
             .transpose()?;
         if let Some(shortcuts) = &shortcuts {
-            active_shortcuts.apply(&app, hotkeys::Shortcuts::parse(shortcuts)?)?;
+            active_shortcuts.apply(
+                &mut hotkeys::AppRegistrar(&app),
+                hotkeys::Shortcuts::parse(shortcuts)?,
+                true,
+            )?;
         }
 
         let volume = plan.playback.as_ref().and_then(|playback| playback.volume);
@@ -235,6 +239,8 @@ pub(crate) async fn import_legacy_preferences(
                 if let Some(appearance) = &appearance {
                     stored = merge_appearance(stored, appearance)?;
                 }
+                stored = shell.merge_settings(stored);
+                stored = links.merge_settings(stored);
                 if let Some(shortcuts) = &shortcuts {
                     stored["shortcuts"] =
                         serde_json::to_value(shortcuts).map_err(|e| e.to_string())?;
@@ -243,13 +249,30 @@ pub(crate) async fn import_legacy_preferences(
             })
         });
         if let Err(error) = save {
-            if shortcuts.is_some() && active_shortcuts.apply(&app, previous_shortcuts).is_err() {
+            if shortcuts.is_some()
+                && active_shortcuts
+                    .apply(&mut hotkeys::AppRegistrar(&app), previous_shortcuts, true)
+                    .is_err()
+            {
                 return Err(format!(
                     "{error} The earlier shortcut registrations could not all be restored."
                 ));
             }
             return Err(error);
         }
+        if let Err(error) = shell.apply_files(&engine.data_root) {
+            shell.warnings.push(error);
+        }
+        plan.warnings.append(&mut shell.warnings);
+        match links.apply(&engine.store, &engine.data_root) {
+            Ok(created) => {
+                for session in &created {
+                    crate::publish_session(&app, session);
+                }
+            }
+            Err(error) => links.warnings.push(error),
+        }
+        plan.warnings.append(&mut links.warnings);
         if needs_key && !secret::configured(&engine.data_root) {
             plan.warnings.push(
                 "Add an OpenAI API key here to use the imported OpenAI audio settings.".into(),

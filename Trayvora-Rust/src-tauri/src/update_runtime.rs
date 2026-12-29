@@ -8,7 +8,7 @@ use std::{
 use tauri::{AppHandle, Emitter, WebviewWindow};
 use tokio::sync::watch;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = crate::package_check::VERSION;
 const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ struct Operation {
 }
 
 struct Available {
+    policy: update::Policy,
     update: update::VerifiedUpdate,
     checked: Instant,
 }
@@ -122,13 +123,15 @@ pub(crate) async fn check_portable_update(
         }
         operation(&mut state)?
     };
-    let result = update::check(&policy.expect("policy was checked"), cancel).await;
+    let policy = policy.expect("policy was checked");
+    let result = update::check(&policy, cancel).await;
     let mut state = lock(&engine.updates.state)?;
     state.operation = None;
     match result {
         Ok(update) => {
             let result = info("available", Some(update.manifest()));
             state.available = Some(Available {
+                policy,
                 update,
                 checked: Instant::now(),
             });
@@ -187,10 +190,11 @@ pub(crate) async fn apply_portable_update(
             .available
             .as_ref()
             .filter(|found| found.checked.elapsed() <= TTL)
-            .ok_or("Check for updates before downloading.")?
-            .update
-            .clone();
-        (available, operation(&mut state)?)
+            .ok_or("Check for updates before downloading.")?;
+        if available.policy != policy {
+            return Err("The update channel changed. Check for updates again.".into());
+        }
+        (available.update.clone(), operation(&mut state)?)
     };
     let result = async {
         let staging = tempfile::Builder::new()
@@ -222,10 +226,7 @@ pub(crate) async fn apply_portable_update(
         .map_err(|error| error.to_string())??;
         let fresh =
             update::load_policy(folder, VERSION)?.ok_or("The update channel was removed.")?;
-        if fresh.approved_origin != policy.approved_origin
-            || fresh.public_key != policy.public_key
-            || fresh.manifest_url != policy.manifest_url
-        {
+        if fresh != policy {
             return Err("The update channel changed. Check for updates again.".into());
         }
         require_idle(&engine)?;

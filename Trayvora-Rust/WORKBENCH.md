@@ -45,3 +45,9 @@ Rust validates routes and persists delivery checkpoints. React renders the focus
 ## Verification boundaries
 
 An isolated CLI fixture verifies launch arguments, the working directory and the order of handoffs without sending user content to a remote service. Provider availability, account quotas, supported reasoning levels and tool permissions require separate checks with real accounts. The comparison view pairs replies by delivery ID. It does not inspect other discussions or synthesize an answer.
+
+## History and recovery
+
+An idle discussion opens from a compact `.sidebar` index. Trayvora rebuilds missing or stale metadata one discussion at a time, so the first launch after an upgrade can take longer. Full-text indexing starts on the first search. During streaming, Trayvora writes incremental checkpoints to a `.stream` journal and commits them to the session snapshot on save. Keep the journal with the session when recovering files manually.
+
+A message held because of a retired route requires an explicit choice of recipient. If a live correction was delivered but history could not be saved, check the linked chat before sending it again.

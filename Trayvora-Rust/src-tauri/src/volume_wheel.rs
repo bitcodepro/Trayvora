@@ -1,23 +1,91 @@
 #[cfg(windows)]
 mod native {
-    use std::sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-        OnceLock,
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicI32, Ordering},
+            mpsc::{self, SyncSender, TrySendError},
+            OnceLock,
+        },
+        thread::JoinHandle,
+        time::Duration,
     };
     use tauri::{AppHandle, Emitter, Manager};
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
     };
 
-    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static ENABLED: AtomicBool = AtomicBool::new(true);
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
     static DELTA: AtomicI32 = AtomicI32::new(0);
     static SENDER: OnceLock<SyncSender<i32>> = OnceLock::new();
+    static HOOK: OnceLock<Hook> = OnceLock::new();
 
     pub fn set_enabled(value: bool) {
         ENABLED.store(value, Ordering::Relaxed);
+    }
+
+    /// Whether the system-wide Alt+wheel hook is installed.
+    pub fn available() -> bool {
+        AVAILABLE.load(Ordering::Relaxed)
+    }
+
+    /// A low-level mouse hook on its own thread with its own message loop, so mouse input elsewhere
+    /// in Windows never waits for Trayvora (C# WindowsVolumeWheel).
+    pub(crate) struct Hook {
+        thread_id: u32,
+        registered: bool,
+        worker: std::sync::Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Hook {
+        pub(crate) fn spawn() -> Self {
+            let (ready, wait) = mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || unsafe {
+                let hook = SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(wheel),
+                    GetModuleHandleW(std::ptr::null()),
+                    0,
+                );
+                let mut message = MSG::default();
+                // Create the thread's message queue before announcing the thread ID.
+                PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                let _ = ready.send((GetCurrentThreadId(), !hook.is_null()));
+                if hook.is_null() {
+                    return;
+                }
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                UnhookWindowsHookEx(hook);
+            });
+            let (thread_id, registered) = wait
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or((0, false));
+            Self {
+                thread_id,
+                registered,
+                worker: std::sync::Mutex::new(Some(worker)),
+            }
+        }
+
+        pub(crate) fn registered(&self) -> bool {
+            self.registered
+        }
+
+        /// Stops the hook thread. Safe to call more than once.
+        pub(crate) fn stop(&self) {
+            let worker = self.worker.lock().ok().and_then(|mut worker| worker.take());
+            if let Some(worker) = worker {
+                if self.thread_id != 0 {
+                    unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+                }
+                let _ = worker.join();
+            }
+        }
     }
 
     pub fn start(app: AppHandle) {
@@ -25,23 +93,8 @@ mod native {
         if SENDER.set(send).is_err() {
             return;
         }
-        std::thread::spawn(move || unsafe {
-            let hook = SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(wheel),
-                GetModuleHandleW(std::ptr::null()),
-                0,
-            );
-            if hook.is_null() {
-                return;
-            }
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            UnhookWindowsHookEx(hook);
-        });
+        let hook = HOOK.get_or_init(Hook::spawn);
+        AVAILABLE.store(hook.registered(), Ordering::Relaxed);
         std::thread::spawn(move || {
             while let Ok(steps) = receive.recv() {
                 let engine = app.state::<std::sync::Arc<crate::Engine>>();
@@ -81,8 +134,31 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{set_enabled, start};
+pub use native::{available, set_enabled, start};
 #[cfg(not(windows))]
 pub fn set_enabled(_: bool) {}
 #[cfg(not(windows))]
 pub fn start(_: tauri::AppHandle) {}
+#[cfg(not(windows))]
+pub fn available() -> bool {
+    false
+}
+
+/// Lets Settings show a notice when Alt+wheel volume cannot work.
+#[tauri::command]
+pub(crate) fn volume_wheel_available() -> bool {
+    available()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn hook_runs_on_its_own_thread_and_stops_cleanly() {
+        let hook = super::native::Hook::spawn();
+        assert!(hook.registered());
+        let started = std::time::Instant::now();
+        hook.stop();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        hook.stop();
+    }
+}

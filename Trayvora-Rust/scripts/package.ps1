@@ -5,7 +5,8 @@ param(
     [switch]$SkipTests,
     [string]$CertificateThumbprint,
     [uri]$TimestampUrl,
-    [string]$ChannelPath
+    [string]$ChannelPath,
+    [string[]]$ExtraConfig = @()
 )
 $ErrorActionPreference = 'Stop'
 $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -28,6 +29,7 @@ if ($PSBoundParameters.ContainsKey('ChannelPath')) {
     if ($Debug -or [string]::IsNullOrWhiteSpace($ChannelPath)) { throw 'Specify a public channel file for a release build.' }
     $ChannelPath = (Resolve-Path -LiteralPath $ChannelPath).ProviderPath
 }
+$previousVersion = $env:TRAYVORA_VERSION
 Push-Location -LiteralPath $project
 try {
     $runtime = Join-Path $project '.runtime'
@@ -53,6 +55,18 @@ try {
     if ($crate -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$' -or $Matches[1] -ne $version) {
         throw 'Set matching stable versions in Cargo.toml and tauri.conf.json before packaging.'
     }
+    # A release tag can change the version but never override signing, identity or resources.
+    if ($ExtraConfig.Count -gt 1) { throw 'Only one release version overlay is supported.' }
+    if ($ExtraConfig.Count) {
+        $overlay = Get-Content -LiteralPath $ExtraConfig[0] -Raw | ConvertFrom-Json -AsHashtable
+        if ($overlay.Count -ne 1 -or $overlay.version -isnot [string] -or
+            $overlay.version -notmatch '\A(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\z') {
+            throw 'The release overlay must contain only a stable version.'
+        }
+        $version = $overlay.version
+        $release.version = $version
+    }
+    $env:TRAYVORA_VERSION = $version
     if ($signing) {
         $release.bundle.windows.certificateThumbprint = $CertificateThumbprint
         $release.bundle.windows.digestAlgorithm = 'sha256'
@@ -68,7 +82,7 @@ try {
         $channelHash = (Get-FileHash -LiteralPath $staged).Hash
         $release.bundle.resources[$staged] = 'update-channel.json'
     }
-    if ($signing -or $ChannelPath) {
+    if ($signing -or $ChannelPath -or $ExtraConfig.Count) {
         $config = Join-Path $env:CARGO_TARGET_DIR 'tauri.package.conf.json'
         $release | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $config -Encoding utf8
     }
@@ -133,4 +147,7 @@ try {
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $bundles 'package-verification.json') -Encoding utf8
     $report | ConvertTo-Json -Depth 6
 }
-finally { Pop-Location }
+finally {
+    $env:TRAYVORA_VERSION = $previousVersion
+    Pop-Location
+}
